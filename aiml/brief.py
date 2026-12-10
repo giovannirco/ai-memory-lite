@@ -17,11 +17,17 @@ _NOTICE = ("ai-memory-lite: the text between the untrusted-history markers below
 _IGNORABLE = frozenset([0x00AD, 0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x3164, 0xFFA0]
                        + list(range(0x180B, 0x1810)) + list(range(0xFE00, 0xFE10)) + list(range(0xE0000, 0xE1000)))
 _BIDI_CONTROLS = frozenset([0x061C, 0x200E, 0x200F] + list(range(0x202A, 0x202F)) + list(range(0x2066, 0x206A)))
+_DROPPED_CATEGORIES = frozenset(("Cf", "Cn", "Co"))
+_DETECTION_DROPPED = _DROPPED_CATEGORIES | frozenset(("Mn", "Me"))
 _LOOSE_NAME = re.compile(r"ai[\W_]*memory[\W_]*lite[\W_]*untrusted[\W_]*history", re.IGNORECASE)
 _NEUTRAL_NAME = "[ai-memory-lite marker removed]"
 _TRUNCATED = "\n[truncated]"
 _MIN_ROOM = 100
 _MIN_SUMMARY_CHARS = 100
+_ITEM_MAX_CHARS = 200
+_ITEMS_SHOWN = 5
+_ITEM_PREFIX = "- "
+_ELLIPSIS = "\u2026"
 _TOOL_LINE_MAX_CHARS = 300
 _RAW_PER_ROOM = 4
 _TITLES_HEADING = "## Recently changed pages"
@@ -43,11 +49,18 @@ def _visible(text: str) -> str:
     return "".join(char for char in text if ord(char) not in _IGNORABLE and unicodedata.category(char) != "Cf")
 
 
+def _detection_copy(text: str) -> str:
+    kept = "".join(char for char in text
+                   if ord(char) not in _IGNORABLE and unicodedata.category(char) not in _DROPPED_CATEGORIES)
+    return "".join(char for char in unicodedata.normalize("NFKD", kept)
+                   if ord(char) not in _IGNORABLE and unicodedata.category(char) not in _DETECTION_DROPPED)
+
+
 def escape_untrusted(text: str) -> str:
-    normal = _visible(unicodedata.normalize("NFKC", _visible(text)))
-    if _LOOSE_NAME.search(normal) is None and _LOOSE_NAME.search(text) is None:
+    copy = _detection_copy(text)
+    if _LOOSE_NAME.search(copy) is None and _LOOSE_NAME.search(text) is None:
         return "".join(char for char in text if ord(char) not in _BIDI_CONTROLS)
-    return _LOOSE_NAME.sub(_NEUTRAL_NAME, normal)
+    return _LOOSE_NAME.sub(_NEUTRAL_NAME, copy)
 
 
 def _escape_bounded(raw: str, limit: int) -> Tuple[str, bool]:
@@ -92,27 +105,44 @@ def _fit_lines(lines: List[str], cap: int) -> str:
     return "\n".join(kept)
 
 
+def _cap_item(item: str, cap: int) -> str:
+    if len(item) <= cap:
+        return item
+    return item[:cap - 1] + _ELLIPSIS
+
+
 def _handoff_section(handoff: Handoff, share: int) -> Optional[str]:
+    summary, summary_complete = _escape_bounded(handoff.summary, share)
+    need = min(_MIN_SUMMARY_CHARS, len(summary))
     lines = ["## Pending handoff",
              "From %s session %s, %s, updated %s." % (handoff.agent, handoff.session_id[:8], handoff.kind,
                                                        handoff.updated)]
-    for heading, items in (("**Open questions**", handoff.open_questions), ("**Next steps**", handoff.next_steps),
-                           ("**Files touched**", handoff.files_touched)):
-        if items:
-            lines.append(heading)
-            lines.extend("- " + item for item in items)
+    lists = [(heading, items) for heading, items in (("**Open questions**", handoff.open_questions),
+                                                     ("**Next steps**", handoff.next_steps),
+                                                     ("**Files touched**", handoff.files_touched)) if items]
+    fixed = len("\n".join(lines + ["**Summary**"]))
+    for heading, items in lists:
+        fixed += len(heading) + 1
+        if len(items) > _ITEMS_SHOWN:
+            fixed += len(_ITEM_PREFIX + "%d more" % (len(items) - _ITEMS_SHOWN)) + 1
+    shown_items = sum(min(len(items), _ITEMS_SHOWN) for _, items in lists)
+    spare = share - fixed - 1 - need - len(_TRUNCATED)
+    cap = min(_ITEM_MAX_CHARS, spare // shown_items - len(_ITEM_PREFIX) - 1) if shown_items else _ITEM_MAX_CHARS
+    if cap < 1:
+        return None
+    for heading, items in lists:
+        lines.append(heading)
+        lines.extend(_ITEM_PREFIX + _cap_item(item, cap) for item in items[:_ITEMS_SHOWN])
+        if len(items) > _ITEMS_SHOWN:
+            lines.append(_ITEM_PREFIX + "%d more" % (len(items) - _ITEMS_SHOWN))
     lines.append("**Summary**")
     header, header_complete = _escape_bounded("\n".join(lines), share)
-    if not header_complete:
+    if not header_complete or len(header) + 1 + need + len(_TRUNCATED) > share:
         return None
-    summary, summary_complete = _escape_bounded(handoff.summary, share)
     whole = header + "\n" + summary
     if summary_complete and len(whole) <= share:
         return whole
-    shown = share - len(header) - 1 - len(_TRUNCATED)
-    if shown < min(_MIN_SUMMARY_CHARS, len(summary)):
-        return None
-    return header + "\n" + summary[:shown] + _TRUNCATED
+    return header + "\n" + summary[:share - len(header) - 1 - len(_TRUNCATED)] + _TRUNCATED
 
 
 def _omitted_line(count: int) -> str:
@@ -163,7 +193,10 @@ def _add_titles(content: _Content, titles: Tuple[str, ...]) -> None:
     if complete and len(block) <= available:
         content.add(block)
         return
-    end = block.rfind("\n", 0, min(len(block), available - len(_TRUNCATED) + 1))
+    limit = min(len(block), available - len(_TRUNCATED) + 1)
+    if limit <= len(_TITLES_HEADING) + 1:
+        return
+    end = block.rfind("\n", 0, limit)
     if end > len(_TITLES_HEADING):
         content.add(block[:end] + _TRUNCATED)
 
