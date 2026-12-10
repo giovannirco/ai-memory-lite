@@ -17,6 +17,7 @@ HOOK_EVENTS = (("SessionStart", "session-start"), ("UserPromptSubmit", "user-pro
                ("Stop", "stop"), ("PreCompact", "pre-compact"), ("SessionEnd", "session-end"))
 OWN_AGENT_TYPES = ("memory-worklog", "memory-distill")
 AGENT_NAME = "claude-code"
+LABEL_MAX_CHARS = 200
 _CLI_NAMES = frozenset(cli for _, cli in HOOK_EVENTS)
 _INJECT_LABELS = {"session-start": "SessionStart", "user-prompt-submit": "UserPromptSubmit"}
 _SOURCE_KEYS = {"session-start": "source", "pre-compact": "trigger", "session-end": "reason"}
@@ -29,6 +30,10 @@ _SOURCE_KINDS = {
 
 def _string_or_none(value: Any) -> Optional[str]:
     return value if isinstance(value, str) else None
+
+
+def _label(value: Any) -> Optional[str]:
+    return value[:LABEL_MAX_CHARS] if isinstance(value, str) else None
 
 
 def _tool_text(value: Any) -> Optional[str]:
@@ -52,7 +57,7 @@ def _prompt_text(value: Any) -> Optional[str]:
 
 def _subagent_id(value: Any) -> Optional[str]:
     if isinstance(value, str) and value.strip():
-        return value
+        return value[:LABEL_MAX_CHARS]
     return None
 
 
@@ -82,7 +87,7 @@ class ClaudeCodeAdapter:
             "subagent_id": _subagent_id(payload.get("agent_id")),
         }
         if event_name in _SOURCE_KINDS:
-            return Event(kind=_SOURCE_KINDS[event_name], source=_string_or_none(payload.get(_SOURCE_KEYS[event_name])),
+            return Event(kind=_SOURCE_KINDS[event_name], source=_label(payload.get(_SOURCE_KEYS[event_name])),
                          **fields)
         if event_name == "user-prompt-submit":
             text = _prompt_text(payload.get("prompt"))
@@ -102,8 +107,8 @@ class ClaudeCodeAdapter:
         file_path = _string_or_none(tool_input.get("file_path")) if isinstance(tool_input, dict) else None
         succeeded = event_name == "post-tool-use"
         text = _tool_text(payload.get("tool_response") if succeeded else payload.get("error"))
-        return Event(kind=EventKind.TOOL_RESULT, tool=tool, tool_ok=succeeded, file_path=file_path, text=text,
-                     **fields)
+        return Event(kind=EventKind.TOOL_RESULT, tool=tool[:LABEL_MAX_CHARS], tool_ok=succeeded, file_path=file_path,
+                     text=text, **fields)
 
     def render(self, event_name: str, result: HookResult) -> str:
         if event_name == "stop" and result.block_stop_reason is not None:

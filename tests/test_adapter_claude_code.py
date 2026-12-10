@@ -8,7 +8,7 @@ from unittest import mock
 
 from aiml.adapters.base import AdapterError, get_adapter
 from aiml.adapters.claude_code import HOOK_EVENTS, ClaudeCodeAdapter
-from aiml.event import Event, EventKind
+from aiml.event import Event, EventKind, event_from_json, event_to_json
 from aiml.hooks import HookResult
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "claude_code"
@@ -112,6 +112,59 @@ class ParseTests(unittest.TestCase):
         with mock.patch("builtins.open", side_effect=refuse), mock.patch("io.open", side_effect=refuse), \
                 mock.patch("os.open", side_effect=refuse):
             self.assertIsNotNone(self.adapter.parse("stop", payload, NOW))
+
+    def assert_round_trips(self, event: Any) -> None:
+        self.assertIsNotNone(event)
+        self.assertEqual(event_from_json(event_to_json(event)), event)
+
+    def test_labels_are_cut_to_200_characters(self) -> None:
+        for name in ("post-tool-use", "post-tool-use-failure"):
+            self.assertEqual(self.parse(name, tool_name="T" * 250).tool, "T" * 200)
+            self.assertEqual(self.parse(name, tool_name="T" * 200).tool, "T" * 200)
+        for name, key in (("session-start", "source"), ("pre-compact", "trigger"), ("session-end", "reason")):
+            self.assertEqual(self.parse(name, **{key: "s" * 250}).source, "s" * 200)
+            self.assertEqual(self.parse(name, **{key: "s" * 200}).source, "s" * 200)
+        self.assertEqual(self.parse("stop", agent_id="a" * 250).subagent_id, "a" * 200)
+        self.assertEqual(self.parse("stop", agent_id="a" * 200).subagent_id, "a" * 200)
+
+    def test_subagent_id_is_never_a_non_string(self) -> None:
+        for agent_id in (True, 1, 42, 1.5, ["agent-1"], {"id": "agent-1"}):
+            event = self.parse("stop", agent_id=agent_id)
+            self.assertIsNone(event.subagent_id, repr(agent_id))
+            self.assert_round_trips(event)
+
+    def test_wrong_types_never_reach_the_event(self) -> None:
+        odd_values = (7, True, 1.5, ["x"], {"x": 1})
+        for value in odd_values:
+            for name, key in (("session-start", "source"), ("pre-compact", "trigger"), ("session-end", "reason")):
+                event = self.parse(name, **{key: value})
+                self.assertIsNone(event.source, repr(value))
+                self.assert_round_trips(event)
+            event = self.parse("post-tool-use", tool_input={"file_path": value})
+            self.assertIsNone(event.file_path, repr(value))
+            self.assert_round_trips(event)
+            event = self.parse("stop", last_assistant_message=value)
+            self.assertIsNone(event.text, repr(value))
+            self.assert_round_trips(event)
+            for name, key in (("post-tool-use", "tool_response"), ("post-tool-use-failure", "error")):
+                event = self.parse(name, **{key: value})
+                self.assertIsInstance(event.text, str, repr(value))
+                self.assert_round_trips(event)
+
+    def test_required_fields_of_the_wrong_type_drop_the_event(self) -> None:
+        for value in (7, True, ["/w/api"], {"cwd": "/w/api"}):
+            self.assertIsNone(self.parse("stop", cwd=value), repr(value))
+            self.assertIsNone(self.parse("stop", session_id=value), repr(value))
+            for name in ("post-tool-use", "post-tool-use-failure"):
+                self.assertIsNone(self.parse(name, tool_name=value), repr(value))
+        for name in ("post-tool-use", "post-tool-use-failure"):
+            self.assertIsNone(self.parse(name, tool_name=None))
+
+    def test_unusable_prompt_drops_the_event(self) -> None:
+        for prompt in (7, True, 1.5, {"type": "text", "text": "hello"}, [], [{"type": "image"}],
+                       [{"type": "text", "text": 7}], ["hello"]):
+            self.assertIsNone(self.parse("user-prompt-submit", prompt=prompt), repr(prompt))
+        self.assert_round_trips(self.parse("user-prompt-submit", prompt=[{"type": "text", "text": "hello"}, "junk"]))
 
 
 class RenderTests(unittest.TestCase):
