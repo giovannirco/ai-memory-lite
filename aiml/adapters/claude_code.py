@@ -353,11 +353,11 @@ class ClaudeCodeAdapter:
         data = {} if settings_text is None else _parse_object(self.settings_path, settings_text)
         prefixes = [prefix] if manifest is None else [manifest["command_prefix"], prefix]
         _remove_own_hooks(data, prefixes, self.settings_path)
-        foreign = [entry["command"] for entry in _hook_entries(data.get("hooks", {}))
+        hooks = _object_member(data, "hooks", self.settings_path)
+        foreign = [entry["command"] for entry in _hook_entries(hooks)
                    if isinstance(entry.get("command"), str) and _is_foreign(entry["command"])]
         if foreign:
             raise ForeignHooksError(foreign)
-        hooks = _object_member(data, "hooks", self.settings_path)
         for settings_name, cli_name in HOOK_EVENTS:
             entry: Dict[str, Any] = {"type": "command",
                                      "command": f"{prefix} hook --agent {AGENT_NAME} --event {cli_name}"}

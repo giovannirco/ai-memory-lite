@@ -142,6 +142,13 @@ class InstallerTests(MemoryCase):
                 self.adapter.plan_install(self.tool, PYTHON, self.config)
             self.assertEqual(self.settings.read_text(encoding="utf-8"), text)
 
+    def test_wrong_shapes_stop_the_install(self) -> None:
+        for text in ('{"hooks": null}', '{"hooks": []}', '{"permissions": null}', '{"hooks": {"Stop": null}}'):
+            self.write_settings(text)
+            with self.assertRaises(InstallError):
+                self.adapter.plan_install(self.tool, PYTHON, self.config)
+            self.assertEqual(self.settings.read_text(encoding="utf-8"), text)
+
     def test_unsafe_paths_are_refused(self) -> None:
         for python, tool in ((Path("/opt/my python/bin/python3"), self.tool), (Path("python3"), self.tool),
                              (PYTHON, Path("/opt/x;rm -rf ~")), (PYTHON, Path("/opt/$(id)"))):
