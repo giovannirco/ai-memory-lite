@@ -1,7 +1,7 @@
 # ai-memory-lite design
 
 Date: 2026-12-10
-Status: draft, awaiting approval
+Status: approved direction; owner answers of 2026-12-10 folded in
 
 ## Intent
 
@@ -54,7 +54,8 @@ These would make the project a failure even if it works:
 
 - Python, standard library only at runtime. Development tools (pytest, ruff, pyright) are
   allowed as dev-only dependencies.
-- Minimum Python version: 3.11 (builder's default; see Open questions).
+- Python 3.9 or newer, so Apple's bundled `/usr/bin/python3` works with nothing
+  installed. Config and marker files are JSON, because 3.9 has no TOML reader.
 - macOS first. Nothing should prevent Linux.
 - The only external program the tool runs is `git`, with a fixed argument list.
 - Upstream ai-memory is MIT licensed (Copyright (c) 2026 Fabio Akita). Ported logic must
@@ -83,8 +84,12 @@ build step, since easy installation and review matter more here than speed.
 ## Decisions made by the owner
 
 - Raw session text is redacted and kept in the memory folder but gitignored.
-- Only summaries, handoffs and durable pages may be committed. Which summaries and
-  handoffs is Open question 1.
+- Session pages, handoffs and durable pages are committed as they are produced, after
+  redaction. Several commits per session are fine.
+- The memory repo is local only and is never pushed. It is where the owner browses
+  history, and it also holds the gitignored raw files.
+- Python 3.9, so it runs out of the box.
+- The memory folder and the tool folder are separate and both configurable.
 - Python, standard library only.
 - Adapter layer from the start; Claude Code only for now.
 - Auto-improve is kept in a no-server form: proposals go to a pending folder and need
@@ -96,34 +101,34 @@ build step, since easy installation and review matter more here than speed.
 
 Two separate folders:
 
-- **The tool** (this repo): Python package plus adapters and skills.
-- **The memory root**: a local git repository holding data, at a path set in the config
-  file. It has no remote. The tool never pushes.
+- **The tool** (this repo): Python package plus adapters and skills. Its path is
+  recorded at install time.
+- **The memory root**: the folder holding data, set as `memory_root` in the config file.
+  It is either the root of a local git repository or a folder inside one (for example a
+  folder in an existing work-tracking repo). The tool commits only paths under the
+  memory root. It never adds a remote, fetches or pushes.
 
 ```
-<memory-root>/                      git repo, no remote
+<memory-root>/
   .gitignore                        ignores local/
   projects/<project-key>/           COMMITTED
     _meta.md                        project name, identity, created date
     _rules/  decisions/  gotchas/  procedures/  concepts/  notes/
     _slots/                         current-state pages, always in the brief
-    sessions/                       distilled session summaries (approved)
+    sessions/<date>-<sid8>.md       rule-based session page, refreshed each turn
+    handoffs/open/<id>.md
+    handoffs/claimed/<id>.md
     _pending/                       proposed pages awaiting approval
     log-YYYY-MM.md                  activity log of page changes
   local/                            GITIGNORED
     raw/<project-key>/<session-id>.jsonl      redacted events, append-only
-    sessions/<project-key>/<session-id>.md    rule-based session page
-    handoffs/<project-key>/open/<id>.md
-    handoffs/<project-key>/claimed/<id>.md
     state/                          distill queue, markers, locks, error log
 ```
 
-The rule that decides what is committed in this draft: **text produced mechanically from
-raw events stays under `local/`; only text written by the agent or the user and accepted
-by the user is committed.** The rule-based session page and the heuristic handoff quote
-prompt text, so this draft keeps them local. The consequence is that phases 1 and 2
-commit nothing automatically: git history starts with the first saved or approved page.
-This narrows what the owner agreed to and is Open question 1.
+What is committed: everything under `projects/`, all of it redacted before it is written.
+Session pages and handoffs quote prompt text, so redacted prompt text is in git history.
+The owner accepted this because the repo never leaves the laptop. Only the raw event
+files and tool state stay out of git.
 
 ### Components
 
@@ -226,9 +231,8 @@ section is cut to its share of the budget.
 
 `aiml search` scores files in-process on every query. There is no index file.
 
-- **Corpus:** committed pages of the current project; the rule-based session pages and
-  raw event files under `local/`; Claude Code's built-in memory folder for the project
-  (read-only).
+- **Corpus:** pages of the current project, including session pages; raw event files
+  under `local/`; Claude Code's built-in memory folder for the project (read-only).
 - **Tokenizer:** lowercase, accents folded, `/`, `_` and `-` kept inside tokens, no
   stemming. Stopwords dropped from bare queries; remaining terms are OR-joined.
 - **Ranking:** BM25 over title, body and path gives one ranked list. Raw session text
@@ -273,15 +277,20 @@ every session, so a bad one persists. The agent must not be able to put one ther
 
 ### Git handling
 
-- The tool commits only paths under `projects/`, one commit per page operation or
-  approval batch, with a conventional message.
+- The tool commits only paths under `projects/`, with a conventional message: one
+  commit per page operation or approval batch, plus the session commits below.
 - Commits take a file lock under `local/state/` so parallel sessions do not collide.
 - Every `git` call passes `-c core.hooksPath=/dev/null` so hooks inside the memory repo
   cannot run code.
 - Before committing, staged text is scanned with the redaction patterns. A match aborts
   the commit and reports the file and pattern name.
-- Hooks never commit. Capture touches only `local/`, so normal work creates no commits.
-- The tool never adds a remote, fetches or pushes.
+- The Stop hook refreshes the session page and handoff on every turn and commits them at
+  most once every 10 minutes per session (configurable). Session start and session end
+  commit anything left over. If the commit lock is busy the hook skips, and the next
+  sweep picks the files up.
+- The tool never adds a remote, fetches or pushes. If the repository has a remote
+  configured, the brief's health line and `aiml status` say so, because pushing would
+  send prompt text off the laptop.
 
 ### Distill: auto-improve without a server
 
@@ -335,7 +344,7 @@ page, through the same pending review.
 
 ### Project identity
 
-In order: a marker file in the repo (`.ai-memory-lite.toml`, with `project` and optional
+In order: a marker file in the repo (`.ai-memory-lite.json`, with `project` and optional
 `ignore_paths`); the `upstream` remote, else `origin`, normalized with credentials
 stripped; the repository folder name. Worktrees share a project through git's common
 directory. The key is reduced to a safe folder name; anything that could escape the
@@ -378,7 +387,7 @@ Each skill only calls `aiml` subcommands.
 
 ### Configuration
 
-One file, `~/.config/ai-memory-lite/config.toml`: memory root, capture roots, brief
+One file, `~/.config/ai-memory-lite/config.json`: memory root, capture roots, brief
 budget, extra redaction patterns, allowlist for false positives, raw retention in days.
 The default keeps raw files forever, because long history is what the owner chose option
 B for; setting a number of days prunes older raw files at session start.
@@ -407,7 +416,8 @@ Each is enforced by a test.
   applies it only after confirmation, keeping a backup.
 
 Risks that remain: plain files readable by any process running as the user (rely on disk
-encryption); a secret the patterns miss stays in `local/` (never in git); pages the user
+encryption); a secret the patterns miss can reach git history through a session page or
+handoff, and removing it means rewriting local history; pages the user
 approves are trusted on the user's review.
 
 ## Prior art to port
@@ -433,7 +443,8 @@ inside hooks.
 
 ## Testing
 
-- Unit tests per module, written first, using temporary directories.
+- Unit tests per module, written first, using temporary directories. Tests use the
+  standard library's `unittest`, so they run on the work laptop with nothing installed.
 - Golden tests for the hook adapter: recorded Claude Code hook payloads in, expected
   events and envelopes out.
 - A concurrency test: several processes claim one handoff; exactly one wins.
@@ -460,15 +471,6 @@ Each phase is usable on its own.
 
 ## Open questions
 
-1. **What is committed automatically.** This draft commits nothing that quotes prompt
-   text, so the rule-based session page and handoffs stay local and git only receives
-   saved or approved pages. The alternative is to commit the redacted session pages and
-   handoffs as they are produced: history and continuity are in git from day one, at the
-   cost of prompt text in history and one commit per session.
-2. **Which Python is on the work laptop.** The default here is 3.11 or newer, which gives
-   a TOML reader in the standard library; the owner's own standard is 3.13. Apple's
-   bundled `python3` is 3.9. If that is the only one allowed, config and marker files
-   become JSON and the code targets 3.9.
-3. **Approval friction.** Proposals need an explicit approve step. If that step is
+1. **Approval friction.** Proposals need an explicit approve step. If that step is
    skipped in practice, an option to auto-approve new gotcha and note pages (never rules)
    can be added.
