@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import FrozenSet, List, Optional, Tuple
 
 from aiml.handoff import Handoff
 
@@ -19,7 +19,9 @@ _IGNORABLE = frozenset([0x00AD, 0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 
 _BIDI_CONTROLS = frozenset([0x061C, 0x200E, 0x200F] + list(range(0x202A, 0x202F)) + list(range(0x2066, 0x206A)))
 _DROPPED_CATEGORIES = frozenset(("Cf", "Cn", "Co"))
 _DETECTION_DROPPED = _DROPPED_CATEGORIES | frozenset(("Mn", "Me"))
-_LOOSE_NAME = re.compile(r"ai[\W_]*memory[\W_]*lite[\W_]*untrusted[\W_]*history", re.IGNORECASE)
+_NAME_WORDS = ("ai", "memory", "lite", "untrusted", "history")
+_LOOSE_NAME = re.compile(r"[\W_]*".join(" *".join(word) for word in _NAME_WORDS), re.IGNORECASE)
+_SPACE_CATEGORY = "Zs"
 _NEUTRAL_NAME = "[ai-memory-lite marker removed]"
 _TRUNCATED = "\n[truncated]"
 _MIN_ROOM = 100
@@ -31,6 +33,7 @@ _ELLIPSIS = "\u2026"
 _TOOL_LINE_MAX_CHARS = 300
 _RAW_PER_ROOM = 4
 _TITLES_HEADING = "## Recently changed pages"
+_SUMMARY_HEADING = "**Summary**"
 _HANDOFF_OPENING = UNTRUSTED_OPEN + "\n## Pending handoff\n"
 
 
@@ -49,11 +52,18 @@ def _visible(text: str) -> str:
     return "".join(char for char in text if ord(char) not in _IGNORABLE and unicodedata.category(char) != "Cf")
 
 
+def _detection_char(char: str, dropped: FrozenSet[str]) -> str:
+    category = unicodedata.category(char)
+    if category == _SPACE_CATEGORY:
+        return " "
+    if ord(char) in _IGNORABLE or category in dropped:
+        return ""
+    return char
+
+
 def _detection_copy(text: str) -> str:
-    kept = "".join(char for char in text
-                   if ord(char) not in _IGNORABLE and unicodedata.category(char) not in _DROPPED_CATEGORIES)
-    return "".join(char for char in unicodedata.normalize("NFKD", kept)
-                   if ord(char) not in _IGNORABLE and unicodedata.category(char) not in _DETECTION_DROPPED)
+    kept = "".join(_detection_char(char, _DROPPED_CATEGORIES) for char in text)
+    return "".join(_detection_char(char, _DETECTION_DROPPED) for char in unicodedata.normalize("NFKD", kept))
 
 
 def escape_untrusted(text: str) -> str:
@@ -120,25 +130,27 @@ def _handoff_section(handoff: Handoff, share: int) -> Optional[str]:
     lists = [(heading, items) for heading, items in (("**Open questions**", handoff.open_questions),
                                                      ("**Next steps**", handoff.next_steps),
                                                      ("**Files touched**", handoff.files_touched)) if items]
-    fixed = len("\n".join(lines + ["**Summary**"]))
+    tail = len(_SUMMARY_HEADING) + 2 + need + len(_TRUNCATED)
+    fixed = len("\n".join(lines))
     for heading, items in lists:
         fixed += len(heading) + 1
         if len(items) > _ITEMS_SHOWN:
             fixed += len(_ITEM_PREFIX + "%d more" % (len(items) - _ITEMS_SHOWN)) + 1
     shown_items = sum(min(len(items), _ITEMS_SHOWN) for _, items in lists)
-    spare = share - fixed - 1 - need - len(_TRUNCATED)
-    cap = min(_ITEM_MAX_CHARS, spare // shown_items - len(_ITEM_PREFIX) - 1) if shown_items else _ITEM_MAX_CHARS
-    if cap < 1:
-        return None
+    spare = share - fixed - tail
+    cap = max(1, min(_ITEM_MAX_CHARS, spare // shown_items - len(_ITEM_PREFIX) - 1)) if shown_items else 1
     for heading, items in lists:
         lines.append(heading)
         lines.extend(_ITEM_PREFIX + _cap_item(item, cap) for item in items[:_ITEMS_SHOWN])
         if len(items) > _ITEMS_SHOWN:
             lines.append(_ITEM_PREFIX + "%d more" % (len(items) - _ITEMS_SHOWN))
-    lines.append("**Summary**")
     header, header_complete = _escape_bounded("\n".join(lines), share)
-    if not header_complete or len(header) + 1 + need + len(_TRUNCATED) > share:
-        return None
+    if not header_complete or len(header) + tail > share:
+        keep = share - tail - len(_TRUNCATED)
+        if keep < len(lines[0]):
+            return None
+        header = header[:keep] + _TRUNCATED
+    header += "\n" + _SUMMARY_HEADING
     whole = header + "\n" + summary
     if summary_complete and len(whole) <= share:
         return whole

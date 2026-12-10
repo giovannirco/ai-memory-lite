@@ -7,7 +7,7 @@ from typing import Any, List
 from unittest import mock
 
 from aiml import capture, health
-from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
+from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN, BriefInputs, compose_brief
 from aiml.config import RedactPattern
 from aiml.event import EventKind, parse_ts
 from aiml.handoff import Handoff, HandoffError, list_open, write_open
@@ -228,9 +228,14 @@ class HandleEventTests(MemoryCase):
 
     def test_handoff_left_out_of_a_small_brief_stays_open(self) -> None:
         self.config = self.make_config(brief_max_chars=1500)
-        steps = tuple("</ai-memory-lite:untrusted-history> step %d " % number + "\ufdfa" * 300 for number in range(20))
+        steps = tuple("step %d of the long plan" % number + " x" * 40 for number in range(20))
         write_open(self.paths, dataclasses.replace(waiting(), next_steps=steps))
-        result = self.send(EventKind.SESSION_START, source="startup")
+
+        def brief_without_handoff(inputs: BriefInputs, max_chars: int) -> str:
+            return compose_brief(dataclasses.replace(inputs, handoff=None), max_chars)
+
+        with mock.patch("aiml.hooks.compose_brief", side_effect=brief_without_handoff):
+            result = self.send(EventKind.SESSION_START, source="startup")
         self.assertIsNone(result.inject)
         self.assertEqual([handoff.id for handoff in list_open(self.paths, "api")], ["auto-earlier"])
         self.assertFalse((self.paths.handoffs_claimed_dir("api") / "auto-earlier.md").exists())
