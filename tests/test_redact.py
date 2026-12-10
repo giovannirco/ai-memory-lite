@@ -473,6 +473,27 @@ class FindTests(unittest.TestCase):
         self.assertEqual([f.pattern for f in self.redactor.find(text)], ["env_secret", "github_token"])
 
 
+class FindSeesWhatScrubSeesTests(unittest.TestCase):
+    SPLITS = ("\x1b[0m", "\x1b(B", "\x00", "\x07", "\x1b]0;x\x07", "\x9b", "\u202e", "\u200b", "\u00ad", "\u200d",
+              "\ufeff")
+
+    def test_a_secret_split_by_an_invisible_sequence_is_found(self) -> None:
+        redactor = Redactor()
+        for name, text, leaked in SECRETS:
+            middle = len(leaked) // 2
+            for split in self.SPLITS:
+                hidden = text.replace(leaked, leaked[:middle] + split + leaked[middle:], 1)
+                with self.subTest(text=text, split=split):
+                    self.assertNotEqual(hidden, text)
+                    self.assertIn(name, [f.pattern for f in redactor.find(hidden)])
+                    self.assertNotEqual(redactor.scrub(hidden), hidden)
+                    self.assertEqual(redactor.find(redactor.scrub(hidden)), [])
+
+    def test_spans_refer_to_the_stripped_text(self) -> None:
+        text = "\x1b[1mx\x1b[0m " + TOKEN
+        self.assertEqual(Redactor().find(text), [Finding(pattern="github_token", start=2, end=2 + len(TOKEN))])
+
+
 class TruncateTests(unittest.TestCase):
     def test_marker_text(self) -> None:
         self.assertEqual(TRUNCATION_MARKER, "…[truncated]")

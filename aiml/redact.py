@@ -109,12 +109,14 @@ class Redactor:
         return cleaned
 
     def find(self, text: str) -> List[Finding]:
+        """Report secrets in text as scrub sees it, with terminal codes stripped; spans refer to that stripped text."""
+        stripped = _strip_terminal_codes(text)
         findings: List[Finding] = []
         piece_start = 0
-        for marker in _MARKER.finditer(text):
-            findings.extend(self._find_in(text, piece_start, marker.start()))
+        for marker in _MARKER.finditer(stripped):
+            findings.extend(self._find_in(stripped, piece_start, marker.start()))
             piece_start = marker.end()
-        findings.extend(self._find_in(text, piece_start, len(text)))
+        findings.extend(self._find_in(stripped, piece_start, len(stripped)))
         return sorted(findings, key=lambda finding: (finding.start, finding.end, finding.pattern))
 
     def _find_in(self, text: str, start: int, end: int) -> List[Finding]:

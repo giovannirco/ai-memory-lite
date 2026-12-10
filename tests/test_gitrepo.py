@@ -319,6 +319,14 @@ class CommitPathsTests(unittest.TestCase):
         status = git(self.repo, "status", "--porcelain", "--untracked-files=all")
         self.assertIn("?? projects/acme-api/sessions/leaky.md", status)
 
+    def test_a_secret_split_by_an_escape_code_is_skipped(self) -> None:
+        write_atomic(self.sessions / "clean.md", "clean")
+        write_atomic(self.sessions / "hidden.md", "token ghp_FAKEfa\x1b[0mkeFAKEfakeFAKEfake012345678")
+        result = self.commit()
+        self.assertEqual(result, CommitResult(committed=True, reason="committed",
+                                              skipped_files=("projects/acme-api/sessions/hidden.md",)))
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/clean.md"])
+
     def test_only_skipped_files_means_nothing_is_committed(self) -> None:
         write_atomic(self.sessions / "leaky.md", "token " + TOKEN)
         before = self.head()
