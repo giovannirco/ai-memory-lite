@@ -169,20 +169,39 @@ def dirty_paths(repo_root: Path, pathspecs: Sequence[Path]) -> List[Path]:
     return [root / rel for rel in _status(root, _relative_specs(root, pathspecs), GIT_TIMEOUT_SECONDS)]
 
 
-def _must_skip(path: Path, redactor: Redactor) -> bool:
+_COMMIT = "commit"
+_SKIP = "skip"
+_LEAVE_OUT = "leave-out"
+
+
+def _scan(path: Path, redactor: Redactor) -> str:
     try:
         mode = os.lstat(path).st_mode
     except FileNotFoundError:
-        return False
+        return _COMMIT
     except OSError:
-        return True
+        return _SKIP
     if not stat.S_ISREG(mode):
-        return True
+        return _SKIP
     try:
-        text = path.read_bytes().decode("utf-8")
-    except (OSError, UnicodeDecodeError):
-        return True
-    return bool(redactor.find(text))
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return _LEAVE_OUT
+    except OSError:
+        return _SKIP
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return _SKIP
+    return _SKIP if redactor.find(text) else _COMMIT
+
+
+def _open_lock(lock_file: Path) -> int:
+    try:
+        ensure_dir(lock_file.parent)
+        return os.open(lock_file, os.O_RDWR | os.O_CREAT, FILE_MODE)
+    except OSError as err:
+        raise GitError("cannot open commit lock " + str(lock_file) + ": " + str(err)) from err
 
 
 def commit_paths(
@@ -198,17 +217,27 @@ def commit_paths(
     if not os.path.lexists(root / ".git"):
         return CommitResult(False, "no-repo")
     deadline = time.monotonic() + timeout
-    ensure_dir(lock_file.parent)
-    fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, FILE_MODE)
+    fd = _open_lock(lock_file)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return CommitResult(False, "locked")
+        except OSError as err:
+            raise GitError("cannot take commit lock " + str(lock_file) + ": " + str(err)) from err
         try:
             dirty = _status(root, _relative_specs(root, pathspecs), deadline - time.monotonic())
-            skipped = tuple(sorted(rel for rel in dirty if _must_skip(root / rel, redactor)))
-            files = [rel for rel in dirty if rel not in skipped]
+            files: List[str] = []
+            skipped_list: List[str] = []
+            for rel in dirty:
+                if time.monotonic() >= deadline:
+                    return CommitResult(False, "timeout")
+                verdict = _scan(root / rel, redactor)
+                if verdict == _COMMIT:
+                    files.append(rel)
+                elif verdict == _SKIP:
+                    skipped_list.append(rel)
+            skipped = tuple(sorted(skipped_list))
             if not files:
                 return CommitResult(False, "nothing", skipped)
             _run_git(root, ["add", "--", *files], deadline - time.monotonic())

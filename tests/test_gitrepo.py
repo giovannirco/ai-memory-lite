@@ -8,6 +8,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import List
+from unittest import mock
 
 from aiml.gitrepo import (
     GIT_TIMEOUT_SECONDS,
@@ -418,6 +419,60 @@ class CommitPathsTests(unittest.TestCase):
                                                 "projects/acme-api/sessions/nested/",
                                                 "projects/acme-api/sessions/real/inner.md"))
         self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/clean.md"])
+
+    def test_an_unreadable_file_is_skipped_and_the_rest_commit(self) -> None:
+        write_atomic(self.sessions / "clean.md", "clean")
+        locked = self.sessions / "locked.md"
+        write_atomic(locked, "clean too")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o600)
+        result = self.commit()
+        self.assertEqual(result, CommitResult(committed=True, reason="committed",
+                                              skipped_files=("projects/acme-api/sessions/locked.md",)))
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/clean.md"])
+
+    def test_a_file_that_vanishes_before_its_scan_is_left_out(self) -> None:
+        write_atomic(self.sessions / "clean.md", "clean")
+        racy = self.sessions / "racy.md"
+        write_atomic(racy, "clean too")
+        original = Path.read_bytes
+
+        def vanish_then_read(path: Path) -> bytes:
+            if path.name == "racy.md" and path.exists():
+                path.unlink()
+            return original(path)
+
+        with mock.patch.object(Path, "read_bytes", vanish_then_read):
+            result = self.commit()
+        self.assertEqual(result, CommitResult(committed=True, reason="committed", skipped_files=()))
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/clean.md"])
+
+    def test_a_lock_that_cannot_be_set_up_raises_git_error(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        blocker = self.tmp / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+        lock_file = blocker / "state" / "commit.lock"
+        with self.assertRaises(GitError) as caught:
+            self.commit(lock_file=lock_file)
+        self.assertIn(str(lock_file), str(caught.exception))
+
+    def test_the_scan_stops_when_the_budget_runs_out(self) -> None:
+        for name in ("a.md", "b.md", "c.md"):
+            write_atomic(self.sessions / name, "clean")
+        scanned: List[str] = []
+
+        class SlowRedactor(Redactor):
+            def find(self, text: str) -> list:
+                scanned.append(text)
+                time.sleep(0.6)
+                return []
+
+        before = self.head()
+        result = self.commit(redactor=SlowRedactor(), timeout=0.5)
+        self.assertEqual(result, CommitResult(committed=False, reason="timeout", skipped_files=()))
+        self.assertEqual(len(scanned), 1)
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only").strip(), "")
+        self.assertEqual(self.head(), before)
 
     def test_an_inherited_git_environment_does_not_redirect_git(self) -> None:
         other = make_git_repo(self.tmp / "other")
