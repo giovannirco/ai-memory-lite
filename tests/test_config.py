@@ -168,6 +168,29 @@ class LoadConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "object"):
             load_config(self.write([1, 2]))
 
+    def test_unresolvable_home_prefix_raises_naming_the_key(self) -> None:
+        cases = (
+            (self.base(memory_root="~nosuchuser_zz/mem"), "memory_root"),
+            (self.base(worklog_root="~nosuchuser_zz/log"), "worklog_root"),
+            (self.base(native_memory_dir="~nosuchuser_zz/native"), "native_memory_dir"),
+            (self.base(capture_roots=["~nosuchuser_zz/work"]), r"capture_roots\[0\]"),
+        )
+        for data, key in cases:
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ConfigError, f"^{key}: "):
+                    load_config(self.write(data))
+
+    def test_unresolvable_home_prefix_in_the_path_argument_raises(self) -> None:
+        with self.assertRaisesRegex(ConfigError, "~nosuchuser_zz/c.json"):
+            load_config(Path("~nosuchuser_zz/c.json"))
+
+    def test_unresolvable_home_prefix_in_the_environment_variable_raises(self) -> None:
+        os.environ[CONFIG_ENV_VAR] = "~nosuchuser_zz/c.json"
+        with self.assertRaisesRegex(ConfigError, "~nosuchuser_zz/c.json"):
+            config_path()
+        with self.assertRaisesRegex(ConfigError, "~nosuchuser_zz/c.json"):
+            load_config()
+
 
 class BuilderTests(unittest.TestCase):
     def setUp(self) -> None:

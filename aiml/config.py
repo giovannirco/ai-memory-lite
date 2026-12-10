@@ -80,9 +80,11 @@ _KNOWN_KEYS = frozenset(
 
 def config_path() -> Path:
     value = os.environ.get(CONFIG_ENV_VAR, "")
-    if value:
-        return Path(value).expanduser()
-    return DEFAULT_CONFIG_PATH.expanduser()
+    raw = Path(value) if value else DEFAULT_CONFIG_PATH
+    try:
+        return raw.expanduser()
+    except RuntimeError as err:
+        raise ConfigError(f"{raw}: cannot expand ~: {err}") from err
 
 
 def load_config(path: Optional[Path] = None) -> Config:
@@ -126,7 +128,10 @@ def _read_object(path: Path) -> Dict[str, Any]:
 def _absolute_path(key: str, value: Any) -> Path:
     if not isinstance(value, str):
         raise ConfigError(f"{key}: must be a string")
-    path = Path(value).expanduser()
+    try:
+        path = Path(value).expanduser()
+    except RuntimeError as err:
+        raise ConfigError(f"{key}: cannot expand ~: {err}") from err
     if not path.is_absolute():
         raise ConfigError(f"{key}: must be an absolute path")
     return path
