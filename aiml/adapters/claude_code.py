@@ -6,7 +6,7 @@ import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
-from aiml.adapters.base import AdapterError, ForeignHooksError, InstallChange, InstallError
+from aiml.adapters.base import AdapterError, ForeignHooksError, InstallChange, InstallError, read_current_text
 from aiml.brief import INJECTION_HARD_CAP
 from aiml.event import SESSION_ID_PATTERN, Event, EventKind
 
@@ -24,6 +24,10 @@ _CLI_NAMES = frozenset(cli for _, cli in HOOK_EVENTS)
 _INJECT_LABELS = {"session-start": "SessionStart", "user-prompt-submit": "UserPromptSubmit"}
 _SOURCE_KEYS = {"session-start": "source", "pre-compact": "trigger", "session-end": "reason"}
 SAFE_PATH_PATTERN = r"[A-Za-z0-9_./+@-]+"
+_SAFE_ABSOLUTE_PATTERN = r"/[A-Za-z0-9_./+@-]*"
+COMMAND_PREFIX_PATTERN = rf"{_SAFE_ABSOLUTE_PATTERN} {_SAFE_ABSOLUTE_PATTERN}/aiml\.py"
+INSTALLED_NAME_PATTERN = r"[A-Za-z0-9_.-]+"
+MANIFEST_KEYS = frozenset({"command_prefix", "settings_existed", "files"})
 DEFAULT_POLICY_FILES = (
     Path("/Library/Application Support/ClaudeCode/managed-settings.json"),
     Path("/etc/claude-code/managed-settings.json"),
@@ -31,6 +35,8 @@ DEFAULT_POLICY_FILES = (
 SESSION_END_TIMEOUT_SECONDS = 5
 _DENIED_SUBCOMMANDS = ("pending approve", "pending reject", "install", "uninstall")
 _FOREIGN_MARKERS = ("DAILY_WORK_DIR", "/engine/hooks/")
+_SHELL_SEPARATORS = r"[;&|()]+"
+_MAX_SPLIT_DEPTH = 4
 _SOURCE_KINDS = {
     "session-start": EventKind.SESSION_START,
     "pre-compact": EventKind.PRE_COMPACT,
@@ -80,13 +86,19 @@ def _json_text(data: Any) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
-def _read_text(path: Path) -> Optional[str]:
-    try:
-        return path.read_bytes().decode("utf-8")
-    except FileNotFoundError:
+def _read_json_text(path: Path) -> Optional[str]:
+    text = read_current_text(path)
+    if text is None:
         return None
-    except UnicodeDecodeError as error:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as error:
         raise InstallError(f"{path} is not a JSON object; nothing was changed") from error
+    return text
+
+
+def _is_installed_name(name: str) -> bool:
+    return re.fullmatch(INSTALLED_NAME_PATTERN, name) is not None and name not in (".", "..")
 
 
 def _parse_object(path: Path, text: str) -> Dict[str, Any]:
@@ -181,6 +193,31 @@ def _remove_own_permissions(data: Dict[str, Any], prefix: str) -> None:
         del data["permissions"]
 
 
+def _without_empty_containers(data: Dict[str, Any]) -> Dict[str, Any]:
+    pruned: Dict[str, Any] = json.loads(json.dumps(data))
+    hooks = pruned.get("hooks")
+    if isinstance(hooks, dict):
+        for event in list(hooks):
+            groups = hooks[event]
+            if not isinstance(groups, list):
+                continue
+            kept = [group for group in groups if not (isinstance(group, dict) and group.get("hooks") == [])]
+            if kept:
+                hooks[event] = kept
+            else:
+                del hooks[event]
+        if not hooks:
+            del pruned["hooks"]
+    permissions = pruned.get("permissions")
+    if isinstance(permissions, dict):
+        for key in ("allow", "deny"):
+            if permissions.get(key) == []:
+                del permissions[key]
+        if not permissions:
+            del pruned["permissions"]
+    return pruned
+
+
 def _split_command(command: str) -> List[str]:
     try:
         return shlex.split(command)
@@ -188,11 +225,24 @@ def _split_command(command: str) -> List[str]:
         return command.split()
 
 
+def _command_words(command: str, depth: int = 0) -> List[str]:
+    words: List[str] = []
+    for token in _split_command(command):
+        for piece in re.split(_SHELL_SEPARATORS, token):
+            if not piece:
+                continue
+            if depth < _MAX_SPLIT_DEPTH and re.search(r"\s", piece):
+                words.extend(_command_words(piece, depth + 1))
+            else:
+                words.append(piece)
+    return words
+
+
 def _is_foreign(command: str) -> bool:
     if any(marker in command for marker in _FOREIGN_MARKERS):
         return True
-    tokens = _split_command(command)
-    return "hook" in tokens and any(token.rsplit("/", 1)[-1] == "ai-memory" for token in tokens)
+    words = _command_words(command)
+    return "hook" in words and any(word.rsplit("/", 1)[-1] == "ai-memory" for word in words)
 
 
 def _object_member(container: Dict[str, Any], key: str, path: Path) -> Dict[str, Any]:
@@ -209,44 +259,62 @@ def _list_member(container: Dict[str, Any], key: str, path: Path) -> List[Any]:
     return value
 
 
-def _policy_candidates(bases: Sequence[Path]) -> List[Path]:
+def _policy_candidates(bases: Sequence[Path]) -> Tuple[List[Path], List[str]]:
     candidates: List[Path] = []
+    unreadable: List[str] = []
+    folders: List[Path] = []
     for base in bases:
-        candidates.append(base)
+        if base not in candidates:
+            candidates.append(base)
+        folder = base.parent / "managed-settings.d"
+        if folder in folders or not folder.is_dir():
+            continue
+        folders.append(folder)
         try:
-            candidates.extend(sorted((base.parent / "managed-settings.d").glob("*.json")))
+            candidates.extend(sorted(path for path in folder.iterdir() if path.name.endswith(".json")))
         except OSError:
-            continue
-    return candidates
+            unreadable.append(str(folder))
+    return candidates, unreadable
 
 
-def read_managed_policy(policy_files: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
-    bases = DEFAULT_POLICY_FILES if policy_files is None else tuple(policy_files)
-    merged: Dict[str, Any] = {}
-    files: List[str] = []
-    for candidate in _policy_candidates(bases):
-        try:
-            data = json.loads(candidate.read_bytes().decode("utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        merged.update(data)
-        files.append(str(candidate))
-    strict = merged.get("strictPluginOnlyCustomization")
+def _policy_flags(policy: Dict[str, Any]) -> Dict[str, bool]:
+    strict = policy.get("strictPluginOnlyCustomization")
 
     def strict_blocks(surface: str) -> bool:
         return strict is True or (isinstance(strict, list) and surface in strict)
 
     return {
-        "present": bool(files),
-        "files": files,
-        "hooks_blocked": merged.get("allowManagedHooksOnly") is True or merged.get("disableAllHooks") is True
+        "hooks_blocked": policy.get("allowManagedHooksOnly") is True or policy.get("disableAllHooks") is True
         or strict_blocks("hooks"),
         "skills_blocked": strict_blocks("skills"),
         "agents_blocked": strict_blocks("agents"),
-        "permission_rules_blocked": merged.get("allowManagedPermissionRulesOnly") is True,
+        "permission_rules_blocked": policy.get("allowManagedPermissionRulesOnly") is True,
     }
+
+
+def read_managed_policy(policy_files: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
+    """Report which managed-policy files exist and whether any of them blocks this tool's settings."""
+    bases = DEFAULT_POLICY_FILES if policy_files is None else tuple(policy_files)
+    candidates, unreadable = _policy_candidates(bases)
+    files: List[str] = []
+    flags = _policy_flags({})
+    for candidate in candidates:
+        try:
+            policy = json.loads(candidate.read_bytes().decode("utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            unreadable.append(str(candidate))
+            continue
+        if not isinstance(policy, dict):
+            unreadable.append(str(candidate))
+            continue
+        files.append(str(candidate))
+        for name, blocked in _policy_flags(policy).items():
+            flags[name] = flags[name] or blocked
+    report: Dict[str, Any] = {"present": bool(files or unreadable), "files": files, "unreadable": unreadable}
+    report.update(flags)
+    return report
 
 
 class ClaudeCodeAdapter:
@@ -324,16 +392,63 @@ class ClaudeCodeAdapter:
     def backup_path(self) -> Path:
         return self.claude_dir / "ai-memory-lite" / "settings.backup.json"
 
+    def _symlink_below_claude(self, path: Path) -> Optional[Path]:
+        try:
+            parts = path.relative_to(self.claude_dir).parts
+        except ValueError:
+            return path
+        current = self.claude_dir
+        for part in parts:
+            current = current / part
+            if current.is_symlink():
+                return current
+        return None
+
+    def _check_destination(self, path: Path) -> None:
+        link = self._symlink_below_claude(path)
+        if link is not None:
+            raise InstallError(f"refusing to go through the symbolic link {link}; nothing was changed")
+        if path.exists() and not path.is_file():
+            raise InstallError(f"{path} is not a regular file; nothing was changed")
+
+    def _is_manifest_file(self, item: Any) -> bool:
+        if not isinstance(item, str):
+            return False
+        skills = f"{self.claude_dir / 'skills'}/"
+        agents = f"{self.claude_dir / 'agents'}/"
+        if item.startswith(skills) and item.endswith("/SKILL.md"):
+            name = item[len(skills):-len("/SKILL.md")]
+        elif item.startswith(agents) and item.endswith(".md"):
+            name = item[len(agents):-len(".md")]
+        else:
+            return False
+        path = Path(item)
+        if not _is_installed_name(name) or self._symlink_below_claude(path) is not None:
+            return False
+        return not path.exists() or path.is_file()
+
     def _read_manifest(self) -> Optional[Dict[str, Any]]:
-        text = _read_text(self.manifest_path)
+        damaged = f"{self.manifest_path} is damaged; nothing was changed"
+        if self._symlink_below_claude(self.manifest_path) is not None:
+            raise InstallError(damaged)
+        try:
+            text = read_current_text(self.manifest_path)
+        except InstallError as error:
+            raise InstallError(damaged) from error
         if text is None:
             return None
-        manifest = _parse_object(self.manifest_path, text)
-        files = manifest.get("files")
-        if (not isinstance(manifest.get("command_prefix"), str)
-                or not isinstance(manifest.get("settings_existed"), bool)
-                or not isinstance(files, list) or not all(isinstance(item, str) for item in files)):
-            raise InstallError(f"{self.manifest_path} is damaged; nothing was changed")
+        try:
+            manifest = json.loads(text)
+        except ValueError as error:
+            raise InstallError(damaged) from error
+        if not isinstance(manifest, dict) or set(manifest) != MANIFEST_KEYS:
+            raise InstallError(damaged)
+        prefix = manifest["command_prefix"]
+        files = manifest["files"]
+        if (not isinstance(prefix, str) or re.fullmatch(COMMAND_PREFIX_PATTERN, prefix) is None
+                or not isinstance(manifest["settings_existed"], bool)
+                or not isinstance(files, list) or not all(self._is_manifest_file(item) for item in files)):
+            raise InstallError(damaged)
         return manifest
 
     def _templates(self, tool_dir: Path) -> List[Tuple[Path, Path, str]]:
@@ -341,18 +456,42 @@ class ClaudeCodeAdapter:
         for template in sorted((tool_dir / "skills" / "claude-code").glob("*/SKILL.md.tmpl")):
             found.append((template, self.claude_dir / "skills" / template.parent.name / "SKILL.md", "skill"))
         for template in sorted((tool_dir / "agents" / "claude-code").glob("*.md.tmpl")):
-            found.append((template, self.claude_dir / "agents" / template.name[: -len(".tmpl")], "agent"))
+            name = template.name[: -len(".md.tmpl")]
+            found.append((template, self.claude_dir / "agents" / f"{name}.md", "agent"))
+        for template, destination, kind in found:
+            name = destination.parent.name if kind == "skill" else destination.name[: -len(".md")]
+            if not _is_installed_name(name):
+                raise InstallError(f"refusing the template {template}: its name is not a safe file name")
         return found
+
+    def _template_changes(self, tool_dir: Path, prefix: str, config: Config,
+                          installed: Sequence[str]) -> List[InstallChange]:
+        changes: List[InstallChange] = []
+        for template, destination, kind in self._templates(tool_dir):
+            self._check_destination(destination)
+            old_text = read_current_text(destination)
+            if old_text is not None and str(destination) not in installed:
+                raise InstallError(f"refusing to overwrite {destination}")
+            text = (template.read_text(encoding="utf-8").replace("{{AIML}}", prefix)
+                    .replace("{{MODEL_WORKLOG}}", config.models.worklog)
+                    .replace("{{MODEL_DISTILL}}", config.models.distill))
+            changes.append(InstallChange(destination, f"write {kind} {destination}", text, old_text))
+        return changes
 
     def plan_install(self, tool_dir: Path, python: Path, config: Config) -> List[InstallChange]:
         _check_install_path(python)
         _check_install_path(tool_dir)
         prefix = f"{python} {tool_dir}/aiml.py"
         manifest = self._read_manifest()
-        settings_text = _read_text(self.settings_path)
+        for path in (self.settings_path, self.backup_path, self.manifest_path):
+            self._check_destination(path)
+        settings_text = _read_json_text(self.settings_path)
         data = {} if settings_text is None else _parse_object(self.settings_path, settings_text)
-        prefixes = [prefix] if manifest is None else [manifest["command_prefix"], prefix]
-        _remove_own_hooks(data, prefixes, self.settings_path)
+        old_prefix = None if manifest is None else manifest["command_prefix"]
+        _remove_own_hooks(data, [prefix] if old_prefix in (None, prefix) else [old_prefix, prefix],
+                          self.settings_path)
+        if old_prefix is not None and old_prefix != prefix:
+            _remove_own_permissions(data, old_prefix)
         hooks = _object_member(data, "hooks", self.settings_path)
         foreign = [entry["command"] for entry in _hook_entries(hooks)
                    if isinstance(entry.get("command"), str) and _is_foreign(entry["command"])]
@@ -369,39 +508,43 @@ class ClaudeCodeAdapter:
         for key, rules in (("allow", allow), ("deny", deny)):
             current = _list_member(permissions, key, self.settings_path)
             current.extend(rule for rule in rules if rule not in current)
-        installed = set() if manifest is None else set(manifest["files"])
+        installed: List[str] = [] if manifest is None else manifest["files"]
+        templates = self._template_changes(tool_dir, prefix, config, installed)
+        produced = {str(change.path) for change in templates}
         changes: List[InstallChange] = []
         if settings_text is not None and manifest is None:
-            changes.append(InstallChange(self.backup_path, f"back up {self.settings_path}", settings_text))
-        for template, destination, kind in self._templates(tool_dir):
-            if (destination.exists() or destination.is_symlink()) and str(destination) not in installed:
-                raise InstallError(f"refusing to overwrite {destination}")
-            text = (template.read_text(encoding="utf-8").replace("{{AIML}}", prefix)
-                    .replace("{{MODEL_WORKLOG}}", config.models.worklog)
-                    .replace("{{MODEL_DISTILL}}", config.models.distill))
-            changes.append(InstallChange(destination, f"write {kind} {destination}", text))
+            changes.append(InstallChange(self.backup_path, f"back up {self.settings_path}", settings_text,
+                                         read_current_text(self.backup_path)))
+        for item in sorted(set(installed) - produced):
+            changes.append(InstallChange(Path(item), f"delete {item}, which this version no longer installs", None,
+                                         read_current_text(Path(item))))
         settings_existed = settings_text is not None if manifest is None else manifest["settings_existed"]
         new_manifest = {"command_prefix": prefix, "settings_existed": settings_existed,
-                        "files": [str(change.path) for change in changes if change.path != self.backup_path]}
+                        "files": [str(change.path) for change in templates]}
         changes.append(InstallChange(self.manifest_path, f"write install manifest {self.manifest_path}",
-                                     _json_text(new_manifest)))
+                                     _json_text(new_manifest), read_current_text(self.manifest_path)))
+        changes.extend(templates)
         changes.append(InstallChange(self.settings_path, f"add hooks and permission rules to {self.settings_path}",
-                                     _json_text(data)))
+                                     _json_text(data), settings_text))
         return changes
 
     def plan_uninstall(self) -> List[InstallChange]:
         manifest = self._read_manifest()
         if manifest is None:
             return []
+        for path in (self.settings_path, self.backup_path):
+            self._check_destination(path)
         changes: List[InstallChange] = []
-        settings_text = _read_text(self.settings_path)
+        settings_text = _read_json_text(self.settings_path)
         if settings_text is not None:
             changes.append(self._restore_settings(manifest, settings_text))
         for item in manifest["files"]:
-            changes.append(InstallChange(Path(item), f"delete {item}", None))
-        if self.backup_path.exists():
-            changes.append(InstallChange(self.backup_path, f"delete {self.backup_path}", None))
-        changes.append(InstallChange(self.manifest_path, f"delete {self.manifest_path}", None))
+            changes.append(InstallChange(Path(item), f"delete {item}", None, read_current_text(Path(item))))
+        backup_text = read_current_text(self.backup_path)
+        if backup_text is not None:
+            changes.append(InstallChange(self.backup_path, f"delete {self.backup_path}", None, backup_text))
+        changes.append(InstallChange(self.manifest_path, f"delete {self.manifest_path}", None,
+                                     read_current_text(self.manifest_path)))
         return changes
 
     def _restore_settings(self, manifest: Dict[str, Any], settings_text: str) -> InstallChange:
@@ -409,13 +552,15 @@ class ClaudeCodeAdapter:
         prefix = manifest["command_prefix"]
         _remove_own_hooks(data, [prefix], self.settings_path)
         _remove_own_permissions(data, prefix)
-        backup_text = _read_text(self.backup_path)
-        if backup_text is not None and data == _parse_object(self.backup_path, backup_text):
-            return InstallChange(self.settings_path, f"restore {self.settings_path} from the backup", backup_text)
+        backup_text = _read_json_text(self.backup_path)
+        if backup_text is not None and _without_empty_containers(data) == _without_empty_containers(
+                _parse_object(self.backup_path, backup_text)):
+            return InstallChange(self.settings_path, f"restore {self.settings_path} from the backup", backup_text,
+                                 settings_text)
         if not manifest["settings_existed"] and data == {}:
-            return InstallChange(self.settings_path, f"delete {self.settings_path}", None)
+            return InstallChange(self.settings_path, f"delete {self.settings_path}", None, settings_text)
         return InstallChange(self.settings_path, f"remove hooks and permission rules from {self.settings_path}",
-                             _json_text(data))
+                             _json_text(data), settings_text)
 
     def status(self) -> Dict[str, Any]:
         return {"installed": self.manifest_path.exists(), "managed_policy": read_managed_policy(self.policy_files)}

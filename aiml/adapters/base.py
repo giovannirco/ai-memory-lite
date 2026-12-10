@@ -31,6 +31,7 @@ class InstallChange:
     path: Path
     description: str
     new_text: Optional[str]
+    old_text: Optional[str]
 
 
 class Adapter(Protocol):
@@ -45,7 +46,21 @@ class Adapter(Protocol):
     def plan_uninstall(self) -> List[InstallChange]: ...
 
 
+def read_current_text(path: Path) -> Optional[str]:
+    """Return the file's text, or None when it does not exist."""
+    try:
+        return path.read_bytes().decode("utf-8", errors="surrogateescape")
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise InstallError(f"cannot read {path}: {error.strerror}; nothing was changed") from error
+
+
 def apply_changes(changes: Sequence[InstallChange]) -> None:
+    """Check that no target changed since planning, then write or delete each in order."""
+    for change in changes:
+        if read_current_text(change.path) != change.old_text:
+            raise InstallError(f"{change.path} changed after the plan was made; nothing was changed")
     for change in changes:
         if change.new_text is not None:
             ensure_dir(change.path.parent)

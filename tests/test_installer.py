@@ -183,6 +183,187 @@ class InstallerTests(MemoryCase):
             self.adapter.plan_install(self.tool, PYTHON, self.config)
         self.assertEqual(existing.read_text(encoding="utf-8"), "theirs")
 
+    def write_template(self, relative: str, text: str = "x") -> Path:
+        template = self.tool / relative
+        template.parent.mkdir(parents=True, exist_ok=True)
+        template.write_text(text, encoding="utf-8")
+        return template
+
+    def write_manifest(self, manifest: Any) -> None:
+        text = manifest if isinstance(manifest, str) else json.dumps(manifest)
+        self.adapter.manifest_path.write_text(text, encoding="utf-8")
+
+    def test_damaged_manifest_stops_uninstall_and_install(self) -> None:
+        victim = self.tmp / "victim.txt"
+        victim.write_text("keep", encoding="utf-8")
+        user_hook = {"type": "command", "command": "/bin/sh /opt/u.sh"}
+        user_settings = json.dumps({"hooks": {"Stop": [{"hooks": [user_hook]}]},
+                                    "permissions": {"allow": ["Bash(/bin/sh *)"]}})
+        self.write_settings(user_settings)
+        self.write_template("skills/claude-code/memory-demo/SKILL.md.tmpl")
+        (self.claude / "somedir").mkdir()
+        self.install()
+        good = json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
+        skill = str(self.claude / "skills" / "memory-demo" / "SKILL.md")
+        variants: List[Any] = ['{"command_prefix": "x"', "[]", "null"]
+        for key, value in (("command_prefix", 1), ("command_prefix", "/bin/sh"), ("command_prefix", ""),
+                           ("command_prefix", "/usr/bin/python3 /opt/x;id/aiml.py"),
+                           ("command_prefix", "python3 /opt/tool/aiml.py"),
+                           ("settings_existed", "yes"), ("settings_existed", None), ("files", skill),
+                           ("files", [str(victim)]), ("files", [str(self.claude / ".." / ".claude" / "settings.json")]),
+                           ("files", [str(self.claude / "skills" / ".." / "agents" / "x.md")]),
+                           ("files", [str(self.claude / "settings.json")]), ("files", ["relative/x"]), ("files", [""]),
+                           ("files", [str(self.claude / "somedir")]),
+                           ("files", [str(self.claude / "skills" / "memory-demo")]),
+                           ("files", [str(self.claude / "agents" / "a b.md")]), ("files", [1])):
+            manifest = dict(good)
+            manifest[key] = value
+            variants.append(manifest)
+        variants.append(dict(good, extra=1))
+        variants.append({key: good[key] for key in ("command_prefix", "files")})
+        settings_before = self.settings.read_bytes()
+        for manifest in variants:
+            self.write_manifest(manifest)
+            plans = (self.adapter.plan_uninstall, lambda: self.adapter.plan_install(self.tool, PYTHON, self.config))
+            for plan in plans:
+                with self.assertRaises(InstallError) as caught:
+                    plan()
+                self.assertIn("is damaged; nothing was changed", str(caught.exception), manifest)
+            self.assertEqual(self.settings.read_bytes(), settings_before)
+            self.assertTrue(victim.exists())
+            self.assertTrue(Path(skill).exists())
+
+    def test_manifest_entry_through_a_symlink_is_damaged(self) -> None:
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "SKILL.md").write_text("precious", encoding="utf-8")
+        self.install()
+        (self.claude / "skills").mkdir()
+        (self.claude / "skills" / "memory-demo").symlink_to(outside)
+        manifest = json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
+        manifest["files"] = [str(self.claude / "skills" / "memory-demo" / "SKILL.md")]
+        self.write_manifest(manifest)
+        with self.assertRaises(InstallError):
+            self.adapter.plan_uninstall()
+        self.assertEqual((outside / "SKILL.md").read_text(encoding="utf-8"), "precious")
+
+    def test_symlinked_settings_is_refused(self) -> None:
+        real = self.tmp / "dotfiles" / "settings.json"
+        real.parent.mkdir()
+        real.write_text('{"theme": "x"}', encoding="utf-8")
+        self.claude.mkdir()
+        self.settings.symlink_to(real)
+        with self.assertRaises(InstallError):
+            self.adapter.plan_install(self.tool, PYTHON, self.config)
+        self.settings.unlink()
+        self.install()
+        self.settings.unlink()
+        self.settings.symlink_to(real)
+        with self.assertRaises(InstallError):
+            self.adapter.plan_uninstall()
+        self.assertTrue(self.settings.is_symlink())
+
+    def test_symlinked_destination_folder_is_refused(self) -> None:
+        outside = self.tmp / "dot-skills"
+        outside.mkdir()
+        self.claude.mkdir()
+        (self.claude / "skills").symlink_to(outside)
+        self.write_template("skills/claude-code/memory-demo/SKILL.md.tmpl")
+        with self.assertRaises(InstallError):
+            self.adapter.plan_install(self.tool, PYTHON, self.config)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_unsafe_template_names_are_refused(self) -> None:
+        self.write_template("agents/claude-code/a b.md.tmpl")
+        with self.assertRaises(InstallError):
+            self.adapter.plan_install(self.tool, PYTHON, self.config)
+
+    def test_empty_containers_round_trip_to_the_exact_bytes(self) -> None:
+        for text in ('{"permissions":{"allow":["Bash(ls)"],"deny":[]}}', '{"hooks":{}}', '{"hooks":{"Stop":[]}}\n',
+                     '{"theme":"x","permissions":{}}\r\n', "{}"):
+            self.write_settings(text)
+            self.install()
+            self.uninstall()
+            self.assertEqual(self.settings.read_bytes(), text.encode("utf-8"), text)
+
+    def test_reinstall_from_another_path_leaves_nothing_of_the_old_one(self) -> None:
+        self.write_settings(ORIGINAL)
+        self.write_template("skills/claude-code/memory-old/SKILL.md.tmpl")
+        self.install()
+        (self.tool / "skills" / "claude-code" / "memory-old" / "SKILL.md.tmpl").unlink()
+        other = self.tmp / "other-tool"
+        other.mkdir()
+        apply_changes(self.adapter.plan_install(other, PYTHON, self.config))
+        other_prefix = "/usr/bin/python3 %s/aiml.py" % other
+        self.assertEqual(self.data()["permissions"]["allow"], ["Bash(%s *)" % other_prefix])
+        self.assertTrue(all(rule.startswith("Bash(%s " % other_prefix) for rule in self.data()["permissions"]["deny"]))
+        self.assertFalse((self.claude / "skills" / "memory-old").exists())
+        self.uninstall()
+        self.assertEqual(self.settings.read_bytes(), ORIGINAL.encode("utf-8"))
+
+    def test_changes_made_after_planning_stop_the_apply(self) -> None:
+        self.write_settings('{"theme": "x"}')
+        plan = self.adapter.plan_install(self.tool, PYTHON, self.config)
+        self.write_settings('{"theme": "x", "model": "opus"}')
+        with self.assertRaises(InstallError):
+            apply_changes(plan)
+        self.assertFalse(self.adapter.manifest_path.exists())
+        self.assertEqual(self.data(), {"theme": "x", "model": "opus"})
+        self.install()
+        plan = self.adapter.plan_uninstall()
+        edited = self.data()
+        edited["env"] = {"A": "1"}
+        self.settings.write_text(json.dumps(edited), encoding="utf-8")
+        with self.assertRaises(InstallError):
+            apply_changes(plan)
+        self.assertEqual(self.data(), edited)
+
+    def test_a_file_that_appears_after_planning_stops_the_apply(self) -> None:
+        self.write_template("skills/claude-code/memory-demo/SKILL.md.tmpl")
+        plan = self.adapter.plan_install(self.tool, PYTHON, self.config)
+        existing = self.claude / "skills" / "memory-demo" / "SKILL.md"
+        existing.parent.mkdir(parents=True)
+        existing.write_text("theirs", encoding="utf-8")
+        with self.assertRaises(InstallError):
+            apply_changes(plan)
+        self.assertEqual(existing.read_text(encoding="utf-8"), "theirs")
+
+    def test_hooks_inside_shell_scripts_are_foreign(self) -> None:
+        for foreign in ("bash -c '/opt/bin/ai-memory hook --event stop'", "ai-memory hook;true",
+                        "sh -c \"cd /x && (ai-memory hook --event stop)\""):
+            self.write_settings(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": foreign}]}]}}))
+            with self.assertRaises(ForeignHooksError, msg=foreign):
+                self.adapter.plan_install(self.tool, PYTHON, self.config)
+        for harmless in ("grep ai-memory hook.log", "/usr/bin/ai-memory status && /x/hook"):
+            hook = {"type": "command", "command": harmless}
+            self.write_settings(json.dumps({"hooks": {"Stop": [{"hooks": [hook]}]}}))
+            self.adapter.plan_install(self.tool, PYTHON, self.config)
+
+    def test_write_order_puts_the_manifest_before_the_files_it_owns(self) -> None:
+        self.write_settings("{}")
+        self.write_template("skills/claude-code/memory-demo/SKILL.md.tmpl")
+        self.write_template("agents/claude-code/memory-worklog.md.tmpl")
+        self.install()
+        self.write_template("skills/claude-code/memory-gone/SKILL.md.tmpl")
+        self.install()
+        (self.tool / "skills" / "claude-code" / "memory-gone" / "SKILL.md.tmpl").unlink()
+        paths = [change.path for change in self.adapter.plan_install(self.tool, PYTHON, self.config)]
+        self.assertEqual(paths, [self.claude / "skills" / "memory-gone" / "SKILL.md", self.adapter.manifest_path,
+                                 self.claude / "skills" / "memory-demo" / "SKILL.md",
+                                 self.claude / "agents" / "memory-worklog.md", self.settings])
+        self.uninstall()
+        self.write_settings("{}")
+        paths = [change.path for change in self.adapter.plan_install(self.tool, PYTHON, self.config)]
+        self.assertEqual(paths[:2], [self.adapter.backup_path, self.adapter.manifest_path])
+
+    def test_wrong_type_permission_lists_stop_the_install(self) -> None:
+        for text in ('{"permissions": {"allow": null}}', '{"permissions": {"deny": "x"}}',
+                     '{"permissions": {"allow": {}}}', '{"permissions": []}'):
+            self.write_settings(text)
+            with self.assertRaises(InstallError):
+                self.adapter.plan_install(self.tool, PYTHON, self.config)
+            self.assertEqual(self.settings.read_text(encoding="utf-8"), text)
+
 
 class ManagedPolicyTests(MemoryCase):
     def test_no_policy(self) -> None:
@@ -194,7 +375,7 @@ class ManagedPolicyTests(MemoryCase):
         policy.write_text(json.dumps({"allowManagedHooksOnly": True, "strictPluginOnlyCustomization": ["skills"],
                                       "allowManagedPermissionRulesOnly": True}), encoding="utf-8")
         report = read_managed_policy([policy])
-        self.assertEqual(report, {"present": True, "files": [str(policy)], "hooks_blocked": True,
+        self.assertEqual(report, {"present": True, "files": [str(policy)], "unreadable": [], "hooks_blocked": True,
                                   "skills_blocked": True, "agents_blocked": False, "permission_rules_blocked": True})
 
     def test_strict_customization_true_blocks_everything(self) -> None:
@@ -203,3 +384,34 @@ class ManagedPolicyTests(MemoryCase):
         report = read_managed_policy([policy])
         self.assertEqual((report["hooks_blocked"], report["skills_blocked"], report["agents_blocked"]),
                          (True, True, True))
+
+    def write_policy(self, base_object: Any, *dropins: Any) -> Path:
+        base = self.tmp / "managed-settings.json"
+        if base_object is not None:
+            base.write_text(json.dumps(base_object), encoding="utf-8")
+        folder = self.tmp / "managed-settings.d"
+        folder.mkdir()
+        for index, dropin in enumerate(dropins):
+            text = dropin if isinstance(dropin, str) else json.dumps(dropin)
+            (folder / ("%02d.json" % index)).write_text(text, encoding="utf-8")
+        return base
+
+    def test_flags_combine_across_files(self) -> None:
+        base = self.write_policy({"allowManagedHooksOnly": True, "strictPluginOnlyCustomization": ["hooks"]},
+                                 {"allowManagedHooksOnly": False, "strictPluginOnlyCustomization": ["agents"]})
+        report = read_managed_policy([base])
+        self.assertEqual((report["hooks_blocked"], report["agents_blocked"], report["skills_blocked"]),
+                         (True, True, False))
+        self.assertEqual(len(report["files"]), 2)
+
+    def test_drop_in_alone_counts(self) -> None:
+        report = read_managed_policy([self.write_policy(None, {"disableAllHooks": True})])
+        self.assertEqual((report["present"], report["hooks_blocked"]), (True, True))
+
+    def test_unreadable_files_are_listed(self) -> None:
+        base = self.write_policy({"disableAllHooks": True}, "{bad", "[1]")
+        report = read_managed_policy([base, self.tmp / "missing.json"])
+        folder = self.tmp / "managed-settings.d"
+        self.assertEqual(report["files"], [str(base)])
+        self.assertEqual(report["unreadable"], [str(folder / "00.json"), str(folder / "01.json")])
+        self.assertTrue(report["hooks_blocked"])
