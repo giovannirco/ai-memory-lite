@@ -113,9 +113,16 @@ def _commit_capture(event: Event, key: str, state_file: Path, config: Config, pa
                                                        + ", ".join(result.skipped_files)))
 
 
+def _timeout_count(state: Dict[str, Any]) -> int:
+    value = state.get("commit_timeouts", 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
 def _record_commit_result(event: Event, result: gitrepo.CommitResult, state_file: Path, paths: MemoryPaths) -> None:
     if result.reason == "timeout":
-        count = int(read_json(state_file, {}).get("commit_timeouts", 0)) + 1
+        count = _timeout_count(read_json(state_file, {})) + 1
         update_json(state_file, {"commit_timeouts": count})
         if count == COMMIT_TIMEOUTS_REPORTED_AT:
             health.log_error(paths, "commit", RuntimeError("the capture commit timed out %d times in a row"

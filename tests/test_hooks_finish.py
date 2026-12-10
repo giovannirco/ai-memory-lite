@@ -243,3 +243,11 @@ class FinishEventTests(MemoryCase):
         self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="reply")
         self.assertEqual(git_commit_count(self.root), 1)
         self.assertEqual(self.state()["last_commit_ts"], "2026-12-10T14:02:00Z")
+
+    def test_a_malformed_timeout_count_is_treated_as_zero(self) -> None:
+        timeout = CommitResult(committed=False, reason="timeout")
+        self.run_event(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="one")
+        update_json(self.paths.session_state_file(SID), {"commit_timeouts": "many"})
+        with mock.patch("aiml.hooks.gitrepo.commit_paths", return_value=timeout):
+            self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="a")
+        self.assertEqual(self.state()["commit_timeouts"], 1)
