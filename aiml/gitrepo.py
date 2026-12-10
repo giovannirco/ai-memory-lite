@@ -223,18 +223,27 @@ def _scan(path: Path, code: str, redactor: Redactor) -> str:
     return _SKIP if redactor.find(text) else _COMMIT
 
 
-def _unstage(root: Path, paths: Sequence[str], deadline: float) -> None:
+def _head(root: Path, deadline: float) -> Optional[str]:
+    try:
+        return _run_git(root, ["rev-parse", "-q", "--verify", "HEAD"], deadline - time.monotonic()).strip()
+    except _GitTimeout:
+        raise
+    except GitError:
+        return None
+
+
+def _head_moved(root: Path, head_before: Optional[str], deadline: float) -> bool:
+    try:
+        return _head(root, deadline) not in (None, head_before)
+    except _GitTimeout:
+        return False
+
+
+def _unstage(root: Path, paths: Sequence[str], head: Optional[str], deadline: float) -> None:
     if not paths:
         return
+    command = ["reset", "-q", "--"] if head is not None else ["rm", "--cached", "--ignore-unmatch", "-q", "--"]
     try:
-        try:
-            _run_git(root, ["rev-parse", "-q", "--verify", "HEAD"], deadline - time.monotonic())
-            has_head = True
-        except _GitTimeout:
-            raise
-        except GitError:
-            has_head = False
-        command = ["reset", "-q", "--"] if has_head else ["rm", "--cached", "-q", "--"]
         _run_git(root, [*command, *paths], deadline - time.monotonic())
     except GitError as err:
         raise GitError("could not unstage after a failed commit, left staged: " + ", ".join(paths) + ": "
@@ -280,11 +289,14 @@ def commit_paths(
         files: List[str] = []
         skipped_list: List[str] = []
         complete = True
+        slowest = 0.0
         for rel in sorted(codes):
-            if time.monotonic() >= scan_deadline:
+            now = time.monotonic()
+            if now >= scan_deadline or (files and now + slowest > scan_deadline):
                 complete = False
                 break
             verdict = _scan(root / rel, codes[rel], redactor)
+            slowest = max(slowest, time.monotonic() - now)
             if verdict == _COMMIT:
                 files.append(rel)
             elif verdict == _SKIP:
@@ -297,18 +309,30 @@ def commit_paths(
         staged = [rel for rel in files if os.path.lexists(root / rel) or codes[rel][1:] == "D"]
         clean_before = [rel for rel in staged if codes[rel] == "??" or codes[rel][0] == " "]
         try:
+            head_before = _head(root, work_deadline)
+        except _GitTimeout:
+            return CommitResult(False, "timeout", skipped)
+        if head_before is None:
+            clean_before = [rel for rel in clean_before if codes[rel] == "??"]
+        try:
             if staged:
                 _run_git(root, ["add", "--", *staged], work_deadline - time.monotonic())
-            tracked = [rel for rel in files if codes[rel] not in ("AD", "RD", "CD")]
-            if not tracked:
-                return CommitResult(False, "nothing", skipped)
+        except _GitTimeout:
+            _unstage(root, clean_before, head_before, deadline)
+            return CommitResult(False, "timeout", skipped)
+        tracked = [rel for rel in files if codes[rel] not in ("AD", "RD", "CD")]
+        if not tracked:
+            return CommitResult(False, "nothing", skipped)
+        try:
             _run_git(root, ["commit", "-q", "-m", message, "--", *tracked], work_deadline - time.monotonic(),
                      sign=sign)
         except _GitTimeout:
-            _unstage(root, clean_before, deadline)
+            if _head_moved(root, head_before, deadline):
+                return CommitResult(True, "partial", skipped)
+            _unstage(root, clean_before, head_before, deadline)
             return CommitResult(False, "timeout", skipped)
         except GitError:
-            _unstage(root, clean_before, deadline)
+            _unstage(root, clean_before, head_before, deadline)
             raise
         if not complete:
             return CommitResult(True, "partial", skipped)

@@ -798,6 +798,107 @@ class CommitPathsTests(unittest.TestCase):
         self.assertEqual(len(git(self.repo, "ls-files", "projects/acme-api/sessions").split()), 60)
         self.assertEqual(git(self.repo, "status", "--porcelain", "--untracked-files=all").strip(), "")
 
+    def test_a_backlog_of_near_cap_files_drains_under_a_tight_budget(self) -> None:
+        for index in range(12):
+            write_atomic(self.sessions / ("page-%02d.md" % index), "x" * (SCAN_MAX_BYTES - 1000))
+        real_monotonic = time.monotonic
+        skew = [0.0]
+
+        class SlowRedactor(Redactor):
+            def find(self, text: str) -> list:
+                skew[0] += 0.18
+                return []
+
+        results: List[CommitResult] = []
+        with mock.patch.object(time, "monotonic", lambda: real_monotonic() + skew[0]):
+            while len(results) < 14 and (not results or results[-1].reason != "committed"):
+                results.append(self.commit(redactor=SlowRedactor(), timeout=0.5))
+        self.assertTrue(all(result.committed for result in results))
+        self.assertEqual(results[-1].reason, "committed")
+        self.assertLessEqual(len(results), 12)
+        self.assertEqual(len(git(self.repo, "ls-files", "projects/acme-api/sessions").split()), 12)
+
+    def test_a_commit_that_lands_before_its_timeout_is_reported_as_partial(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        real_run_git = gitrepo._run_git
+
+        def fake(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            output = real_run_git(repo_root, args, timeout, sign)
+            if args[0] == "commit":
+                raise gitrepo._GitTimeout("git commit timed out")
+            return output
+
+        with mock.patch("aiml.gitrepo._run_git", fake):
+            result = self.commit()
+        self.assertEqual(result, CommitResult(committed=True, reason="partial", skipped_files=()))
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/a.md"])
+        self.assertEqual(self.staged(self.repo), [])
+
+    def test_a_failed_add_keeps_its_own_error_and_runs_no_cleanup(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        real_run_git = gitrepo._run_git
+        calls: List[str] = []
+
+        def fake(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            calls.append(args[0])
+            if args[0] == "add":
+                raise GitError("git add failed: index.lock exists")
+            return real_run_git(repo_root, args, timeout, sign)
+
+        with mock.patch("aiml.gitrepo._run_git", fake), self.assertRaises(GitError) as caught:
+            self.commit()
+        self.assertEqual(str(caught.exception), "git add failed: index.lock exists")
+        self.assertNotIn("reset", calls)
+        self.assertNotIn("rm", calls)
+
+    def test_an_add_that_timed_out_before_staging_in_a_repository_without_commits_is_a_timeout(self) -> None:
+        paths = make_memory_root(self.tmp / "fresh")
+        sessions = paths.sessions_dir("acme-api")
+        write_atomic(sessions / "a.md", "v1")
+        real_run_git = gitrepo._run_git
+
+        def fake(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            if args[0] == "add":
+                raise gitrepo._GitTimeout("git add timed out")
+            return real_run_git(repo_root, args, timeout, sign)
+
+        with mock.patch("aiml.gitrepo._run_git", fake):
+            result = self.commit(repo_root=paths.root, pathspecs=[sessions], lock_file=paths.commit_lock())
+        self.assertEqual(result.reason, "timeout")
+        self.assertEqual(git(paths.root, "ls-files", "--stage"), "")
+
+    def test_a_head_lookup_that_times_out_is_a_timeout_with_nothing_staged(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        real_run_git = gitrepo._run_git
+
+        def fake(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            if args[0] == "rev-parse":
+                raise gitrepo._GitTimeout("git rev-parse timed out")
+            return real_run_git(repo_root, args, timeout, sign)
+
+        with mock.patch("aiml.gitrepo._run_git", fake):
+            self.assertEqual(self.commit().reason, "timeout")
+        self.assertEqual(self.staged(self.repo), [])
+
+    def test_a_failed_head_lookup_never_stages_the_removal_of_a_tracked_file(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        self.commit()
+        write_atomic(self.sessions / "a.md", "v2")
+        real_run_git = gitrepo._run_git
+
+        def fake(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            if args[0] == "rev-parse":
+                raise GitError("git rev-parse failed")
+            if args[0] == "commit":
+                raise GitError("git commit failed")
+            return real_run_git(repo_root, args, timeout, sign)
+
+        with mock.patch("aiml.gitrepo._run_git", fake), self.assertRaises(GitError):
+            self.commit()
+        self.assertNotIn("D", git(self.repo, "diff", "--cached", "--name-status").split())
+        self.assertEqual(git(self.repo, "ls-files", "projects/acme-api/sessions").split(),
+                         ["projects/acme-api/sessions/a.md"])
+
 
 if __name__ == "__main__":
     unittest.main()
