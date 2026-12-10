@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+import dataclasses
+import fnmatch
+import re
+from datetime import datetime, timedelta
+from pathlib import Path, PurePosixPath
+from typing import List, Optional
+
+from aiml.config import Config
+from aiml.event import SESSION_ID_PATTERN, Event, EventKind, event_from_json, event_to_json
+from aiml.identity import ProjectIdentity
+from aiml.redact import Redactor, redact_and_cap
+from aiml.storage import MemoryPaths, append_line
+
+PROMPT_MAX_BYTES = 16384
+TOOL_RESULT_MAX_BYTES = 2000
+ASSISTANT_MAX_BYTES = 2000
+
+
+def is_captured(identity: ProjectIdentity, cwd: Path, config: Config) -> bool:
+    """Decide capture from the marker, else from whether the repository root lies inside a capture root."""
+    if identity.marker is not None and identity.marker.capture is not None:
+        return identity.marker.capture
+    repo_root = identity.repo_root.resolve()
+    for capture_root in config.capture_roots:
+        resolved_root = capture_root.resolve()
+        if repo_root == resolved_root or resolved_root in repo_root.parents:
+            return True
+    return False
+
+
+def is_path_ignored(identity: ProjectIdentity, file_path: Optional[str]) -> bool:
+    """Match the original, unredacted path against the marker's ignore globs."""
+    if identity.marker is None or not identity.marker.ignore_paths or not file_path:
+        return False
+    path = PurePosixPath(file_path.replace("\\", "/"))
+    repo_root = PurePosixPath(identity.repo_root.as_posix())
+    if path == repo_root or repo_root in path.parents:
+        path = path.relative_to(repo_root)
+    candidate = str(path)
+    for glob in identity.marker.ignore_paths:
+        pattern = glob.replace("**", "*")
+        if fnmatch.fnmatchcase(candidate, pattern) or fnmatch.fnmatchcase(path.name, pattern):
+            return True
+    return False
+
+
+def _text_cap(kind: EventKind) -> int:
+    if kind == EventKind.USER_PROMPT:
+        return PROMPT_MAX_BYTES
+    if kind == EventKind.TOOL_RESULT:
+        return TOOL_RESULT_MAX_BYTES
+    return ASSISTANT_MAX_BYTES
+
+
+def sanitize_event(event: Event, redactor: Redactor) -> Event:
+    text = None if event.text is None else redact_and_cap(redactor, event.text, _text_cap(event.kind))
+    file_path = None if event.file_path is None else redactor.scrub(event.file_path)
+    return dataclasses.replace(event, text=text, file_path=file_path)
+
+
+def append_event(paths: MemoryPaths, project_key: str, event: Event) -> None:
+    append_line(paths.raw_file(project_key, event.session_id), event_to_json(event))
+
+
+def read_events(paths: MemoryPaths, project_key: str, session_id: str) -> List[Event]:
+    try:
+        data = paths.raw_file(project_key, session_id).read_bytes()
+    except FileNotFoundError:
+        return []
+    events: List[Event] = []
+    for line in data.decode("utf-8", errors="replace").split("\n"):
+        if not line.strip():
+            continue
+        try:
+            events.append(event_from_json(line))
+        except ValueError:
+            continue
+    return events
+
+
+def list_session_ids(paths: MemoryPaths, project_key: str) -> List[str]:
+    raw_dir = paths.raw_dir(project_key)
+    if not raw_dir.is_dir():
+        return []
+    return sorted(
+        entry.stem
+        for entry in raw_dir.glob("*.jsonl")
+        if entry.is_file() and re.fullmatch(SESSION_ID_PATTERN, entry.stem) is not None
+    )
+
+
+def _folder_names(folder: Path) -> List[str]:
+    if not folder.is_dir():
+        return []
+    return [entry.name for entry in folder.iterdir() if entry.is_dir()]
+
+
+def list_project_keys(paths: MemoryPaths) -> List[str]:
+    names = set(_folder_names(paths.projects_dir())) | set(_folder_names(paths.local_dir() / "raw"))
+    return sorted(names)
+
+
+def prune_raw(paths: MemoryPaths, retention_days: int, now: datetime) -> int:
+    if retention_days <= 0:
+        return 0
+    cutoff = (now - timedelta(days=retention_days)).timestamp()
+    raw_root = paths.local_dir() / "raw"
+    if not raw_root.is_dir():
+        return 0
+    deleted = 0
+    for key_dir in raw_root.iterdir():
+        if not key_dir.is_dir():
+            continue
+        for raw_file in key_dir.glob("*.jsonl"):
+            if raw_file.is_file() and raw_file.stat().st_mtime < cutoff:
+                raw_file.unlink()
+                deleted += 1
+    return deleted
