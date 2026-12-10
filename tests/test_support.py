@@ -66,7 +66,7 @@ class EntryPointTests(unittest.TestCase):
     def test_run_cli_prints_usage_and_returns_one(self) -> None:
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.tmp)
-        for args in ([], ["status"], ["--help"]):
+        for args in ([], ["no-such-command"]):
             with self.subTest(args=args):
                 done = run_cli(args)
                 self.assertEqual((done.returncode, done.stdout), (1, ""))
