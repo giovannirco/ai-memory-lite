@@ -7,9 +7,10 @@ import sys
 import time
 import unittest
 from pathlib import Path
-from typing import List
+from typing import List, Sequence
 from unittest import mock
 
+from aiml import gitrepo
 from aiml.gitrepo import (
     GIT_TIMEOUT_SECONDS,
     SCAN_MAX_BYTES,
@@ -633,7 +634,6 @@ class CommitPathsTests(unittest.TestCase):
         self.assertEqual(git_log(other), [])
         self.assertEqual((other / ".git" / "index").read_bytes(), other_index)
 
-
     def test_scan_size_cap(self) -> None:
         self.assertEqual(SCAN_MAX_BYTES, 262144)
 
@@ -689,6 +689,115 @@ class CommitPathsTests(unittest.TestCase):
         self.assertEqual(result, CommitResult(committed=True, reason="committed",
                                               skipped_files=("projects/acme-api/sessions/growing.md",)))
         self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/clean.md"])
+
+    def staged(self, repo: Path) -> List[str]:
+        return sorted(git(repo, "diff", "--cached", "--name-only").split())
+
+    def fail_signing(self, repo: Path) -> None:
+        signer = self.tmp / "failing-signer"
+        signer.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        signer.chmod(0o755)
+        git(repo, "config", "gpg.program", str(signer))
+        git(repo, "config", "commit.gpgsign", "true")
+
+    def commit_times_out(self) -> "mock._patch[object]":
+        real_run_git = gitrepo._run_git
+
+        def fake(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            if args[0] == "commit":
+                raise gitrepo._GitTimeout("git commit timed out")
+            return real_run_git(repo_root, args, timeout, sign)
+
+        return mock.patch("aiml.gitrepo._run_git", fake)
+
+    def test_a_commit_that_fails_to_sign_leaves_nothing_staged(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        self.fail_signing(self.repo)
+        before = self.head()
+        with self.assertRaises(GitError):
+            self.commit(sign=True)
+        self.assertEqual(self.staged(self.repo), [])
+        self.assertEqual(self.head(), before)
+        self.assertIn("?? projects/acme-api/sessions/a.md",
+                      git(self.repo, "status", "--porcelain", "--untracked-files=all"))
+
+    def test_a_commit_timeout_leaves_new_modified_and_deleted_files_unstaged(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        write_atomic(self.sessions / "gone.md", "v1")
+        self.commit()
+        write_atomic(self.sessions / "a.md", "v2")
+        (self.sessions / "gone.md").unlink()
+        write_atomic(self.sessions / "new.md", "v1")
+        with self.commit_times_out():
+            self.assertEqual(self.commit().reason, "timeout")
+        self.assertEqual(self.staged(self.repo), [])
+        self.assertEqual(sorted(git(self.repo, "status", "--porcelain", "--untracked-files=all").splitlines()),
+                         [" D projects/acme-api/sessions/gone.md", " M projects/acme-api/sessions/a.md",
+                          "?? projects/acme-api/sessions/new.md"])
+
+    def test_owner_staged_changes_stay_staged_after_a_failed_commit(self) -> None:
+        write_atomic(self.sessions / "kept.md", "v1")
+        self.commit()
+        write_atomic(self.repo / "users-staged.txt", "mine")
+        write_atomic(self.sessions / "owner.md", "owner page")
+        write_atomic(self.sessions / "kept.md", "owner edit")
+        git(self.repo, "add", "users-staged.txt", "projects/acme-api/sessions/owner.md",
+            "projects/acme-api/sessions/kept.md")
+        index_before = git(self.repo, "ls-files", "--stage")
+        write_atomic(self.sessions / "tool.md", "tool page")
+        self.fail_signing(self.repo)
+        with self.assertRaises(GitError):
+            self.commit(sign=True)
+        self.assertEqual(self.staged(self.repo), ["projects/acme-api/sessions/kept.md",
+                                                  "projects/acme-api/sessions/owner.md", "users-staged.txt"])
+        self.assertEqual(git(self.repo, "ls-files", "--stage"), index_before)
+
+    def test_a_failed_first_commit_in_a_repository_without_commits_leaves_nothing_staged(self) -> None:
+        paths = make_memory_root(self.tmp / "fresh")
+        sessions = paths.sessions_dir("acme-api")
+        write_atomic(sessions / "a.md", "v1")
+        self.fail_signing(paths.root)
+        with self.assertRaises(GitError):
+            self.commit(repo_root=paths.root, pathspecs=[sessions], lock_file=paths.commit_lock(), sign=True)
+        self.assertEqual(git(paths.root, "ls-files", "--stage"), "")
+        self.assertEqual(git_log(paths.root), [])
+
+    def test_a_cleanup_that_fails_raises_git_error_naming_the_staged_files(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        real_run_git = gitrepo._run_git
+
+        def fake(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            if args[0] == "commit":
+                raise gitrepo._GitTimeout("git commit timed out")
+            if args[0] in ("reset", "rm"):
+                raise GitError("git " + args[0] + " failed: index.lock exists")
+            return real_run_git(repo_root, args, timeout, sign)
+
+        with mock.patch("aiml.gitrepo._run_git", fake), self.assertRaises(GitError) as caught:
+            self.commit()
+        self.assertIn("projects/acme-api/sessions/a.md", str(caught.exception))
+
+    def test_a_backlog_too_large_to_scan_in_one_call_is_committed_over_several_calls(self) -> None:
+        for index in range(60):
+            write_atomic(self.sessions / ("page-%02d.md" % index), "x" * 100000)
+        real_monotonic = time.monotonic
+        skew = [0.0]
+
+        class SlowRedactor(Redactor):
+            def find(self, text: str) -> list:
+                skew[0] += 0.06
+                return []
+
+        results: List[CommitResult] = []
+        with mock.patch.object(time, "monotonic", lambda: real_monotonic() + skew[0]):
+            while len(results) < 12 and (not results or results[-1].reason != "committed"):
+                results.append(self.commit(redactor=SlowRedactor(), timeout=1.0))
+        self.assertEqual(results[0], CommitResult(committed=True, reason="partial", skipped_files=()))
+        self.assertEqual(results[-1].reason, "committed")
+        self.assertLessEqual(len(results), 10)
+        self.assertEqual(len(git(self.repo, "ls-files", "projects/acme-api/sessions").split()), 60)
+        self.assertEqual(git(self.repo, "status", "--porcelain", "--untracked-files=all").strip(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,6 @@ from aiml.storage import update_json
 from tests.builders import SID, MemoryCase, ev, git_commit_count, git_last_message, git_tracked
 
 
-
 def git_staged(root: Path) -> List[str]:
     done = subprocess.run(["git", "-C", str(root), "diff", "--cached", "--name-only"], capture_output=True,
                           text=True, check=True)
@@ -187,7 +186,7 @@ class FinishEventTests(MemoryCase):
             finish_event(event, self.config, 10.0)
             commit.assert_not_called()
 
-    def test_files_left_staged_by_a_timed_out_commit_are_committed_by_the_next_hook(self) -> None:
+    def test_a_timed_out_commit_leaves_nothing_staged_and_the_next_hook_commits(self) -> None:
         real_run_git = gitrepo._run_git
         timed_out: List[bool] = []
 
@@ -202,9 +201,7 @@ class FinishEventTests(MemoryCase):
             self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="reply")
         self.assertEqual(timed_out, [True])
         self.assertNotIn("last_commit_ts", self.state())
-        self.assertEqual(git_staged(self.root), ["projects/api/_meta.md",
-                                                 "projects/api/handoffs/open/auto-sess-0001.md",
-                                                 "projects/api/sessions/2026-12-10-sess-000.md"])
+        self.assertEqual(git_staged(self.root), [])
         self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:03:00Z", text="again")
         self.assertEqual(git_commit_count(self.root), 1)
         self.assertEqual(git_staged(self.root), [])

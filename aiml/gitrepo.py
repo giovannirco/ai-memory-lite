@@ -16,6 +16,8 @@ from aiml.storage import FILE_MODE, TEMP_FILE_PREFIX, ensure_dir
 GIT_TIMEOUT_SECONDS = 1.5
 TERMINATE_GRACE_SECONDS = 0.5
 SCAN_MAX_BYTES = 262144
+SCAN_SHARE = 0.5
+CLEANUP_SHARE = 0.25
 COMMIT_USER_NAME = "ai-memory-lite"
 COMMIT_USER_EMAIL = "ai-memory-lite@localhost"
 
@@ -221,6 +223,24 @@ def _scan(path: Path, code: str, redactor: Redactor) -> str:
     return _SKIP if redactor.find(text) else _COMMIT
 
 
+def _unstage(root: Path, paths: Sequence[str], deadline: float) -> None:
+    if not paths:
+        return
+    try:
+        try:
+            _run_git(root, ["rev-parse", "-q", "--verify", "HEAD"], deadline - time.monotonic())
+            has_head = True
+        except _GitTimeout:
+            raise
+        except GitError:
+            has_head = False
+        command = ["reset", "-q", "--"] if has_head else ["rm", "--cached", "-q", "--"]
+        _run_git(root, [*command, *paths], deadline - time.monotonic())
+    except GitError as err:
+        raise GitError("could not unstage after a failed commit, left staged: " + ", ".join(paths) + ": "
+                       + str(err)) from err
+
+
 def _open_lock(lock_file: Path) -> int:
     try:
         ensure_dir(lock_file.parent)
@@ -250,30 +270,48 @@ def commit_paths(
             return CommitResult(False, "locked")
         except OSError as err:
             raise GitError("cannot take commit lock " + str(lock_file) + ": " + str(err)) from err
+        start = time.monotonic()
+        scan_deadline = start + timeout * SCAN_SHARE
+        work_deadline = deadline - timeout * CLEANUP_SHARE
         try:
-            codes = _status_codes(root, _relative_specs(root, pathspecs), deadline - time.monotonic())
-            files: List[str] = []
-            skipped_list: List[str] = []
-            for rel in sorted(codes):
-                if time.monotonic() >= deadline:
-                    return CommitResult(False, "timeout")
-                verdict = _scan(root / rel, codes[rel], redactor)
-                if verdict == _COMMIT:
-                    files.append(rel)
-                elif verdict == _SKIP:
-                    skipped_list.append(rel)
-            skipped = tuple(sorted(skipped_list))
-            if not files:
-                return CommitResult(False, "nothing", skipped)
-            staged = [rel for rel in files if os.path.lexists(root / rel) or codes[rel][1:] == "D"]
+            codes = _status_codes(root, _relative_specs(root, pathspecs), work_deadline - time.monotonic())
+        except _GitTimeout:
+            return CommitResult(False, "timeout")
+        files: List[str] = []
+        skipped_list: List[str] = []
+        complete = True
+        for rel in sorted(codes):
+            if time.monotonic() >= scan_deadline:
+                complete = False
+                break
+            verdict = _scan(root / rel, codes[rel], redactor)
+            if verdict == _COMMIT:
+                files.append(rel)
+            elif verdict == _SKIP:
+                skipped_list.append(rel)
+        skipped = tuple(sorted(skipped_list))
+        if not files:
+            return CommitResult(False, "nothing" if complete else "timeout", skipped)
+        if work_deadline - time.monotonic() <= 0:
+            return CommitResult(False, "timeout", skipped)
+        staged = [rel for rel in files if os.path.lexists(root / rel) or codes[rel][1:] == "D"]
+        clean_before = [rel for rel in staged if codes[rel] == "??" or codes[rel][0] == " "]
+        try:
             if staged:
-                _run_git(root, ["add", "--", *staged], deadline - time.monotonic())
+                _run_git(root, ["add", "--", *staged], work_deadline - time.monotonic())
             tracked = [rel for rel in files if codes[rel] not in ("AD", "RD", "CD")]
             if not tracked:
                 return CommitResult(False, "nothing", skipped)
-            _run_git(root, ["commit", "-q", "-m", message, "--", *tracked], deadline - time.monotonic(), sign=sign)
+            _run_git(root, ["commit", "-q", "-m", message, "--", *tracked], work_deadline - time.monotonic(),
+                     sign=sign)
         except _GitTimeout:
-            return CommitResult(False, "timeout")
+            _unstage(root, clean_before, deadline)
+            return CommitResult(False, "timeout", skipped)
+        except GitError:
+            _unstage(root, clean_before, deadline)
+            raise
+        if not complete:
+            return CommitResult(True, "partial", skipped)
         return CommitResult(True, "committed", skipped)
     finally:
         os.close(fd)
