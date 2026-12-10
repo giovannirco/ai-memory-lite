@@ -168,6 +168,11 @@ class DirtyPathsTests(unittest.TestCase):
                 with self.assertRaises(GitError):
                     dirty_paths(self.repo, [spec])
 
+    def test_a_root_that_is_not_the_git_top_level_is_refused(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        with self.assertRaises(GitError):
+            dirty_paths(self.paths.projects_dir(), [self.sessions])
+
     def test_ignored_local_folder_is_never_listed(self) -> None:
         write_atomic(self.paths.raw_dir("acme-api") / "abc.jsonl", "{}")
         self.assertEqual(dirty_paths(self.repo, [self.paths.local_dir()]), [])

@@ -173,6 +173,8 @@ def _status(repo_root: Path, specs: Sequence[str], timeout: float) -> List[str]:
 
 def dirty_paths(repo_root: Path, pathspecs: Sequence[Path]) -> List[Path]:
     root = repo_root.resolve()
+    if not os.path.lexists(root / ".git"):
+        raise GitError("not the top-level of a git repository: " + str(root))
     return [root / rel for rel in _status(root, _relative_specs(root, pathspecs), GIT_TIMEOUT_SECONDS)]
 
 
