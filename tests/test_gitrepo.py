@@ -12,6 +12,7 @@ from unittest import mock
 
 from aiml.gitrepo import (
     GIT_TIMEOUT_SECONDS,
+    SCAN_MAX_BYTES,
     CommitResult,
     GitError,
     commit_paths,
@@ -632,6 +633,62 @@ class CommitPathsTests(unittest.TestCase):
         self.assertEqual(git_log(other), [])
         self.assertEqual((other / ".git" / "index").read_bytes(), other_index)
 
+
+    def test_scan_size_cap(self) -> None:
+        self.assertEqual(SCAN_MAX_BYTES, 262144)
+
+    def test_a_file_above_the_scan_size_cap_is_not_read_and_the_rest_commit(self) -> None:
+        write_atomic(self.sessions / "clean.md", "clean")
+        write_atomic(self.sessions / "at-cap.md", "a" * SCAN_MAX_BYTES)
+        write_atomic(self.sessions / "huge.md", "b" * (SCAN_MAX_BYTES + 1))
+        read: List[str] = []
+        original = Path.read_bytes
+
+        def recording_read(path: Path) -> bytes:
+            read.append(path.name)
+            return original(path)
+
+        with mock.patch.object(Path, "read_bytes", recording_read):
+            result = self.commit()
+        self.assertEqual(result, CommitResult(committed=True, reason="committed",
+                                              skipped_files=("projects/acme-api/sessions/huge.md",)))
+        self.assertNotIn("huge.md", read)
+        self.assertEqual(committed_files(self.repo),
+                         ["projects/acme-api/sessions/at-cap.md", "projects/acme-api/sessions/clean.md"])
+        self.assertIn("?? projects/acme-api/sessions/huge.md",
+                      git(self.repo, "status", "--porcelain", "--untracked-files=all"))
+
+    def test_only_a_file_above_the_scan_size_cap_means_nothing_is_committed(self) -> None:
+        write_atomic(self.sessions / "huge.md", "b" * (SCAN_MAX_BYTES + 1))
+        before = self.head()
+        self.assertEqual(self.commit(), CommitResult(committed=False, reason="nothing",
+                                                     skipped_files=("projects/acme-api/sessions/huge.md",)))
+        self.assertEqual(self.head(), before)
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only").strip(), "")
+
+    def test_a_committed_file_that_grows_above_the_scan_size_cap_keeps_its_last_version(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        self.commit()
+        write_atomic(self.sessions / "a.md", "v2" * SCAN_MAX_BYTES)
+        self.assertEqual(self.commit().skipped_files, ("projects/acme-api/sessions/a.md",))
+        self.assertEqual(git(self.repo, "show", "HEAD:projects/acme-api/sessions/a.md"), "v1")
+
+    def test_a_file_that_grows_above_the_scan_size_cap_during_its_scan_is_skipped(self) -> None:
+        write_atomic(self.sessions / "clean.md", "clean")
+        growing = self.sessions / "growing.md"
+        write_atomic(growing, "small")
+        original = Path.read_bytes
+
+        def grow_then_read(path: Path) -> bytes:
+            if path.name == "growing.md":
+                path.write_text("c" * (SCAN_MAX_BYTES + 1), encoding="utf-8")
+            return original(path)
+
+        with mock.patch.object(Path, "read_bytes", grow_then_read):
+            result = self.commit()
+        self.assertEqual(result, CommitResult(committed=True, reason="committed",
+                                              skipped_files=("projects/acme-api/sessions/growing.md",)))
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/clean.md"])
 
 if __name__ == "__main__":
     unittest.main()

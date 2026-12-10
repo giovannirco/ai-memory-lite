@@ -15,6 +15,7 @@ from aiml.storage import FILE_MODE, TEMP_FILE_PREFIX, ensure_dir
 
 GIT_TIMEOUT_SECONDS = 1.5
 TERMINATE_GRACE_SECONDS = 0.5
+SCAN_MAX_BYTES = 262144
 COMMIT_USER_NAME = "ai-memory-lite"
 COMMIT_USER_EMAIL = "ai-memory-lite@localhost"
 
@@ -198,18 +199,20 @@ def _scan(path: Path, code: str, redactor: Redactor) -> str:
     if path.name.startswith(TEMP_FILE_PREFIX):
         return _LEAVE_OUT
     try:
-        mode = os.lstat(path).st_mode
+        info = os.lstat(path)
     except FileNotFoundError:
         return _COMMIT if "D" in code else _LEAVE_OUT
     except OSError:
         return _SKIP
-    if not stat.S_ISREG(mode):
+    if not stat.S_ISREG(info.st_mode) or info.st_size > SCAN_MAX_BYTES:
         return _SKIP
     try:
         data = path.read_bytes()
     except FileNotFoundError:
         return _LEAVE_OUT
     except OSError:
+        return _SKIP
+    if len(data) > SCAN_MAX_BYTES:
         return _SKIP
     try:
         text = data.decode("utf-8")
