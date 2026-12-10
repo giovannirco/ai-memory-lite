@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import dataclasses
 import fnmatch
+import os
 import posixpath
 import re
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from aiml.config import Config
 from aiml.event import SESSION_ID_PATTERN, Event, EventKind, event_from_json, event_to_json
@@ -35,12 +36,20 @@ def is_path_ignored(identity: ProjectIdentity, file_path: Optional[str]) -> bool
     """Match the original, unredacted path against the marker's ignore globs."""
     if identity.marker is None or not identity.marker.ignore_paths or not file_path:
         return False
+    if _matches_ignore_glob(identity.repo_root, identity.marker.ignore_paths, file_path):
+        return True
+    if not os.path.isabs(file_path):
+        return False
+    return _matches_ignore_glob(identity.repo_root, identity.marker.ignore_paths, os.path.realpath(file_path))
+
+
+def _matches_ignore_glob(repo_root_path: Path, ignore_paths: Tuple[str, ...], file_path: str) -> bool:
     path = PurePosixPath(posixpath.normpath(file_path.replace("\\", "/")))
-    repo_root = PurePosixPath(identity.repo_root.as_posix())
+    repo_root = PurePosixPath(repo_root_path.as_posix())
     if path == repo_root or repo_root in path.parents:
         path = path.relative_to(repo_root)
     candidate = str(path)
-    for glob in identity.marker.ignore_paths:
+    for glob in ignore_paths:
         pattern = glob.replace("**", "*")
         if fnmatch.fnmatchcase(candidate, pattern) or fnmatch.fnmatchcase(path.name, pattern):
             return True

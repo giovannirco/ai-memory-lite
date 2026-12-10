@@ -22,9 +22,9 @@ from aiml.capture import (
     sanitize_event,
 )
 from aiml.event import Event, EventKind, event_to_json
-from aiml.identity import Marker, ProjectIdentity
+from aiml.identity import MARKER_FILENAME, Marker, ProjectIdentity, resolve_project
 from aiml.redact import TRUNCATION_MARKER, Redactor
-from tests.support import isolate_environment, make_config, make_memory_root
+from tests.support import isolate_environment, make_config, make_git_repo, make_memory_root
 
 TOKEN = "ghp_FAKEfakeFAKEfakeFAKEfake012345678"
 
@@ -145,6 +145,24 @@ class IsPathIgnoredTests(unittest.TestCase):
     def test_nothing_is_ignored_without_a_marker_or_patterns(self) -> None:
         self.assertFalse(is_path_ignored(make_identity(Path("/w/api"), with_marker=False), "/w/api/secrets/x"))
         self.assertFalse(is_path_ignored(make_identity(Path("/w/api")), "/w/api/secrets/x"))
+
+
+class IsPathIgnoredThroughSymlinkTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = isolate_environment(self)
+        self.repo = make_git_repo(self.tmp / "repo")
+        (self.repo / MARKER_FILENAME).write_text('{"ignore_paths": ["secrets/**"]}', encoding="utf-8")
+        (self.repo / "secrets").mkdir()
+        (self.repo / "secrets" / "k.txt").write_text("FAKE", encoding="utf-8")
+        self.link = self.tmp / "repo-link"
+        os.symlink(self.repo, self.link)
+
+    def test_a_path_given_through_a_symlink_to_the_repository_is_ignored(self) -> None:
+        identity = resolve_project(self.link)
+        self.assertEqual(identity.repo_root, self.repo)
+        self.assertTrue(is_path_ignored(identity, str(self.link / "secrets" / "k.txt")))
+        self.assertTrue(is_path_ignored(identity, str(self.repo / "secrets" / "k.txt")))
+        self.assertFalse(is_path_ignored(identity, str(self.link / "src" / "a.py")))
 
 
 class SanitizeEventTests(unittest.TestCase):
