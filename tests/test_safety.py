@@ -159,5 +159,24 @@ class PackageSafetyTests(unittest.TestCase):
                 self.assertEqual(first, "from __future__ import annotations")
 
 
+class GitrepoCallSiteTests(unittest.TestCase):
+    def test_one_subprocess_call_site_runs_git_without_a_shell(self) -> None:
+        tree = ast.parse((PACKAGE_DIR / "gitrepo.py").read_text(encoding="utf-8"))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "subprocess"
+        ]
+        self.assertEqual([call.func.attr for call in calls], ["Popen"])
+        command = calls[0].args[0]
+        self.assertIsInstance(command, ast.List)
+        self.assertEqual(ast.literal_eval(command.elts[0]), "git")
+        shell = [keyword.value for keyword in calls[0].keywords if keyword.arg == "shell"]
+        self.assertEqual([ast.literal_eval(value) for value in shell], [False])
+
+
 if __name__ == "__main__":
     unittest.main()
