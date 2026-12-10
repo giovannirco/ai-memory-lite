@@ -357,6 +357,26 @@ class ConfiguredRedactorTests(unittest.TestCase):
         self.assertEqual(redactor.scrub("DB_PASSWORD=hunter2"), "[REDACTED:env_secret]")
 
 
+class AllowlistSpanTests(unittest.TestCase):
+    def test_an_allowlisted_secret_is_kept_by_scrub_and_find(self) -> None:
+        redactor = Redactor(allowlist=[TOKEN])
+        text = "public test token " + TOKEN + " here"
+        self.assertEqual(redactor.scrub(text), text)
+        self.assertEqual(redactor.find(text), [])
+
+    def test_an_entry_matching_only_the_kept_text_does_not_exempt_the_secret(self) -> None:
+        redactor = Redactor(allowlist=["KUBECONFIG="])
+        text = "set KUBECONFIG=/home/user/.kube/config"
+        self.assertEqual(redactor.scrub(text), "set KUBECONFIG=[REDACTED:credential_path]")
+        self.assertEqual([f.pattern for f in redactor.find(text)], ["credential_path"])
+
+    def test_a_short_entry_does_not_exempt_a_token_found_by_its_own_pattern(self) -> None:
+        redactor = Redactor(allowlist=["TOKEN"])
+        text = "GITHUB_TOKEN=" + TOKEN
+        self.assertNotIn("FAKEfake", redactor.scrub(text))
+        self.assertEqual([f.pattern for f in redactor.find(text)], ["github_token"])
+
+
 class ScrubSpeedTests(unittest.TestCase):
     def test_long_unbroken_inputs_are_scrubbed_in_linear_time(self) -> None:
         cases = (

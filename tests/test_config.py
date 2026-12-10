@@ -114,6 +114,14 @@ class LoadConfigTests(unittest.TestCase):
         self.assertEqual(config.native_memory_dir, self.tmp / ".claude" / "projects" / "x" / "memory")
         self.assertTrue(config.git_sign_commits)
 
+    def test_an_allowlist_entry_shorter_than_eight_characters_is_refused(self) -> None:
+        for entry in ("abc", "TOKEN", "1234567"):
+            with self.subTest(entry=entry):
+                with self.assertRaisesRegex(ConfigError, r"redact_allowlist\[0\]"):
+                    load_config(self.write(self.base(redact_allowlist=[entry])))
+        self.assertEqual(load_config(self.write(self.base(redact_allowlist=["12345678"]))).redact_allowlist,
+                         ("12345678",))
+
     def test_path_argument_defaults_to_config_path(self) -> None:
         os.environ[CONFIG_ENV_VAR] = str(self.write(self.base()))
         self.assertEqual(load_config().memory_root, Path("/srv/memory"))

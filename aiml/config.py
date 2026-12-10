@@ -52,6 +52,7 @@ CONFIG_ENV_VAR = "AIML_CONFIG"
 _PATTERN_NAME = re.compile(r"[a-z0-9_]{1,40}")
 _PATTERN_KEYS = frozenset(("name", "regex"))
 _MODEL_KEYS = ("worklog", "distill")
+_ALLOWLIST_MIN_LENGTH = 8
 _INT_RANGES: Dict[str, Tuple[int, Optional[int], int]] = {
     "brief_max_chars": (1500, 9500, 4000),
     "commit_interval_minutes": (0, None, 10),
@@ -209,8 +210,8 @@ def _pattern(key: str, entry: Any) -> RedactPattern:
 def _allowlist(value: Any) -> Tuple[str, ...]:
     items = _list_value("redact_allowlist", value)
     for index, item in enumerate(items):
-        if not isinstance(item, str) or not item:
-            raise ConfigError(f"redact_allowlist[{index}]: must be a non-empty string")
+        if not isinstance(item, str) or len(item) < _ALLOWLIST_MIN_LENGTH:
+            raise ConfigError(f"redact_allowlist[{index}]: needs {_ALLOWLIST_MIN_LENGTH} characters or more")
     return tuple(items)
 
 

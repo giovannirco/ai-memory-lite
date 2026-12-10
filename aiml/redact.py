@@ -121,18 +121,26 @@ class Redactor:
         findings: List[Finding] = []
         for name, pattern in self._patterns:
             for match in pattern.finditer(piece):
-                if any(entry in match.group(0) for entry in self._allowlist):
+                if self._is_allowed(match):
                     continue
-                secret_start = match.end("keep") if "keep" in pattern.groupindex else match.start()
-                findings.append(Finding(pattern=name, start=start + secret_start, end=start + match.end()))
+                findings.append(Finding(pattern=name, start=start + _secret_start(match), end=start + match.end()))
         return findings
 
     def _replace(self, name: str, match: re.Match[str]) -> str:
-        whole = match.group(0)
-        if any(entry in whole for entry in self._allowlist):
-            return whole
+        if self._is_allowed(match):
+            return match.group(0)
         keep = match.group("keep") if "keep" in match.re.groupindex else ""
         return (keep or "") + "[REDACTED:" + name + "]"
+
+    def _is_allowed(self, match: re.Match[str]) -> bool:
+        secret = match.string[_secret_start(match) : match.end()]
+        return any(entry in secret for entry in self._allowlist)
+
+
+def _secret_start(match: re.Match[str]) -> int:
+    if "keep" not in match.re.groupindex or match.group("keep") is None:
+        return match.start()
+    return match.end("keep")
 
 
 def _strip_terminal_codes(text: str) -> str:
