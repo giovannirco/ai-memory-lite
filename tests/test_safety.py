@@ -19,7 +19,7 @@ FORBIDDEN_IMPORTS = frozenset(
 ALLOWED_IMPORT_ROOTS = frozenset(
     {
         "__future__", "aiml", "argparse", "configparser", "dataclasses", "datetime", "enum", "fcntl", "fnmatch",
-        "json", "os", "pathlib", "posixpath", "re", "signal", "stat", "subprocess", "sys", "tempfile", "time",
+        "json", "os", "pathlib", "posixpath", "re", "shlex", "signal", "stat", "subprocess", "sys", "tempfile", "time",
         "typing", "unicodedata", "urllib", "zoneinfo",
     }
 )
