@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import subprocess
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Set
+from typing import List, Optional, Sequence, Set, Tuple
 
-from aiml.storage import ensure_dir
+from aiml.redact import Redactor
+from aiml.storage import FILE_MODE, ensure_dir
 
 GIT_TIMEOUT_SECONDS = 1.5
 TERMINATE_GRACE_SECONDS = 0.5
@@ -23,6 +27,13 @@ class GitError(Exception):
 
 class _GitTimeout(GitError):
     pass
+
+
+@dataclass(frozen=True)
+class CommitResult:
+    committed: bool
+    reason: str
+    skipped_files: Tuple[str, ...] = ()
 
 
 def _run_git(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
@@ -138,3 +149,48 @@ def _status(repo_root: Path, specs: Sequence[str], timeout: float) -> List[str]:
 def dirty_paths(repo_root: Path, pathspecs: Sequence[Path]) -> List[Path]:
     root = repo_root.resolve()
     return [root / rel for rel in _status(root, _relative_specs(root, pathspecs), GIT_TIMEOUT_SECONDS)]
+
+
+def _has_finding(path: Path, redactor: Redactor) -> bool:
+    if not path.exists():
+        return False
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return bool(redactor.find(text))
+
+
+def commit_paths(
+    repo_root: Path,
+    pathspecs: Sequence[Path],
+    message: str,
+    lock_file: Path,
+    redactor: Redactor,
+    sign: bool = False,
+    timeout: float = GIT_TIMEOUT_SECONDS,
+) -> CommitResult:
+    root = repo_root.resolve()
+    if not os.path.lexists(root / ".git"):
+        return CommitResult(False, "no-repo")
+    deadline = time.monotonic() + timeout
+    ensure_dir(lock_file.parent)
+    fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, FILE_MODE)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return CommitResult(False, "locked")
+        try:
+            dirty = _status(root, _relative_specs(root, pathspecs), deadline - time.monotonic())
+            skipped = tuple(sorted(rel for rel in dirty if _has_finding(root / rel, redactor)))
+            files = [rel for rel in dirty if rel not in skipped]
+            if not files:
+                return CommitResult(False, "nothing", skipped)
+            _run_git(root, ["add", "--", *files], deadline - time.monotonic())
+            _run_git(root, ["commit", "-q", "-m", message, "--", *files], deadline - time.monotonic(), sign=sign)
+        except _GitTimeout:
+            return CommitResult(False, "timeout")
+        return CommitResult(True, "committed", skipped)
+    finally:
+        os.close(fd)

@@ -3,17 +3,57 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+import sys
+import time
 import unittest
 from pathlib import Path
+from typing import List
 
-from aiml.gitrepo import GIT_TIMEOUT_SECONDS, GitError, dirty_paths, find_git_root, has_remote, init_repo
-from aiml.storage import write_atomic
-from tests.support import isolate_environment, make_git_repo, make_memory_root
+from aiml.gitrepo import (
+    GIT_TIMEOUT_SECONDS,
+    CommitResult,
+    GitError,
+    commit_paths,
+    dirty_paths,
+    find_git_root,
+    has_remote,
+    init_repo,
+)
+from aiml.redact import Redactor
+from aiml.storage import MemoryPaths, ensure_memory_root, write_atomic
+from tests.support import git_log, isolate_environment, make_git_repo, make_memory_root
 
+TOKEN = "ghp_FAKEfakeFAKEfakeFAKEfake012345678"
+MESSAGE = "capture(acme-api): session 3b58f2d3"
+
+HOLD_LOCK_SCRIPT = """
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+sys.stdout.write("locked\\n")
+sys.stdout.flush()
+sys.stdin.read()
+"""
+
+SLOW_GIT = """#!/bin/sh
+[ "$1" = "--warm" ] && exit 0
+if [ -n "$AIML_TEST_STUBBORN" ]; then
+  trap '' TERM
+else
+  trap 'kill $child; echo terminated > "$AIML_TEST_MARKER"; exit 143' TERM
+fi
+sleep 5 >/dev/null 2>&1 &
+child=$!
+wait
+"""
 
 def git(repo: Path, *args: str) -> str:
     done = subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
     return done.stdout
+
+
+def committed_files(repo: Path) -> List[str]:
+    return sorted(git(repo, "show", "--name-only", "--format=", "HEAD").split())
 
 
 class RepositoryTests(unittest.TestCase):
@@ -114,6 +154,214 @@ class DirtyPathsTests(unittest.TestCase):
     def test_ignored_local_folder_is_never_listed(self) -> None:
         write_atomic(self.paths.raw_dir("acme-api") / "abc.jsonl", "{}")
         self.assertEqual(dirty_paths(self.repo, [self.paths.local_dir()]), [])
+
+
+class CommitPathsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = isolate_environment(self)
+        self.paths = make_memory_root(self.tmp / "memory")
+        self.repo = self.paths.root
+        git(self.repo, "add", ".gitignore")
+        git(self.repo, "commit", "-q", "-m", "chore: ignore local")
+        self.sessions = self.paths.sessions_dir("acme-api")
+        self.handoffs = self.paths.project_dir("acme-api") / "handoffs"
+        self.redactor = Redactor()
+
+    def commit(self, **overrides: object) -> CommitResult:
+        arguments = dict(repo_root=self.repo, pathspecs=[self.sessions, self.handoffs], message=MESSAGE,
+                         lock_file=self.paths.commit_lock(), redactor=self.redactor)
+        arguments.update(overrides)
+        return commit_paths(**arguments)
+
+    def head(self) -> str:
+        return git(self.repo, "rev-parse", "HEAD").strip()
+
+    def test_commits_new_modified_and_deleted_files(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        write_atomic(self.sessions / "gone.md", "v1")
+        self.assertEqual(self.commit(), CommitResult(committed=True, reason="committed", skipped_files=()))
+        write_atomic(self.sessions / "a.md", "v2")
+        (self.sessions / "gone.md").unlink()
+        write_atomic(self.handoffs / "open" / "auto-abc.md", "handoff")
+        self.assertEqual(self.commit(), CommitResult(committed=True, reason="committed", skipped_files=()))
+        self.assertEqual(git_log(self.repo), [MESSAGE, MESSAGE, "chore: ignore local"])
+        self.assertEqual(
+            committed_files(self.repo),
+            ["projects/acme-api/handoffs/open/auto-abc.md", "projects/acme-api/sessions/a.md",
+             "projects/acme-api/sessions/gone.md"],
+        )
+        self.assertEqual(git(self.repo, "status", "--porcelain").strip(), "")
+
+    def test_commits_carry_the_tool_identity_not_the_users(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        self.assertTrue(self.commit().committed)
+        people = git(self.repo, "log", "-1", "--format=%an <%ae>|%cn <%ce>").strip()
+        self.assertEqual(people, "ai-memory-lite <ai-memory-lite@localhost>|ai-memory-lite <ai-memory-lite@localhost>")
+        self.assertIn("name = Test User", (self.repo / ".git" / "config").read_text(encoding="utf-8"))
+
+    def test_commit_succeeds_with_no_git_identity_configured_anywhere(self) -> None:
+        Path(os.environ["GIT_CONFIG_GLOBAL"]).write_text("[user]\n\tuseConfigOnly = true\n", encoding="utf-8")
+        bare_root = self.tmp / "fresh"
+        init_repo(bare_root)
+        paths = MemoryPaths(root=bare_root)
+        ensure_memory_root(paths)
+        write_atomic(paths.sessions_dir("acme-api") / "a.md", "v1")
+        refused = subprocess.run(["git", "-C", str(bare_root), "commit", "-q", "--allow-empty", "-m", "x"],
+                                 capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        result = commit_paths(bare_root, [paths.sessions_dir("acme-api")], MESSAGE, paths.commit_lock(), self.redactor)
+        self.assertEqual(result, CommitResult(committed=True, reason="committed", skipped_files=()))
+        self.assertEqual(git_log(bare_root), [MESSAGE])
+        self.assertEqual(git(bare_root, "log", "-1", "--format=%an <%ae>").strip(),
+                         "ai-memory-lite <ai-memory-lite@localhost>")
+
+    def test_nothing_to_commit(self) -> None:
+        before = self.head()
+        self.assertEqual(self.commit(), CommitResult(committed=False, reason="nothing", skipped_files=()))
+        self.assertEqual(self.head(), before)
+
+    def test_folder_that_is_not_a_repository(self) -> None:
+        plain = make_memory_root(self.tmp / "plain", git=False)
+        write_atomic(plain.sessions_dir("acme-api") / "a.md", "v1")
+        result = commit_paths(plain.root, [plain.sessions_dir("acme-api")], MESSAGE, plain.commit_lock(), self.redactor)
+        self.assertEqual(result, CommitResult(committed=False, reason="no-repo", skipped_files=()))
+
+    def test_other_staged_and_unstaged_files_are_left_alone(self) -> None:
+        write_atomic(self.repo / "users-staged.txt", "staged by the user")
+        write_atomic(self.paths.project_dir("acme-api") / "decisions" / "draft.md", "unstaged page")
+        git(self.repo, "add", "users-staged.txt")
+        write_atomic(self.sessions / "a.md", "v1")
+        self.assertTrue(self.commit().committed)
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/a.md"])
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only").split(), ["users-staged.txt"])
+        self.assertIn("?? projects/acme-api/decisions/draft.md",
+                      git(self.repo, "status", "--porcelain", "--untracked-files=all"))
+
+    def test_a_file_with_a_finding_is_skipped_and_the_rest_commit(self) -> None:
+        write_atomic(self.sessions / "clean.md", "fix the login timeout")
+        write_atomic(self.sessions / "leaky.md", "token " + TOKEN)
+        write_atomic(self.sessions / "redacted.md", "token [REDACTED:github_token]")
+        (self.sessions / "binary.md").write_bytes(b"\xff\xfe\x00not text")
+        result = self.commit()
+        self.assertEqual(
+            result,
+            CommitResult(committed=True, reason="committed",
+                         skipped_files=("projects/acme-api/sessions/binary.md", "projects/acme-api/sessions/leaky.md")),
+        )
+        self.assertEqual(committed_files(self.repo),
+                         ["projects/acme-api/sessions/clean.md", "projects/acme-api/sessions/redacted.md"])
+        self.assertNotIn(TOKEN, git(self.repo, "log", "-p", "--all"))
+        status = git(self.repo, "status", "--porcelain", "--untracked-files=all")
+        self.assertIn("?? projects/acme-api/sessions/leaky.md", status)
+
+    def test_only_skipped_files_means_nothing_is_committed(self) -> None:
+        write_atomic(self.sessions / "leaky.md", "token " + TOKEN)
+        before = self.head()
+        self.assertEqual(
+            self.commit(),
+            CommitResult(committed=False, reason="nothing", skipped_files=("projects/acme-api/sessions/leaky.md",)),
+        )
+        self.assertEqual(self.head(), before)
+
+    def test_a_previously_committed_file_that_gains_a_secret_is_skipped(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        self.commit()
+        write_atomic(self.sessions / "a.md", "v2 " + TOKEN)
+        self.assertEqual(self.commit().skipped_files, ("projects/acme-api/sessions/a.md",))
+        self.assertEqual(git(self.repo, "show", "HEAD:projects/acme-api/sessions/a.md"), "v1")
+
+    def test_lock_held_by_another_process(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        lock_file = self.paths.commit_lock()
+        holder = subprocess.Popen([sys.executable, "-c", HOLD_LOCK_SCRIPT, str(lock_file)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline(), "locked\n")
+            before = self.head()
+            self.assertEqual(self.commit(), CommitResult(committed=False, reason="locked", skipped_files=()))
+            self.assertEqual(self.head(), before)
+        finally:
+            holder.stdin.close()
+            holder.wait(timeout=10)
+            holder.stdout.close()
+        self.assertTrue(self.commit().committed)
+
+    def test_lock_is_released_after_each_call(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        self.assertTrue(self.commit().committed)
+        write_atomic(self.sessions / "b.md", "v1")
+        self.assertTrue(self.commit().committed)
+        self.assertEqual(stat.S_IMODE(self.paths.commit_lock().stat().st_mode), 0o600)
+
+    def test_repository_hooks_do_not_run(self) -> None:
+        marker = self.tmp / "hook-ran"
+        hook = self.repo / ".git" / "hooks" / "pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\ntouch '" + str(marker) + "'\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        write_atomic(self.sessions / "a.md", "v1")
+        self.assertTrue(self.commit().committed)
+        self.assertFalse(marker.exists())
+
+    def test_signing_is_off_unless_asked_for(self) -> None:
+        git(self.repo, "config", "commit.gpgsign", "true")
+        git(self.repo, "config", "gpg.program", "/usr/bin/false")
+        write_atomic(self.sessions / "a.md", "v1")
+        self.assertTrue(self.commit().committed)
+        write_atomic(self.sessions / "b.md", "v1")
+        with self.assertRaises(GitError):
+            self.commit(sign=True)
+
+    def test_memory_root_inside_a_larger_repository(self) -> None:
+        outer = make_git_repo(self.tmp / "repo")
+        paths = MemoryPaths(root=outer / "notes" / "memory")
+        ensure_memory_root(paths)
+        write_atomic(outer / "src" / "app.py", "print('user work')")
+        write_atomic(paths.sessions_dir("acme-api") / "a.md", "v1")
+        repo_root = find_git_root(paths.root)
+        self.assertEqual(repo_root, outer)
+        self.assertEqual(dirty_paths(repo_root, [paths.sessions_dir("acme-api")]),
+                         [paths.sessions_dir("acme-api") / "a.md"])
+        result = commit_paths(repo_root, [paths.sessions_dir("acme-api")], MESSAGE, paths.commit_lock(), self.redactor)
+        self.assertTrue(result.committed)
+        self.assertEqual(committed_files(outer), ["notes/memory/projects/acme-api/sessions/a.md"])
+        status = git(outer, "status", "--porcelain", "--untracked-files=all")
+        self.assertIn("?? src/app.py", status)
+        self.assertNotIn("local/", status)
+
+    def install_slow_git(self) -> Path:
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        fake_git = fake_bin / "git"
+        fake_git.write_text(SLOW_GIT, encoding="utf-8")
+        fake_git.chmod(0o755)
+        subprocess.run([str(fake_git), "--warm"], check=True)
+        marker = self.tmp / "terminated"
+        os.environ["AIML_TEST_MARKER"] = str(marker)
+        os.environ["PATH"] = str(fake_bin) + os.pathsep + os.environ["PATH"]
+        return marker
+
+    def test_a_slow_git_is_asked_to_terminate_and_reported_as_a_timeout(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        marker = self.install_slow_git()
+        started = time.monotonic()
+        result = self.commit(timeout=1.0)
+        self.assertEqual(result, CommitResult(committed=False, reason="timeout", skipped_files=()))
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "terminated\n")
+
+    def test_a_git_that_ignores_the_request_is_killed(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        self.install_slow_git()
+        os.environ["AIML_TEST_STUBBORN"] = "1"
+        started = time.monotonic()
+        self.assertEqual(self.commit(timeout=1.0).reason, "timeout")
+        self.assertLess(time.monotonic() - started, 3.0)
+
+    def test_an_exhausted_budget_is_a_timeout_and_the_next_call_commits(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        self.assertEqual(self.commit(timeout=0.0), CommitResult(committed=False, reason="timeout", skipped_files=()))
+        self.assertTrue(self.commit().committed)
 
 
 if __name__ == "__main__":
