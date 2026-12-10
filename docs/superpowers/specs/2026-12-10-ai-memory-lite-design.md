@@ -172,7 +172,9 @@ adapter <--injection text-- core
 | `aiml page read <path>` / `page write <path>` / `page delete <path>` | skills | Durable pages; write and delete commit |
 | `aiml recent [--limit N]` | search skill | Most recently changed pages |
 | `aiml handoff create` / `list` / `claim` / `cancel` | handoff skill | Manual handoffs |
-| `aiml distill next` / `distill done <session-id>` | distill skill | Hand out queued sessions; mark processed |
+| `aiml distill next` / `distill context --session S` / `distill done --session S` | distill skill | Lease queued sessions; print one session's context; mark processed |
+| `aiml page propose <path> --reason R` | distill skill | Create a proposal for any page |
+| `aiml worklog context` / `worklog write` / `worklog day` | worklog skill, user | Task file input and output; rebuild a day file |
 | `aiml pending list` / `show` / `approve` / `reject` | user, distill skill | Review proposals |
 | `aiml status` | user, brief | Counts, capture health, queue length |
 | `aiml install --agent claude-code` / `uninstall` | user | Print the settings change, apply on confirmation |
@@ -182,7 +184,7 @@ adapter <--injection text-- core
 | Event | Captured | Injected |
 |---|---|---|
 | SessionStart (`startup`, `resume`, `clear`) | Session opened | The brief (below) |
-| SessionStart (`compact`) | Compaction marker | Recap of the session so far, plus rules and slots |
+| SessionStart (`compact`) | Compaction marker | Recap of the stretch the compaction just dropped, plus rules and slots |
 | UserPromptSubmit | Prompt, redacted, capped at 16 KB | Nothing, unless the prompt starts with `reload context`, which returns the recap |
 | PostToolUse, PostToolUseFailure | Tool name, outcome, file path for file tools, result excerpt capped at 2 KB, redacted | Nothing |
 | Stop | Assistant final text, capped at 2 KB, redacted. Then refresh the local session page and the open auto-handoff | Nothing |
@@ -245,12 +247,15 @@ section is cut to its share of the budget.
   under `local/`; Claude Code's built-in memory folder for the project (read-only).
 - **Tokenizer:** lowercase, accents folded, `/`, `_` and `-` kept inside tokens, no
   stemming. Stopwords dropped from bare queries; remaining terms are OR-joined.
-- **Ranking:** BM25 over title, body and path gives one ranked list. Raw session text
-  gives a second list in which each session's best match votes for that session's page.
-  The lists are fused by reciprocal rank fusion (k=60), then multiplied by ai-memory's
-  authority factor, clamped to 0.55 to 1.50: rules and decisions up, procedures and
+- **Ranking:** pages are ranked by BM25 over title, body and path, multiplied by
+  ai-memory's authority factor (0.55 to 1.50: rules and decisions up, procedures and
   gotchas up, session pages down, pinned up, `canonical` tag up, `superseded` and
-  `historical` capped.
+  `historical` capped). Raw session text gives a second list in which each session's
+  best match votes for that session's page. The two lists are fused by reciprocal rank
+  fusion (k=60). Applying the authority factor after fusion was tried and rejected,
+  because it let page kind outweigh relevance. Sessions therefore appear among pages in
+  the results; a check in the test suite requires a durable page that is the expected
+  answer to rank above every session.
 - **Results:** 10 by default, each with path, title, kind, score and a snippet of about
   24 tokens. Pages past their `expires_at` are skipped. If no page matches, raw matches
   are returned, marked as raw.
@@ -279,9 +284,10 @@ every session, so a bad one persists. The agent must not be able to put one ther
 - `aiml pending approve` and `pending reject` are human-only. They require an interactive
   terminal, show the diff, and ask for confirmation. The agent's shell has no terminal,
   so a call from the agent fails.
-- The installer also adds a Claude Code permission rule so that these two commands prompt
-  the user if the agent attempts them. The exact rule syntax is to be verified against
-  the Claude Code permissions docs during planning.
+- The installer also adds Claude Code permission rules that deny these two commands,
+  and `install` and `uninstall`, to the agent, and allow the tool's other commands so
+  background jobs are not stopped by a prompt. The docs say such rules are not a
+  security boundary, so the terminal check is the real gate.
 - Other page kinds (decisions, gotchas, procedures, concepts, notes) may be written
   directly by the save skill when the user asks, and by approval otherwise.
 - Only committed content is injected. Hooks commit nothing but session pages and
@@ -319,7 +325,7 @@ every session, so a bad one persists. The agent must not be able to put one ther
   task is not delayed and no command has to be typed.
 - A run handles at most 3 queued sessions, and the instruction is given once per session,
   to bound the tokens spent.
-- For each session the agent reads the redacted events through `aiml distill next`,
+- For each session the agent reads the redacted events through `aiml distill context`,
   follows the ported consolidation rules (stay faithful to the events, the final state
   wins, keep the user's wording for decisions, keep metrics verbatim, write nothing
   durable if nothing durable happened), and writes proposals into `_pending/`.
