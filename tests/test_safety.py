@@ -23,7 +23,7 @@ ALLOWED_IMPORT_ROOTS = frozenset(
         "zoneinfo",
     }
 )
-TEST_IMPORT_ROOTS = ALLOWED_IMPORT_ROOTS | {"ast", "tests", "unittest"}
+TEST_IMPORT_ROOTS = ALLOWED_IMPORT_ROOTS | {"ast", "multiprocessing", "tests", "unittest"}
 FORBIDDEN_CALLS = frozenset({"eval", "exec", "compile", "__import__"})
 FORBIDDEN_OS_NAMES = frozenset({"system", "popen", "fork", "forkpty", "startfile"})
 FORBIDDEN_OS_PREFIXES = ("exec", "spawn", "posix_spawn")
@@ -189,7 +189,7 @@ class CheckerTests(unittest.TestCase):
                 self.assertEqual(len(find_violations(source, "aiml/storage.py")), 1)
 
     def test_flags_modules_that_start_processes_or_run_code(self) -> None:
-        for module in ("platform", "uuid", "code", "runpy", "pdb"):
+        for module in ("platform", "uuid", "code", "runpy", "pdb", "multiprocessing"):
             with self.subTest(module=module):
                 self.assertEqual(len(find_violations("import " + module, "aiml/storage.py")), 1)
                 self.assertEqual(len(find_violations("from " + module + " import x", "aiml/storage.py")), 1)
