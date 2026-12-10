@@ -12,10 +12,15 @@ SCRUB_GUARD_CHARS = 8192
 
 _AUTH_WORDS = (
     "authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken"
-    "|(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-(?:key|token)"
+    "|(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?"
+    "(?:key|token|secret)"
 )
 _QUOTED_VALUE = r"\"[^\"\n]{%d,512}(?=\")|'[^'\n]{%d,512}(?=')"
 _ENV_VALUE = r"(?:" + _QUOTED_VALUE % (1, 1) + r"|\S+)"
+_AUTH_VALUE = (
+    r"(?:" + _QUOTED_VALUE % (8, 8) + r"|(?:(?:basic|bearer|digest|token|apikey)\s+)?[\"']?[A-Za-z0-9._~+/=-]{8,})"
+)
+_NOT_AFTER_WORD = r"(?<![A-Za-z0-9_])"
 _PRIVATE_KEY_LINE = r"[A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
 _KEY_BASE64_LINE = r"\n[ \t]*[A-Za-z0-9+/=]+[ \t]*\r?(?![^\n])"
 _KEY_HEADER_LINE = r"\n[A-Za-z][A-Za-z0-9-]*:[ \t][^\n]*"
@@ -38,6 +43,11 @@ BUILTIN_PATTERNS: Tuple[Tuple[str, str], ...] = (
     ("meta_token", r"EAA[A-Za-z0-9]{20,}"),
     ("telegram_token", r"\b\d{6,10}:(?:AA[A-Za-z0-9_\-]{30,}|[A-Za-z0-9_\-]{34,35})\b"),
     ("ghl_token", r"pit-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+    ("gitlab_token", _NOT_AFTER_WORD + r"glpat-[A-Za-z0-9_\-]{20,}"),
+    ("huggingface_token", _NOT_AFTER_WORD + r"hf_[A-Za-z0-9]{30,}"),
+    ("npm_token", _NOT_AFTER_WORD + r"npm_[A-Za-z0-9]{36,}"),
+    ("pypi_token", _NOT_AFTER_WORD + r"pypi-AgEI[A-Za-z0-9_\-]{50,}"),
+    ("atlassian_token", _NOT_AFTER_WORD + r"ATATT[A-Za-z0-9_=\-]{20,}"),
     ("slack_token", r"xox[abprs]-[A-Za-z0-9\-]{10,}"),
     ("slack_token", r"xapp-[A-Za-z0-9\-]{10,}"),
     ("jwt", r"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}"),
@@ -51,11 +61,18 @@ BUILTIN_PATTERNS: Tuple[Tuple[str, str], ...] = (
         "url_credentials",
         r"[A-Za-z][A-Za-z0-9+.\-]{0,31}://[^:/\s]{0,256}:[^@\s]{1,512}@\S+",
     ),
+    ("url_credentials", r"[A-Za-z][A-Za-z0-9+.\-]{0,31}://[^/\s:@]{20,256}@\S+"),
+    ("azure_sas", r"(?P<keep>[?&]sig=)[^&\s\"'<>]{16,}"),
+    ("docker_auth", r"(?P<keep>\"auth\"\s*:\s*\")[A-Za-z0-9+/=]{16,}(?=\")"),
+    (
+        "cookie",
+        r"(?i)(?<![A-Za-z0-9_-])(?P<keep>(?:set-)?cookie[\"']?[ \t]*:[ \t]*[\"']?)[^\s=;:\"']{1,256}=[^\n\"']{8,}",
+    ),
     (
         "auth_header",
-        r"(?i)(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*?(?:" + _AUTH_WORDS + r")[\"']?\s*[=:]\s*"
-        r"(?:" + _QUOTED_VALUE % (8, 8) + r"|(?:(?:basic|bearer|digest|token|apikey)\s+)?[\"']?[A-Za-z0-9._~+/=-]{8,})",
+        r"(?i)(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*?(?:" + _AUTH_WORDS + r")[\"']?\s*[=:]\s*" + _AUTH_VALUE,
     ),
+    ("auth_header", r"(?i)(?<![A-Za-z0-9_-])(?:secret|token)[\"']?\s*[=:]\s*" + _AUTH_VALUE),
     (
         "env_secret",
         r"(?i)(?<![A-Za-z0-9_])(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY"

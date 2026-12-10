@@ -17,6 +17,25 @@ from aiml.redact import (
 
 TOKEN = "ghp_FAKEfakeFAKEfakeFAKEfake012345678"
 
+MORE_SECRETS = (
+    ("gitlab_token", "clone with glpat-FAKEfakeFAKEfake0123_-ab end", "FAKEfake"),
+    ("huggingface_token", "HF hf_FAKEfakeFAKEfakeFAKEfake0123456789 end", "FAKEfake"),
+    ("npm_token", "npm npm_FAKEfakeFAKEfakeFAKEfake0123456789ab end", "FAKEfake"),
+    ("pypi_token", "upload pypi-AgEIcHlwaS5vcmcFAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKE012 end", "FAKEfake"),
+    ("atlassian_token", "jira ATATT3xFfGF0FAKEfakeFAKEfake0123=ABCDEF12 end", "FAKEfake"),
+    ("auth_header", '{"accessToken": "FAKEfakeFAKEfake0123"}', "FAKEfake"),
+    ("auth_header", '{"clientSecret":"FAKEfakeFAKEfake0123"}', "FAKEfake"),
+    ("auth_header", "refreshToken=FAKEfakeFAKEfake0123", "FAKEfake"),
+    ("auth_header", "privateKey: FAKEfakeFAKEfake0123", "FAKEfake"),
+    ("auth_header", '{"token": "FAKEfakeFAKEfake0123"}', "FAKEfake"),
+    ("auth_header", "secret: FAKEfakeFAKEfake0123", "FAKEfake"),
+    ("cookie", "Cookie: theme=dark; session=FAKEfakeFAKEfake0123", "FAKEfake"),
+    ("cookie", "Set-Cookie: sid=FAKEfakeFAKEfake0123; Path=/; HttpOnly", "FAKEfake"),
+    ("docker_auth", '{"auths": {"registry.example": {"auth": "ZmFrZXVzZXI6RkFLRWZha2VGQUtF"}}}', "ZmFrZXVz"),
+    ("azure_sas", "https://acct.blob.core.windows.net/c/b?sv=2022-11-02&sig=FAKEfakeFAKEfake0123%2Bab%3D", "FAKEfake"),
+    ("url_credentials", "git clone https://FAKEfakeFAKEfakeFAKEfake0123@git.example/acme/api.git", "FAKEfake"),
+)
+
 SECRETS = (
     ("bearer_token", "Authorization: Bearer abcdef0123456789ABCDEF0123456789", "abcdef0123"),
     ("api_key", "key=sk-or-v1-deadbeefcafebabe1234567890abcdef", "deadbeef"),
@@ -95,7 +114,7 @@ SECRETS = (
     ("credential_path", "cat /home/user/.config/gcloud/credentials.db", "/home/user"),
     ("credential_path", "read C:\\Users\\alice\\.ssh\\id_rsa", "alice"),
     ("credential_path", "copy C:\\Users\\alice\\.aws\\credentials", "alice"),
-)
+) + MORE_SECRETS
 
 EXACT = (
     ("found ghp_FAKEfakeFAKEfakeFAKEfake012345678 here", "found [REDACTED:github_token] here"),
@@ -187,6 +206,39 @@ class BuiltinPatternTests(unittest.TestCase):
             with self.subTest(text=text):
                 once = self.redactor.scrub(text)
                 self.assertEqual(self.redactor.scrub(once), once)
+
+    def test_more_token_forms_are_redacted(self) -> None:
+        for name, text, leaked in MORE_SECRETS:
+            with self.subTest(text=text):
+                out = self.redactor.scrub(text)
+                self.assertIn("[REDACTED:" + name + "]", out)
+                self.assertNotIn(leaked, out)
+
+    def test_keyed_forms_keep_their_key(self) -> None:
+        cases = (
+            ("Cookie: theme=dark; session=FAKEfakeFAKEfake0123", "Cookie: [REDACTED:cookie]"),
+            ('{"auth": "ZmFrZXVzZXI6RkFLRWZha2VGQUtF"}', '{"auth": "[REDACTED:docker_auth]"}'),
+            ("https://a.example/b?sig=FAKEfakeFAKEfake0123&se=2", "https://a.example/b?sig=[REDACTED:azure_sas]&se=2"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.redactor.scrub(text), expected)
+
+    def test_near_misses_of_the_new_forms_are_untouched(self) -> None:
+        for text in (
+            "Cookie: a=b",
+            "the cookie: policy page",
+            "token: abc",
+            "Next-Page-Token: 0000000000000000000000",
+            "the auth header",
+            '{"auth": "short"}',
+            "shelf_FAKEfakeFAKEfakeFAKEfake0123456789",
+            "a?sig=short",
+            "mail https://user@example.com/x",
+            "glpat-short and hf_short and npm_short",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.redactor.scrub(text), text)
 
     def test_windows_credential_paths_do_not_leak_the_profile(self) -> None:
         for text in (
@@ -426,6 +478,18 @@ class ScrubSpeedTests(unittest.TestCase):
                 self.assertEqual(redactor.scrub(text), expected)
                 self.assertLess(time.monotonic() - started, 2.0)
 
+    def test_new_patterns_stay_linear_on_their_repeated_prefixes(self) -> None:
+        redactor = Redactor()
+        prefixes = ("glpat-", "hf_", "npm_", "pypi-AgEI", "ATATT", "accessToken", "client-secret", "token:", "secret=",
+                    "Cookie:", "Set-Cookie: a", '"auth":', '"auth": "', "?sig=", "&sig=", "https://", "a://", "a://b@")
+        for prefix in prefixes:
+            text = prefix * (120000 // len(prefix))
+            with self.subTest(prefix=prefix):
+                started = time.monotonic()
+                scrubbed = redactor.scrub(text)
+                self.assertEqual(redactor.find(scrubbed), [])
+                self.assertLess(time.monotonic() - started, 2.0)
+
     def test_prefixed_aws_variable_is_redacted_whole(self) -> None:
         self.assertEqual(Redactor().scrub("MY_AWS_ACCESS_KEY=FAKEfake0123"), "[REDACTED:env_secret]")
 
@@ -467,6 +531,11 @@ class FindTests(unittest.TestCase):
         redactor = Redactor(allowlist=["PROJECT_TOKEN_PUBLIC"])
         self.assertEqual(redactor.find("we use PROJECT_TOKEN_PUBLIC=abc internally"), [])
         self.assertEqual([f.pattern for f in redactor.find("DB_PASSWORD=hunter2")], ["env_secret"])
+
+    def test_more_token_forms_are_found(self) -> None:
+        for name, text, _ in MORE_SECRETS:
+            with self.subTest(text=text):
+                self.assertIn(name, [f.pattern for f in self.redactor.find(text)])
 
     def test_findings_are_sorted_by_position(self) -> None:
         text = "DB_PASSWORD=hunter2 then ghp_FAKEfakeFAKEfakeFAKEfake012345678"
