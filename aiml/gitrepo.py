@@ -265,7 +265,7 @@ def commit_paths(
             staged = [rel for rel in files if os.path.lexists(root / rel) or codes[rel][1:] == "D"]
             if staged:
                 _run_git(root, ["add", "--", *staged], deadline - time.monotonic())
-            tracked = [rel for rel in files if codes[rel] != "AD"]
+            tracked = [rel for rel in files if codes[rel] not in ("AD", "RD", "CD")]
             if not tracked:
                 return CommitResult(False, "nothing", skipped)
             _run_git(root, ["commit", "-q", "-m", message, "--", *tracked], deadline - time.monotonic(), sign=sign)

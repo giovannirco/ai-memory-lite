@@ -582,6 +582,18 @@ class CommitPathsTests(unittest.TestCase):
         self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/b.md"])
         self.assertEqual(git(self.repo, "status", "--porcelain", "--", "projects/acme-api/sessions").strip(), "")
 
+    def test_a_staged_rename_whose_destination_was_deleted_does_not_block_commits(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        self.assertTrue(self.commit().committed)
+        git(self.repo, "mv", "projects/acme-api/sessions/a.md", "projects/acme-api/sessions/b.md")
+        (self.sessions / "b.md").unlink()
+        write_atomic(self.sessions / "z.md", "another page")
+        self.assertEqual(self.commit(), CommitResult(committed=True, reason="committed", skipped_files=()))
+        changes = git(self.repo, "show", "--name-status", "--format=", "HEAD").split("\n")
+        self.assertIn("D\tprojects/acme-api/sessions/a.md", changes)
+        self.assertIn("A\tprojects/acme-api/sessions/z.md", changes)
+        self.assertEqual(git(self.repo, "status", "--porcelain", "--", "projects/acme-api/sessions").strip(), "")
+
     def test_a_staged_rename_from_outside_the_pathspecs_commits_only_the_inside_part(self) -> None:
         write_atomic(self.repo / "notes" / "x.md", "v1")
         git(self.repo, "add", "notes/x.md")
