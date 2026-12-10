@@ -122,6 +122,20 @@ class IsPathIgnoredTests(unittest.TestCase):
             with self.subTest(file_path=file_path):
                 self.assertEqual(is_path_ignored(identity, file_path), expected)
 
+    def test_dot_segments_are_normalized_before_matching(self) -> None:
+        identity = make_identity(Path("/w/api"), ignore_paths=("secrets/**",))
+        cases = (
+            ("/w/api/nested/../secrets/key.txt", True),
+            ("/w/api/./secrets/key.txt", True),
+            ("nested/../secrets/key.txt", True),
+            ("/w/api/secrets/../src/a.py", False),
+            ("/w/api/../other/secrets/key.txt", False),
+            ("/w/api/../api/secrets/key.txt", True),
+        )
+        for file_path, expected in cases:
+            with self.subTest(file_path=file_path):
+                self.assertEqual(is_path_ignored(identity, file_path), expected)
+
     def test_nothing_is_ignored_without_a_marker_or_patterns(self) -> None:
         self.assertFalse(is_path_ignored(make_identity(Path("/w/api"), with_marker=False), "/w/api/secrets/x"))
         self.assertFalse(is_path_ignored(make_identity(Path("/w/api")), "/w/api/secrets/x"))

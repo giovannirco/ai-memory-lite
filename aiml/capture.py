@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import fnmatch
+import posixpath
 import re
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -34,7 +35,7 @@ def is_path_ignored(identity: ProjectIdentity, file_path: Optional[str]) -> bool
     """Match the original, unredacted path against the marker's ignore globs."""
     if identity.marker is None or not identity.marker.ignore_paths or not file_path:
         return False
-    path = PurePosixPath(file_path.replace("\\", "/"))
+    path = PurePosixPath(posixpath.normpath(file_path.replace("\\", "/")))
     repo_root = PurePosixPath(identity.repo_root.as_posix())
     if path == repo_root or repo_root in path.parents:
         path = path.relative_to(repo_root)
