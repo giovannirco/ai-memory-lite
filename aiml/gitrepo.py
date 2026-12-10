@@ -162,7 +162,7 @@ def _status_codes(repo_root: Path, specs: Sequence[str], timeout: float) -> Dict
         codes[entry[3:]] = entry[:2]
         if "R" in entry[:2] or "C" in entry[:2]:
             if index < len(fields) and fields[index]:
-                codes.setdefault(fields[index], "D" if "R" in entry[:2] else entry[:2])
+                codes.setdefault(fields[index], "D " if "R" in entry[:2] else entry[:2])
             index += 1
     return codes
 
@@ -249,8 +249,13 @@ def commit_paths(
             skipped = tuple(sorted(skipped_list))
             if not files:
                 return CommitResult(False, "nothing", skipped)
-            _run_git(root, ["add", "--", *files], deadline - time.monotonic())
-            _run_git(root, ["commit", "-q", "-m", message, "--", *files], deadline - time.monotonic(), sign=sign)
+            staged = [rel for rel in files if os.path.lexists(root / rel) or codes[rel][1:] == "D"]
+            if staged:
+                _run_git(root, ["add", "--", *staged], deadline - time.monotonic())
+            tracked = [rel for rel in files if codes[rel] != "AD"]
+            if not tracked:
+                return CommitResult(False, "nothing", skipped)
+            _run_git(root, ["commit", "-q", "-m", message, "--", *tracked], deadline - time.monotonic(), sign=sign)
         except _GitTimeout:
             return CommitResult(False, "timeout")
         return CommitResult(True, "committed", skipped)

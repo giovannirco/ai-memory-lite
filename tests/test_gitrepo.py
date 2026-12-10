@@ -503,6 +503,39 @@ class CommitPathsTests(unittest.TestCase):
         self.assertIn("?? projects/acme-api/sessions/" + TEMP_FILE_PREFIX + "x1y2z3",
                       git(self.repo, "status", "--porcelain", "--untracked-files=all"))
 
+    def test_a_rename_and_a_delete_staged_by_the_owner_are_committed(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        write_atomic(self.sessions / "c.md", "v1")
+        self.assertTrue(self.commit().committed)
+        git(self.repo, "mv", "projects/acme-api/sessions/a.md", "projects/acme-api/sessions/b.md")
+        git(self.repo, "rm", "-q", "projects/acme-api/sessions/c.md")
+        write_atomic(self.sessions / "d.md", "a new page with other content")
+        self.assertEqual(self.commit(), CommitResult(committed=True, reason="committed", skipped_files=()))
+        changes = git(self.repo, "show", "--name-status", "--format=", "HEAD").split("\n")
+        self.assertIn("R100\tprojects/acme-api/sessions/a.md\tprojects/acme-api/sessions/b.md", changes)
+        self.assertIn("D\tprojects/acme-api/sessions/c.md", changes)
+        self.assertIn("A\tprojects/acme-api/sessions/d.md", changes)
+        self.assertEqual(git(self.repo, "status", "--porcelain", "--", "projects/acme-api/sessions").strip(), "")
+
+    def test_a_file_staged_by_the_owner_then_deleted_does_not_block_commits(self) -> None:
+        write_atomic(self.sessions / "n.md", "v1")
+        git(self.repo, "add", "projects/acme-api/sessions/n.md")
+        (self.sessions / "n.md").unlink()
+        write_atomic(self.sessions / "b.md", "v1")
+        self.assertEqual(self.commit(), CommitResult(committed=True, reason="committed", skipped_files=()))
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/b.md"])
+        self.assertEqual(git(self.repo, "status", "--porcelain", "--", "projects/acme-api/sessions").strip(), "")
+
+    def test_a_staged_rename_from_outside_the_pathspecs_commits_only_the_inside_part(self) -> None:
+        write_atomic(self.repo / "notes" / "x.md", "v1")
+        git(self.repo, "add", "notes/x.md")
+        git(self.repo, "commit", "-q", "-m", "test: seed outside")
+        self.sessions.mkdir(parents=True)
+        git(self.repo, "mv", "notes/x.md", "projects/acme-api/sessions/x.md")
+        self.assertEqual(self.commit(), CommitResult(committed=True, reason="committed", skipped_files=()))
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/x.md"])
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-status").strip(), "D\tnotes/x.md")
+
     def test_inherited_pathspec_settings_do_not_break_git(self) -> None:
         for index, name in enumerate(("GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS")):
             with self.subTest(name=name):
