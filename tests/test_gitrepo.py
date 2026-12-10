@@ -221,6 +221,49 @@ class CommitPathsTests(unittest.TestCase):
         self.assertEqual(people, "ai-memory-lite <ai-memory-lite@localhost>|ai-memory-lite <ai-memory-lite@localhost>")
         self.assertIn("name = Test User", (self.repo / ".git" / "config").read_text(encoding="utf-8"))
 
+    def test_the_tool_identity_wins_over_environment_and_author_config(self) -> None:
+        git(self.repo, "config", "author.name", "Owner")
+        git(self.repo, "config", "committer.email", "owner@corp.invalid")
+        write_atomic(self.sessions / "a.md", "v1")
+        injected = {"GIT_AUTHOR_NAME": "Env Owner", "GIT_AUTHOR_EMAIL": "env@corp.invalid",
+                    "GIT_COMMITTER_NAME": "Env Owner", "GIT_COMMITTER_EMAIL": "env@corp.invalid",
+                    "GIT_AUTHOR_DATE": "2001-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2001-01-01T00:00:00Z"}
+        os.environ.update(injected)
+        try:
+            self.assertTrue(self.commit().committed)
+        finally:
+            for name in injected:
+                del os.environ[name]
+        people = git(self.repo, "log", "-1", "--format=%an <%ae>|%cn <%ce>").strip()
+        self.assertEqual(people, "ai-memory-lite <ai-memory-lite@localhost>|ai-memory-lite <ai-memory-lite@localhost>")
+        self.assertNotIn("2001", git(self.repo, "log", "-1", "--format=%ad|%cd", "--date=iso"))
+
+    def test_git_config_from_the_environment_does_not_reconfigure_git(self) -> None:
+        excludes = self.tmp / "hide-pages"
+        excludes.write_text("*.md\n", encoding="utf-8")
+        write_atomic(self.sessions / "a.md", "v1")
+        injections = (
+            {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.excludesFile", "GIT_CONFIG_VALUE_0": str(excludes)},
+            {"GIT_CONFIG_PARAMETERS": "'core.excludesFile'='" + str(excludes) + "'"},
+        )
+        for injected in injections:
+            with self.subTest(injected=sorted(injected)):
+                os.environ.update(injected)
+                try:
+                    listed = dirty_paths(self.repo, [self.sessions])
+                finally:
+                    for name in injected:
+                        del os.environ[name]
+                self.assertEqual(listed, [self.sessions / "a.md"])
+        os.environ.update(injections[0])
+        try:
+            result = self.commit()
+        finally:
+            for name in injections[0]:
+                del os.environ[name]
+        self.assertTrue(result.committed)
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/a.md"])
+
     def test_commit_succeeds_with_no_git_identity_configured_anywhere(self) -> None:
         Path(os.environ["GIT_CONFIG_GLOBAL"]).write_text("[user]\n\tuseConfigOnly = true\n", encoding="utf-8")
         bare_root = self.tmp / "fresh"

@@ -30,7 +30,16 @@ _CLEARED_ENV = (
     "GIT_GLOB_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS",
     "GIT_ICASE_PATHSPECS",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
 )
+_CLEARED_ENV_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 
 
 class GitError(Exception):
@@ -53,13 +62,15 @@ def _run_git(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = 
     if not sign:
         options += ["-c", "commit.gpgsign=false"]
     if args[0] == "commit":
-        options += ["-c", "user.name=" + COMMIT_USER_NAME, "-c", "user.email=" + COMMIT_USER_EMAIL]
+        for role in ("user", "author", "committer"):
+            options += ["-c", role + ".name=" + COMMIT_USER_NAME, "-c", role + ".email=" + COMMIT_USER_EMAIL]
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_LITERAL_PATHSPECS"] = "1"
-    for name in _CLEARED_ENV:
-        env.pop(name, None)
+    for name in list(env):
+        if name in _CLEARED_ENV or name.startswith(_CLEARED_ENV_PREFIXES):
+            del env[name]
     if timeout <= 0:
         raise _GitTimeout("no time left for git " + args[0])
     try:
