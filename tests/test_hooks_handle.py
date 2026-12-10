@@ -346,3 +346,49 @@ class HandleEventTests(MemoryCase):
                          HookResult())
         self.send(EventKind.USER_PROMPT, "2026-12-10T14:03:00Z", cwd=self.repo / "vendor", text="vendor")
         self.assertEqual([event.text for event in self.events()], ["outer", "vendor"])
+
+    def make_private(self, path: Any) -> Any:
+        private = support.make_git_repo(path)
+        (private / ".ai-memory-lite.json").write_text(json.dumps({"capture": False}), encoding="utf-8")
+        (private / "notes.md").write_text("PRIVATE CONTENT", encoding="utf-8")
+        return private
+
+    def test_tool_result_from_an_excluded_repo_is_dropped(self) -> None:
+        private = self.make_private(self.work / "private")
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="look around")
+        result = self.send(EventKind.TOOL_RESULT, "2026-12-10T14:02:00Z", tool="Read", tool_ok=True,
+                           text="PRIVATE CONTENT", file_path=str(private / "notes.md"))
+        self.assertEqual(result, HookResult())
+        self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:03:00Z", text="Done.")
+        self.assertEqual([event.kind for event in self.events()], [EventKind.USER_PROMPT, EventKind.ASSISTANT_TEXT])
+        self.assertNotIn("PRIVATE CONTENT", self.paths.raw_file("api", SID).read_text(encoding="utf-8"))
+        self.assertNotIn("notes.md", self.page())
+
+    def test_relative_path_into_a_nested_excluded_repo_is_dropped(self) -> None:
+        self.make_private(self.repo / "vendor" / "inner")
+        self.send(EventKind.TOOL_RESULT, "2026-12-10T14:02:00Z", tool="Read", tool_ok=True,
+                  text="PRIVATE CONTENT", file_path="vendor/inner/notes.md")
+        self.assertEqual(self.events(), [])
+
+    def test_path_through_a_symlink_into_an_excluded_repo_is_dropped(self) -> None:
+        private = self.make_private(self.tmp / "elsewhere" / "private")
+        (self.repo / "link").symlink_to(private)
+        self.send(EventKind.TOOL_RESULT, "2026-12-10T14:02:00Z", tool="Read", tool_ok=True,
+                  text="PRIVATE CONTENT", file_path=str(self.repo / "link" / "notes.md"))
+        self.assertEqual(self.events(), [])
+
+    def test_tool_result_in_the_captured_repo_is_kept(self) -> None:
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "a.py").write_text("x = 1", encoding="utf-8")
+        for file_path in (str(self.repo / "src" / "a.py"), "src/a.py", str(self.tmp / "missing" / "b.py")):
+            self.send(EventKind.TOOL_RESULT, "2026-12-10T14:02:00Z", tool="Read", tool_ok=True, file_path=file_path)
+        self.assertEqual(len(self.events()), 3)
+
+    def test_session_outside_the_roots_never_reads_the_skipped_list(self) -> None:
+        ensure_memory_root(self.paths)
+        (self.paths.state_dir() / "skipped-sessions.txt").mkdir()
+        with mock.patch("aiml.hooks.health.is_skipped_session", wraps=health.is_skipped_session) as is_skipped:
+            for number in range(3):
+                self.send(EventKind.USER_PROMPT, "2026-12-10T14:0%d:00Z" % number, cwd=self.tmp, text="outside")
+            is_skipped.assert_not_called()
+        self.assertEqual(health.read_new_errors(self.paths), 0)

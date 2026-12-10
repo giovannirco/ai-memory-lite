@@ -10,7 +10,7 @@ from aiml import capture, gitrepo
 from aiml.config import Config
 from aiml.event import parse_ts, utc_now
 from aiml.redact import Redactor
-from aiml.storage import FILE_MODE, MemoryPaths, append_line, ensure_dir, read_json, update_json, write_json_atomic
+from aiml.storage import MemoryPaths, append_bytes, append_line, ensure_dir, read_json, update_json, write_json_atomic
 
 COVERAGE_WINDOW_DAYS = 7
 COVERAGE_SETTLE_MINUTES = 10
@@ -134,19 +134,9 @@ def record_skipped_session(paths: MemoryPaths, session_id: str) -> None:
         if entry in data.split(b"\n"):
             return
         separator = b"\n" if data and not data.endswith(b"\n") else b""
-        _append_bytes(_skipped_file(paths), separator + entry + b"\n")
+        append_bytes(_skipped_file(paths), separator + entry + b"\n")
     except (OSError, ValueError):
         return
-
-
-def _append_bytes(path: Path, data: bytes) -> None:
-    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, FILE_MODE)
-    try:
-        written = os.write(fd, data)
-    finally:
-        os.close(fd)
-    if written != len(data):
-        raise OSError(f"short write to {path}: {written} of {len(data)} bytes")
 
 
 def _encode_project_folder(path: Path) -> str:

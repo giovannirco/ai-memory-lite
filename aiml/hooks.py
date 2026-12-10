@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -39,8 +40,6 @@ def handle_event(event: Event, config: Config) -> HookResult:
     state = read_json(state_file, {})
     stored_key = state.get("project_key")
     if stored_key is None:
-        if health.is_skipped_session(paths, event.session_id):
-            return HookResult()
         cwd = Path(event.cwd)
         identity = resolve_project(cwd)
         if not capture.is_captured(identity, cwd, config):
@@ -48,10 +47,12 @@ def handle_event(event: Event, config: Config) -> HookResult:
                 ensure_memory_root(paths)
                 health.record_skipped_session(paths, event.session_id)
             return HookResult()
+        if health.is_skipped_session(paths, event.session_id) or _file_excluded_by_marker(event):
+            return HookResult()
         state = _start_session_state(paths, state_file, identity, event)
         identity = _stored_identity(state, identity)
     else:
-        if _excluded_by_marker(Path(event.cwd)):
+        if _excluded_by_marker(Path(event.cwd)) or _file_excluded_by_marker(event):
             return HookResult()
         identity = _stored_identity(state, None)
     ignored = event.kind is EventKind.TOOL_RESULT and capture.is_path_ignored(identity, event.file_path)
@@ -113,7 +114,21 @@ def _commit_capture(event: Event, key: str, state_file: Path, config: Config, pa
 
 
 def _excluded_by_marker(cwd: Path) -> bool:
-    marker = read_marker(find_repo_root(cwd) or cwd.resolve())
+    return _marker_excludes(find_repo_root(cwd) or cwd.resolve())
+
+
+def _file_excluded_by_marker(event: Event) -> bool:
+    if event.kind is not EventKind.TOOL_RESULT or not event.file_path:
+        return False
+    path = Path(event.cwd) / event.file_path
+    if not os.path.lexists(path):
+        return False
+    repo_root = find_repo_root(path)
+    return repo_root is not None and _marker_excludes(repo_root)
+
+
+def _marker_excludes(repo_root: Path) -> bool:
+    marker = read_marker(repo_root)
     return marker is not None and marker.capture is False
 
 

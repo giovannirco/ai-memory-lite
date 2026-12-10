@@ -132,7 +132,10 @@ def write_atomic(path: Path, text: str) -> None:
 def append_line(path: Path, line: str) -> None:
     if "\n" in line or "\r" in line:
         raise ValueError("a line must not contain a line break")
-    data = (line + "\n").encode("utf-8")
+    append_bytes(path, (line + "\n").encode("utf-8"))
+
+
+def append_bytes(path: Path, data: bytes) -> None:
     ensure_dir(path.parent)
     fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, FILE_MODE)
     try:

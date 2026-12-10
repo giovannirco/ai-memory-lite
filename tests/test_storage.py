@@ -13,6 +13,7 @@ from aiml.storage import (
     ConfinementError,
     TEMP_FILE_PREFIX,
     MemoryPaths,
+    append_bytes,
     append_line,
     confine,
     ensure_dir,
@@ -212,6 +213,18 @@ class WriteTests(unittest.TestCase):
         append_line(target, "one")
         append_line(target, "two")
         self.assertEqual(target.read_text(encoding="utf-8"), "one\ntwo\n")
+        self.assertEqual((mode_of(target), mode_of(target.parent)), (0o600, 0o700))
+
+    def test_append_bytes_appends_in_one_write_with_private_mode(self) -> None:
+        previous = os.umask(0o022)
+        self.addCleanup(os.umask, previous)
+        target = self.tmp / "state" / "list.txt"
+        real_write = os.write
+        with mock.patch("aiml.storage.os.write", side_effect=real_write) as write:
+            append_bytes(target, b"\xffone\n")
+            append_bytes(target, b"two\n")
+        self.assertEqual(write.call_count, 2)
+        self.assertEqual(target.read_bytes(), b"\xffone\ntwo\n")
         self.assertEqual((mode_of(target), mode_of(target.parent)), (0o600, 0o700))
 
     def test_append_line_rejects_embedded_line_breaks(self) -> None:
