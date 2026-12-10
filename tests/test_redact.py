@@ -1,0 +1,253 @@
+from __future__ import annotations
+
+import time
+import unittest
+
+from aiml.config import RedactPattern
+from aiml.redact import BUILTIN_PATTERNS, Redactor
+
+SECRETS = (
+    ("bearer_token", "Authorization: Bearer abcdef0123456789ABCDEF0123456789", "abcdef0123"),
+    ("api_key", "key=sk-or-v1-deadbeefcafebabe1234567890abcdef", "deadbeef"),
+    ("api_key", "use sk-ant-FAKEfakeFAKEfake0123 here", "FAKEfake"),
+    ("stripe_key", "stripe=rk_live_FAKEfakeFAKE1234", "FAKEfakeFAKE"),
+    ("stripe_key", "stripe=sk_live_FAKEfakeFAKE1234", "FAKEfakeFAKE"),
+    ("github_token", "token=ghp_FAKEfakeFAKEfakeFAKEfake012345678", "FAKEfake"),
+    ("github_token", "token=gho_FAKEfakeFAKEfakeFAKEfake012345678", "FAKEfake"),
+    ("github_token", "token=ghu_FAKEfakeFAKEfakeFAKEfake012345678", "FAKEfake"),
+    ("github_token", "token=ghs_FAKEfakeFAKEfakeFAKEfake012345678", "FAKEfake"),
+    ("github_token", "token=ghr_FAKEfakeFAKEfakeFAKEfake012345678", "FAKEfake"),
+    ("github_token", "pat github_pat_FAKEfake_FAKEfake_0123456789 end", "FAKEfake"),
+    ("grafana_token", "grafana glsa_FAKEfakeFAKEfakeFAKEfake0123_abcd1234 end", "FAKEfake"),
+    ("grafana_token", "cloud glc_FAKEfakeFAKEfakeFAKEfake0123456789 end", "FAKEfake"),
+    ("aws_key", "AKIAFAKEFAKEFAKEFAKE", "FAKEFAKE"),
+    ("aws_key", "(AKIAFAKEFAKEFAKEFAKE)", "FAKEFAKE"),
+    ("aws_key", '"ASIAFAKEFAKEFAKEFAKE",', "FAKEFAKE"),
+    ("aws_key", "aws_access_key_id ASIAFAKEFAKEFAKEFAKE", "ASIAFAKE"),
+    ("google_api_key", "the key AIzaSyFAKEfake0123456789abcdefghijkl is leaked", "AIzaSy"),
+    ("google_api_key", "export it: AQ.AbFAKEfake0123456789abcdefghijklmn-_FAKE done", "AQ.AbFAKE"),
+    ("google_oauth", "refresh 1//0gFAKEfakeFAKEfake0123456789 end", "FAKEfake"),
+    ("meta_token", "fb=EAAFAKEfakeFAKEfake0123456789", "FAKEfake"),
+    ("telegram_token", "TG 123456789:AAFAKEfakeFAKEfakeFAKEfake0123456789 done", "FAKEfake"),
+    ("telegram_token", "token 123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11 ok", "ABC-DEF1234"),
+    ("ghl_token", "ghl=pit-DEADBEEF-FACE-4B0B-BEEF-CAFEBABE1234", "DEADBEEF"),
+    ("slack_token", "slack=xoxb-1234567890-abcdefghij", "xoxb-1234"),
+    ("slack_token", "app xapp-1-FAKEFAKEFAKE-0123456789 end", "FAKEFAKE"),
+    ("jwt", "jwt=eyJFAKEfakeFAKEfake.eyJFAKEfakeFAKEfake.FAKEfakeFAKEfakeFAKEfake", "FAKEfake"),
+    (
+        "base64_json_token",
+        "cloudflared service install eyJhIjoiRkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFIiwidCI6IkZBS0VGQUtFIn0=",
+        "eyJhIjoi",
+    ),
+    (
+        "private_key",
+        "before\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n"
+        "-----END OPENSSH PRIVATE KEY-----\nafter",
+        "b3BlbnNz",
+    ),
+    ("url_credentials", "connect to postgres://admin:hunter2@db.internal/prod", "hunter2"),
+    ("url_credentials", "clone https://x-access-token:FAKEfake0123@github.com/acme/api.git", "FAKEfake"),
+    ("auth_header", "X-Amz-Security-Token: FAKEfakeFAKEfake0123456789", "FAKEfake"),
+    ("auth_header", "Private-Token: FAKEfakeFAKEfake0123456789", "FAKEfake"),
+    ("auth_header", "X-Api-Key: FAKEfakeFAKEfake0123456789", "FAKEfake"),
+    ("auth_header", "Api-Key: FAKEfakeFAKEfake0123456789", "FAKEfake"),
+    ("auth_header", "X-Auth-Token: FAKEfakeFAKEfake0123456789", "FAKEfake"),
+    ("auth_header", "Ocp-Apim-Subscription-Key: FAKEfakeFAKEfake0123456789", "FAKEfake"),
+    ("auth_header", "X-Goog-Api-Key: FAKEfakeFAKEfake0123456789", "FAKEfake"),
+    ("auth_header", "X-RapidAPI-Key: FAKEfakeFAKEfake0123456789", "FAKEfake"),
+    ("auth_header", "Acme-Authentication: FAKEfake0123456789abcdef0123456789abcdef", "FAKEfake"),
+    ("auth_header", "x-api-key: FAKEfakeFAKEfake0123456789", "FAKEfake"),
+    ("auth_header", "Authorization: Basic YWRtaW46c2VjcmV0cGFzc3dvcmQ=", "YWRtaW46"),
+    ("auth_header", "authorization: Token FAKEfake0123456789", "FAKEfake"),
+    ("auth_header", "Proxy-Authorization: Digest cmVhbG09ZXhhbXBsZQ==", "cmVhbG09"),
+    ("auth_header", '{"db_password":"correct-horse-battery"}', "correct-horse"),
+    ("auth_header", '{"password": "hunter2hunter2"}', "hunter2"),
+    ("auth_header", '{"client-token":"FAKEfake0123456789"}', "FAKEfake"),
+    ("auth_header", "DefaultEndpointsProtocol=https;AccountName=x;AccountKey=FAKEfake0123456789==;", "FAKEfake"),
+    ("auth_header", "//registry.npmjs.org/:_authToken=npm_FAKEfake0123456789abcdefghij", "FAKEfake"),
+    ("env_secret", "OPENAI_API_KEY=sk-leak-1234567890abcdef", "sk-leak"),
+    ("env_secret", "export GH_TOKEN=fakefake", "fakefake"),
+    ("env_secret", "AWS_SECRET_ACCESS_KEY: FAKEfakeFAKEfakeFAKEfake", "FAKEfake"),
+    ("env_secret", "MY_INTERNAL_API_KEY=aaaaaaaaaaaa", "aaaaaaaaaaaa"),
+    ("env_secret", "SOMETHING_SECRET=foo", "=foo"),
+    ("env_secret", "DB_PASSWORD=hunter2", "hunter2"),
+    ("env_secret", '"api_key": "FAKEfake0123456789abcdef"', "FAKEfake"),
+    ("env_secret", "LITESTREAM_ACCESS_KEY_ID=fake0000fake0000fake0000fake0000", "fake0000"),
+    ("env_secret", "AI_MEMORY_AUTH_TOKEN_PEPPER=fakepepperfakepepperfakepepper00", "fakepepper"),
+    ("env_secret", "PASSWORD_SALT: fakesaltfakesalt00", "fakesalt"),
+    ("env_secret", "GPG_PASSPHRASE=correct-horse-fake", "correct-horse"),
+    ("env_secret", "RELEASE_SIGNING_KEY=fakesigningkey000", "fakesigningkey"),
+    ("credential_path", "see /home/user/.ssh/id_ed25519", "/home/user"),
+    ("credential_path", "read /home/user/.aws/credentials", "/home/user"),
+    ("credential_path", "open /home/user/.kube/config", "/home/user"),
+    ("credential_path", "ls /home/user/.gnupg/private-keys-v1.d", "/home/user"),
+    ("credential_path", "cat /home/user/.config/gcloud/credentials.db", "/home/user"),
+    ("credential_path", "read C:\\Users\\alice\\.ssh\\id_rsa", "alice"),
+    ("credential_path", "copy C:\\Users\\alice\\.aws\\credentials", "alice"),
+)
+
+EXACT = (
+    ("found ghp_FAKEfakeFAKEfakeFAKEfake012345678 here", "found [REDACTED:github_token] here"),
+    ("X-Api-Key: Bearer FAKEfakeFAKEfake0123456789", "X-Api-Key: [REDACTED:bearer_token]"),
+    (
+        "cloudflared service install eyJhIjoiRkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFIiwidCI6IkZBS0VGQUtFIn0=",
+        "cloudflared service install [REDACTED:base64_json_token]",
+    ),
+    ("connect to postgres://admin:hunter2@db.internal/prod now", "connect to [REDACTED:url_credentials] now"),
+    ("set KUBECONFIG=/home/user/.kube/config", "set KUBECONFIG=[REDACTED:credential_path]"),
+    ("see /home/user/.ssh/id_ed25519 first", "see [REDACTED:credential_path] first"),
+    ("DB_PASSWORD=hunter2 and more", "[REDACTED:env_secret] and more"),
+    ("TG 123456789:AAFAKEfakeFAKEfakeFAKEfake0123456789 done", "TG [REDACTED:telegram_token] done"),
+)
+
+UNTOUCHED = (
+    "commit 1f0775428a9e4b1c2d3e4f5a6b7c8d9e0f1a2b3c",
+    "sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "request 3b58f2d3-c1ac-81b2-b387-dd04ff9a3d11",
+    "version 2.4.2",
+    "payload eyJhIjoi",
+    "add a pinch of SALT and a KEY_ID column",
+    "let api_key_id = row.get(0);",
+    "pub password_salt: String,",
+    "cache_key_id: abc123",
+    "see AQ.Ab for details",
+    "AQ.Xyz0123456789abcdefghijklmnopqrstuvwxyz",
+    "ASIAPACIFICREGION",
+    "rollout to ASIAEAST1CLUSTER tonight",
+    "pit-stop-strategy-analysis for the race",
+    "the AKIA meeting notes",
+    "EAA is the airport code",
+    "harmless b3BlbnNzaC1rZXktdjEAAAAA value",
+    "timestamp 1234567:30 remaining",
+    "map 127.0.0.1:8080 to the proxy",
+    "built 2026:08 release notes",
+    "aspect ratio 16:9 widescreen",
+    "ports 8080:my-service-name-here",
+    "00:00:00,000 --> 00:00:04,120 caption",
+    "commit 12345678:deadbeefcafebabe0123456789abcdef",
+    "Idempotency-Key: 00000000-0000-0000-0000-000000000000",
+    "Continuation-Token: 0000000000000000000000",
+    "Next-Page-Token: 0000000000000000000000000000",
+    "Partition-Key: user-000000000000001",
+    "Cache-Key: v2-catalog-000000000000",
+    "Content-Type: application/json;charset=utf-8",
+    "Accept-Language: en-US,en;q=0.9",
+    "User-Agent: ExampleApp/3.1 ExampleOS/27.0 build/24A431",
+    "Cache-Control: max-age=0, s-maxage=0, no-cache, no-store",
+    "X-Request-Context: 000000-1,29 t:example99",
+    "Content-Length: 4911",
+    "Access-Control-Allow-Credentials: true",
+    "Idempotency-Key: abc",
+    "note: the password is stored in 1Password",
+    "fetch https://example.com:8443/path and http://localhost:3000/health",
+    "open /usr/lib/python3/site-packages/foo/bar.py and src/login.py",
+    "session_id: 3b58f2d3-c1ac-81b2-b387-dd04ff9a3d11",
+    "started: 2026-12-10T14:03:22Z",
+    "fix the login timeout in aiml/session_page.py",
+)
+
+
+class BuiltinPatternTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.redactor = Redactor()
+
+    def test_each_secret_is_replaced_with_its_pattern_name(self) -> None:
+        for name, text, leaked in SECRETS:
+            with self.subTest(text=text):
+                out = self.redactor.scrub(text)
+                self.assertIn("[REDACTED:" + name + "]", out)
+                self.assertNotIn(leaked, out)
+
+    def test_every_builtin_name_has_a_positive_case(self) -> None:
+        self.assertEqual({name for name, _ in BUILTIN_PATTERNS}, {name for name, _, _ in SECRETS})
+
+    def test_exact_replacements_keep_the_surrounding_text(self) -> None:
+        for text, expected in EXACT:
+            with self.subTest(text=text):
+                self.assertEqual(self.redactor.scrub(text), expected)
+
+    def test_ordinary_text_is_untouched(self) -> None:
+        for text in UNTOUCHED:
+            with self.subTest(text=text):
+                self.assertEqual(self.redactor.scrub(text), text)
+
+    def test_scrub_is_idempotent(self) -> None:
+        for _, text, _ in SECRETS:
+            with self.subTest(text=text):
+                once = self.redactor.scrub(text)
+                self.assertEqual(self.redactor.scrub(once), once)
+
+    def test_windows_credential_paths_do_not_leak_the_profile(self) -> None:
+        for text in (
+            "KUBECONFIG=C:\\Users\\alice\\.kube\\config",
+            "GNUPGHOME=C:\\Users\\alice\\.gnupg\\private-keys-v1.d",
+            "gcloud auth C:\\Users\\alice\\.config\\gcloud\\credentials.db",
+        ):
+            with self.subTest(text=text):
+                out = self.redactor.scrub(text)
+                self.assertIn("[REDACTED:credential_path]", out)
+                self.assertNotIn("alice", out)
+
+    def test_private_key_block_keeps_text_around_it(self) -> None:
+        out = self.redactor.scrub(
+            "before\n-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nRkFLRUZBS0U=\n"
+            "-----END RSA PRIVATE KEY-----\nafter"
+        )
+        self.assertEqual(out, "before\n[REDACTED:private_key]\nafter")
+
+
+class ControlCharacterTests(unittest.TestCase):
+    def test_strips_escape_sequences_controls_bidi_and_lone_surrogates(self) -> None:
+        out = Redactor().scrub(
+            "red \x1b[31mtext\x1b[0m title \x1b]0;pwned\x07bidi \u202ereversed\u202c nul \x00"
+            "surrogate \ud83d end\n\ttabbed"
+        )
+        self.assertEqual(out, "red text title bidi reversed nul surrogate  end\n\ttabbed")
+        out.encode("utf-8")
+
+    def test_an_escape_inside_a_secret_does_not_hide_it(self) -> None:
+        out = Redactor().scrub("token=ghp_FAKEfakeFAKE\x1b[0mfakeFAKEfake012345678")
+        self.assertEqual(out, "token=[REDACTED:github_token]")
+
+
+class ConfiguredRedactorTests(unittest.TestCase):
+    def test_extra_pattern_uses_its_configured_name(self) -> None:
+        redactor = Redactor(extra_patterns=[RedactPattern(name="canary", regex=r"CANARY-[0-9]+")])
+        self.assertEqual(redactor.scrub("found CANARY-42 here"), "found [REDACTED:canary] here")
+
+    def test_allowlisted_match_survives(self) -> None:
+        redactor = Redactor(allowlist=["PROJECT_TOKEN_PUBLIC"])
+        text = "we use PROJECT_TOKEN_PUBLIC=abc internally"
+        self.assertEqual(redactor.scrub(text), text)
+
+    def test_allowlist_does_not_exempt_other_matches(self) -> None:
+        redactor = Redactor(allowlist=["PROJECT_TOKEN_PUBLIC"])
+        self.assertEqual(redactor.scrub("DB_PASSWORD=hunter2"), "[REDACTED:env_secret]")
+
+
+class ScrubSpeedTests(unittest.TestCase):
+    def test_long_unbroken_inputs_are_scrubbed_in_linear_time(self) -> None:
+        cases = (
+            "X" + "-a" * 4000 + "-harmless: " + "F" * 40,
+            "a" * 100000,
+            "3f9a2b7c" * 12500,
+            "/a" * 8000,
+            "a://b:" * 5000,
+            "-----BEGIN PRIVATE KEY-----" * 2000,
+            '{"url":"https://example.com:8443/path/to/thing","name":"value-here"},' * 1500,
+        )
+        redactor = Redactor()
+        for text in cases:
+            with self.subTest(prefix=text[:24]):
+                started = time.monotonic()
+                self.assertEqual(redactor.scrub(text), text)
+                self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_adversarial_header_name_is_still_redacted(self) -> None:
+        secret = "F" * 40
+        out = Redactor().scrub("X" + "-a" * 4000 + "-auth-token: " + secret)
+        self.assertEqual(out, "[REDACTED:auth_header]")
+
+
+if __name__ == "__main__":
+    unittest.main()

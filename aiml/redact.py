@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+import re
+from typing import List, Pattern, Sequence, Tuple
+
+from aiml.config import RedactPattern
+
+_AUTH_WORDS = (
+    "authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken"
+    "|(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-(?:key|token)"
+)
+
+BUILTIN_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("bearer_token", r"(?i)bearer\s+[A-Za-z0-9._\-+/=]{16,}"),
+    ("api_key", r"sk-[A-Za-z0-9_\-]{16,}"),
+    ("stripe_key", r"(?:sk|rk)_live_[A-Za-z0-9_\-]{16,}"),
+    ("github_token", r"gh[pousr]_[A-Za-z0-9]{20,}"),
+    ("github_token", r"github_pat_[A-Za-z0-9_]{20,}"),
+    ("grafana_token", r"\bgl(?:sa|c)_[A-Za-z0-9_\-+/=]{16,}"),
+    ("aws_key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    ("google_api_key", r"AIza[A-Za-z0-9_\-]{30,}"),
+    ("google_api_key", r"AQ\.Ab[A-Za-z0-9_\-]{30,}"),
+    ("google_oauth", r"1//[0-9A-Za-z_\-]{20,}"),
+    ("meta_token", r"EAA[A-Za-z0-9]{20,}"),
+    ("telegram_token", r"\b\d{6,10}:(?:AA[A-Za-z0-9_\-]{30,}|[A-Za-z0-9_\-]{34,35})\b"),
+    ("ghl_token", r"pit-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+    ("slack_token", r"xox[abprs]-[A-Za-z0-9\-]{10,}"),
+    ("slack_token", r"xapp-[A-Za-z0-9\-]{10,}"),
+    ("jwt", r"eyJ[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}"),
+    ("base64_json_token", r"eyJ[A-Za-z0-9_\-+/]{40,}={0,2}"),
+    (
+        "private_key",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[^-]*(?:-(?!----)[^-]*)*-----END [A-Z ]*PRIVATE KEY-----",
+    ),
+    (
+        "url_credentials",
+        r"[A-Za-z][A-Za-z0-9+.\-]{0,31}://[^:/\s]{1,256}:[^@\s]{1,512}@\S+",
+    ),
+    (
+        "auth_header",
+        r"(?i)(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*?(?:" + _AUTH_WORDS + r")\"?\s*[=:]\s*"
+        r"(?:(?:basic|bearer|digest|token|apikey)\s+)?\"?[A-Za-z0-9._~+/=-]{8,}",
+    ),
+    (
+        "env_secret",
+        r"(?i)(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY"
+        r"|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(?:SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN"
+        r"|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY)\"?\s*[=:]\s*\S+",
+    ),
+    (
+        "env_secret",
+        r"(?i)\b[A-Z][A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|PRIVATE_KEY)"
+        r"\"?\s*[=:]\s*\S+",
+    ),
+    ("env_secret", r"\b[A-Z][A-Z0-9_]*_(?:KEY_ID|PASSPHRASE|SIGNING_KEY|PEPPER|SALT)\"?\s*[=:]\s*\S+"),
+    (
+        "credential_path",
+        r"(?i)(?<!\S)(?P<keep>[^\\/\s]*?)(?:[A-Za-z]:)?(?=[\\/])\S*?[\\/]\.(?:ssh|aws|kube|gnupg|config[\\/]gcloud)"
+        r"(?:[\\/]\S+)?",
+    ),
+)
+
+_ESCAPES = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+_CONTROLS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
+_MARKER = re.compile(r"\[REDACTED:[a-z0-9_]+\]")
+
+
+class Redactor:
+    def __init__(self, extra_patterns: Sequence[RedactPattern] = (), allowlist: Sequence[str] = ()) -> None:
+        compiled: List[Tuple[str, Pattern[str]]] = [(name, re.compile(regex)) for name, regex in BUILTIN_PATTERNS]
+        compiled.extend((pattern.name, re.compile(pattern.regex)) for pattern in extra_patterns)
+        self._patterns: Tuple[Tuple[str, Pattern[str]], ...] = tuple(compiled)
+        self._allowlist: Tuple[str, ...] = tuple(allowlist)
+
+    def scrub(self, text: str) -> str:
+        cleaned = _CONTROLS.sub("", _ESCAPES.sub("", text))
+        for name, pattern in self._patterns:
+            cleaned = pattern.sub(lambda match: self._replace(name, match), cleaned)
+        return cleaned
+
+    def _replace(self, name: str, match: re.Match[str]) -> str:
+        whole = match.group(0)
+        if any(entry in whole for entry in self._allowlist):
+            return whole
+        keep = match.group("keep") if "keep" in match.re.groupindex else ""
+        return (keep or "") + "[REDACTED:" + name + "]"
