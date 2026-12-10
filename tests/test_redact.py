@@ -206,6 +206,56 @@ class BuiltinPatternTests(unittest.TestCase):
         )
         self.assertEqual(out, "before\n[REDACTED:private_key]\nafter")
 
+    def test_pgp_private_key_block_is_redacted(self) -> None:
+        out = self.redactor.scrub(
+            "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBFAKEfakeFAKE\n=FAKE\n"
+            "-----END PGP PRIVATE KEY BLOCK-----\nafter"
+        )
+        self.assertEqual(out, "before\n[REDACTED:private_key]\nafter")
+
+    def test_private_key_without_end_line_is_redacted_to_the_end(self) -> None:
+        for body in ("b3BlbnNzaC1rZXktdjEAAAAA\nRkFLRUZBS0U=", "b3BlbnNzaC1rZXktdjEAAAAA\n-----\nRkFLRUZBS0U="):
+            with self.subTest(body=body):
+                out = self.redactor.scrub("head -3 id_rsa\n-----BEGIN OPENSSH PRIVATE KEY-----\n" + body)
+                self.assertEqual(out, "head -3 id_rsa\n[REDACTED:private_key]")
+
+    def test_single_quoted_values_are_redacted(self) -> None:
+        cases = (
+            ("password: 'hunter2hunter2'", "[REDACTED:auth_header]"),
+            ("password = 'hunter2hunter2'", "[REDACTED:auth_header]"),
+            ("PGPASSWORD='hunter2hunter2' psql", "[REDACTED:auth_header] psql"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.redactor.scrub(text), expected)
+
+    def test_quoted_values_with_spaces_are_redacted_whole(self) -> None:
+        cases = (
+            ('DB_PASSWORD="correct horse battery"', "[REDACTED:auth_header]"),
+            ('{"password": "two words here fake"}', '{"[REDACTED:auth_header]}'),
+            ('GH_TOKEN="fake fake"', "[REDACTED:env_secret]"),
+            ("export API_TOKEN='two fake words' now", "export [REDACTED:env_secret] now"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.redactor.scrub(text), expected)
+
+    def test_url_with_an_empty_user_is_redacted(self) -> None:
+        out = self.redactor.scrub("connect redis://:FAKEfake0123@cache.internal:6379/0 now")
+        self.assertEqual(out, "connect [REDACTED:url_credentials] now")
+
+    def test_short_quoted_values_and_plain_urls_are_untouched(self) -> None:
+        for text in (
+            "password: 'x'",
+            'password = "short"',
+            "print('password: ' + label)",
+            "she typed 'hello world' into the password field",
+            "see https://example.com:8443/docs and redis://cache.internal:6379/0",
+            "BEGIN PRIVATE KEY is a header, not a block",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.redactor.scrub(text), text)
+
 
 class ControlCharacterTests(unittest.TestCase):
     def test_strips_escape_sequences_controls_bidi_and_lone_surrogates(self) -> None:
@@ -219,6 +269,18 @@ class ControlCharacterTests(unittest.TestCase):
     def test_an_escape_inside_a_secret_does_not_hide_it(self) -> None:
         out = Redactor().scrub("token=ghp_FAKEfakeFAKE\x1b[0mfakeFAKEfake012345678")
         self.assertEqual(out, "token=[REDACTED:github_token]")
+
+    def test_split_escape_sequences_do_not_hide_a_secret(self) -> None:
+        for split in ("\x1b(B", "\x1b\x1b[0m[0m", "\x1b\x00[0m"):
+            with self.subTest(split=split):
+                out = Redactor().scrub("token=ghp_FAKEfa" + split + "keFAKEfakeFAKEfake012345678")
+                self.assertEqual(out, "token=[REDACTED:github_token]")
+
+    def test_invisible_characters_do_not_hide_a_secret(self) -> None:
+        for split in ("\u200b", "\u00ad"):
+            with self.subTest(split=split):
+                out = Redactor().scrub("token=ghp_FAKEfa" + split + "keFAKEfakeFAKEfake012345678")
+                self.assertEqual(out, "token=[REDACTED:github_token]")
 
 
 class ConfiguredRedactorTests(unittest.TestCase):
@@ -244,7 +306,6 @@ class ScrubSpeedTests(unittest.TestCase):
             "3f9a2b7c" * 12500,
             "/a" * 8000,
             "a://b:" * 5000,
-            "-----BEGIN PRIVATE KEY-----" * 2000,
             '{"url":"https://example.com:8443/path/to/thing","name":"value-here"},' * 1500,
         )
         redactor = Redactor()
@@ -253,6 +314,22 @@ class ScrubSpeedTests(unittest.TestCase):
                 started = time.monotonic()
                 self.assertEqual(redactor.scrub(text), text)
                 self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_repeated_prefixes_are_scrubbed_in_linear_time(self) -> None:
+        cases = (
+            ("eyJ" * 40000, "[REDACTED:base64_json_token]"),
+            ("AWS_ACCESS_KEY" * 8000, "AWS_ACCESS_KEY" * 8000),
+            ("-----BEGIN PRIVATE KEY-----" * 2000, "[REDACTED:private_key]"),
+        )
+        redactor = Redactor()
+        for text, expected in cases:
+            with self.subTest(prefix=text[:24]):
+                started = time.monotonic()
+                self.assertEqual(redactor.scrub(text), expected)
+                self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_prefixed_aws_variable_is_redacted_whole(self) -> None:
+        self.assertEqual(Redactor().scrub("MY_AWS_ACCESS_KEY=FAKEfake0123"), "[REDACTED:env_secret]")
 
     def test_adversarial_header_name_is_still_redacted(self) -> None:
         secret = "F" * 40
