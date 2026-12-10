@@ -20,9 +20,9 @@ ASSISTANT_MAX_BYTES = 2000
 
 
 def is_captured(identity: ProjectIdentity, cwd: Path, config: Config) -> bool:
-    """Decide capture from the marker, else from whether the repository root lies inside a capture root."""
-    if identity.marker is not None and identity.marker.capture is not None:
-        return identity.marker.capture
+    """True only inside a capture root; a marker can turn capture off there but never on elsewhere."""
+    if identity.marker is not None and identity.marker.capture is False:
+        return False
     repo_root = identity.repo_root.resolve()
     for capture_root in config.capture_roots:
         resolved_root = capture_root.resolve()

@@ -65,11 +65,17 @@ class IsCapturedTests(unittest.TestCase):
         config = make_config(self.tmp / "memory", capture_roots=(self.work,))
         self.assertFalse(is_captured(make_identity(sibling, with_marker=False), sibling, config))
 
-    def test_marker_overrides_the_roots_both_ways(self) -> None:
+    def test_marker_can_turn_capture_off_but_not_on(self) -> None:
         config = make_config(self.tmp / "memory", capture_roots=(self.work,))
         self.assertFalse(is_captured(make_identity(self.repo, capture=False), self.repo, config))
-        self.assertTrue(is_captured(make_identity(self.other, capture=True), self.other, config))
+        self.assertFalse(is_captured(make_identity(self.other, capture=True), self.other, config))
         self.assertTrue(is_captured(make_identity(self.repo, capture=None), self.repo, config))
+
+    def test_a_committed_marker_cannot_switch_capture_on_without_capture_roots(self) -> None:
+        config = make_config(self.tmp / "memory")
+        self.assertFalse(is_captured(make_identity(self.other, capture=True), self.other, config))
+        self.assertTrue(is_captured(make_identity(self.repo, capture=True), self.repo,
+                                    make_config(self.tmp / "memory", capture_roots=(self.work,))))
 
     def test_the_repository_root_decides_not_the_working_directory(self) -> None:
         config = make_config(self.tmp / "memory", capture_roots=(self.work,))
