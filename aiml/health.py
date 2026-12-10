@@ -4,22 +4,29 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from aiml import capture, gitrepo
 from aiml.config import Config
 from aiml.event import parse_ts, utc_now
 from aiml.redact import Redactor
-from aiml.storage import MemoryPaths, append_line, ensure_dir, read_json, update_json
+from aiml.storage import MemoryPaths, append_line, ensure_dir, read_json, update_json, write_atomic, write_json_atomic
 
 COVERAGE_WINDOW_DAYS = 7
 COVERAGE_SETTLE_MINUTES = 10
 
 _MESSAGE_MAX_CHARS = 300
+_WHERE_MAX_CHARS = 80
 _TRANSCRIPT_SUFFIX = ".jsonl"
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _NOT_ALPHANUMERIC = re.compile(r"[^A-Za-z0-9]")
 _REMOTE_WARNING = "Pushing it would send prompt text off this machine."
+_DAMAGED_LINE = "ai-memory-lite: health state is unreadable. Run aiml status."
+_UNPRINTABLE_MESSAGE = "(message could not be read)"
+
+
+class HealthStateError(ValueError):
+    pass
 
 
 def _health_file(paths: MemoryPaths) -> Path:
@@ -39,16 +46,30 @@ def _one_line(text: str) -> str:
     return joined.encode("utf-8", errors="replace").decode("utf-8")
 
 
-def log_error(paths: MemoryPaths, where: str, error: BaseException) -> None:
-    redactor = Redactor()
-    location = _one_line(redactor.scrub(where))
-    message = _one_line(redactor.scrub(str(error)))[:_MESSAGE_MAX_CHARS]
-    line = f"{utc_now()} {location} {type(error).__name__}: {message}"
+def _error_message(error: BaseException) -> str:
     try:
+        return str(error)
+    except Exception:
+        return _UNPRINTABLE_MESSAGE
+
+
+def log_error(paths: MemoryPaths, where: str, error: BaseException) -> None:
+    try:
+        redactor = Redactor()
+        location = _one_line(" ".join(redactor.scrub(where).split()))[:_WHERE_MAX_CHARS]
+        message = _one_line(redactor.scrub(_error_message(error)))[:_MESSAGE_MAX_CHARS]
+        line = f"{utc_now()} {location} {type(error).__name__}: {message}"
         ensure_dir(paths.state_dir())
         append_line(paths.errors_log(), line)
-    except OSError:
+    except Exception:
         return
+
+
+def _read_state(paths: MemoryPaths) -> Dict[str, Any]:
+    try:
+        return read_json(_health_file(paths), {})
+    except (OSError, ValueError) as error:
+        raise HealthStateError(f"health state cannot be read: {error}") from error
 
 
 def _error_line_count(paths: MemoryPaths) -> int:
@@ -56,24 +77,50 @@ def _error_line_count(paths: MemoryPaths) -> int:
         data = paths.errors_log().read_bytes()
     except FileNotFoundError:
         return 0
+    except OSError as error:
+        raise HealthStateError(f"error log cannot be read: {error}") from error
     return data.count(b"\n")
 
 
 def read_new_errors(paths: MemoryPaths) -> int:
-    seen = read_json(_health_file(paths), {}).get("errors_seen", 0)
-    if not isinstance(seen, int):
-        seen = 0
-    return max(0, _error_line_count(paths) - seen)
+    seen = _read_state(paths).get("errors_seen", 0)
+    if not isinstance(seen, int) or isinstance(seen, bool) or seen < 0:
+        raise HealthStateError(f"errors_seen is not a count: {seen!r}")
+    count = _error_line_count(paths)
+    if seen > count:
+        return count
+    return count - seen
+
+
+def _replace_damaged_state(paths: MemoryPaths, changes: Dict[str, Any]) -> None:
+    try:
+        update_json(_health_file(paths), changes)
+    except ValueError:
+        write_json_atomic(_health_file(paths), changes)
 
 
 def mark_errors_seen(paths: MemoryPaths) -> None:
-    ensure_dir(paths.state_dir())
-    update_json(_health_file(paths), {"errors_seen": _error_line_count(paths)})
+    try:
+        ensure_dir(paths.state_dir())
+        _replace_damaged_state(paths, {"errors_seen": _error_line_count(paths)})
+    except (OSError, ValueError):
+        return
 
 
 def record_skipped_session(paths: MemoryPaths, session_id: str) -> None:
-    ensure_dir(paths.state_dir())
-    append_line(_skipped_file(paths), session_id)
+    skipped = _skipped_file(paths)
+    try:
+        ensure_dir(paths.state_dir())
+        try:
+            skipped.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            write_atomic(skipped, session_id + "\n")
+            return
+        append_line(skipped, session_id)
+    except (OSError, ValueError):
+        return
 
 
 def _encode_project_folder(path: Path) -> str:
@@ -86,37 +133,59 @@ def _is_captured_folder(name: str, encoded_roots: List[str]) -> bool:
 
 def _known_session_ids(paths: MemoryPaths) -> Set[str]:
     known: Set[str] = set()
-    for project_key in capture.list_project_keys(paths):
-        known.update(capture.list_session_ids(paths, project_key))
     try:
+        for project_key in capture.list_project_keys(paths):
+            known.update(capture.list_session_ids(paths, project_key))
         known.update(_skipped_file(paths).read_text(encoding="utf-8").splitlines())
     except FileNotFoundError:
         pass
+    except (OSError, ValueError) as error:
+        raise HealthStateError(f"captured session list cannot be read: {error}") from error
     return known
 
 
 def _coverage_since(paths: MemoryPaths, now: datetime) -> Optional[datetime]:
-    stored = read_json(_health_file(paths), {}).get("coverage_since")
-    if isinstance(stored, str):
-        return parse_ts(stored)
-    ensure_dir(paths.state_dir())
-    update_json(_health_file(paths), {"coverage_since": now.astimezone(timezone.utc).strftime(_TS_FORMAT)})
+    stored = _read_state(paths).get("coverage_since")
+    if stored is not None:
+        if not isinstance(stored, str):
+            raise HealthStateError(f"coverage_since is not a timestamp: {stored!r}")
+        try:
+            return parse_ts(stored)
+        except ValueError as error:
+            raise HealthStateError(f"coverage_since is not a timestamp: {stored!r}") from error
+    try:
+        ensure_dir(paths.state_dir())
+        update_json(_health_file(paths), {"coverage_since": now.astimezone(timezone.utc).strftime(_TS_FORMAT)})
+    except (OSError, ValueError) as error:
+        raise HealthStateError(f"health state cannot be written: {error}") from error
     return None
+
+
+def _list_entries(directory: Path) -> List[os.DirEntry[str]]:
+    try:
+        with os.scandir(directory) as iterator:
+            return list(iterator)
+    except OSError:
+        return []
 
 
 def count_uncaptured_transcripts(paths: MemoryPaths, config: Config, transcripts_dir: Path, now: datetime) -> int:
     since = _coverage_since(paths, now)
-    if since is None or not transcripts_dir.is_dir():
+    if since is None:
         return 0
     oldest = max(since, now - timedelta(days=COVERAGE_WINDOW_DAYS)).timestamp()
     newest = (now - timedelta(minutes=COVERAGE_SETTLE_MINUTES)).timestamp()
     encoded_roots = [_encode_project_folder(root) for root in config.capture_roots]
     candidates: List[str] = []
-    with os.scandir(transcripts_dir) as folders:
-        for folder in folders:
-            if not folder.is_dir(follow_symlinks=False) or not _is_captured_folder(folder.name, encoded_roots):
+    for folder in _list_entries(transcripts_dir):
+        if not _is_captured_folder(folder.name, encoded_roots):
+            continue
+        try:
+            if not folder.is_dir(follow_symlinks=False):
                 continue
-            candidates.extend(_recent_session_ids(Path(folder.path), oldest, newest))
+        except OSError:
+            continue
+        candidates.extend(_recent_session_ids(Path(folder.path), oldest, newest))
     if not candidates:
         return 0
     known = _known_session_ids(paths)
@@ -125,35 +194,50 @@ def count_uncaptured_transcripts(paths: MemoryPaths, config: Config, transcripts
 
 def _recent_session_ids(folder: Path, oldest: float, newest: float) -> List[str]:
     session_ids: List[str] = []
-    try:
-        with os.scandir(folder) as iterator:
-            entries = list(iterator)
-    except FileNotFoundError:
-        return session_ids
-    for entry in entries:
+    for entry in _list_entries(folder):
         if not entry.name.endswith(_TRANSCRIPT_SUFFIX):
             continue
         try:
             if not entry.is_file(follow_symlinks=False):
                 continue
             modified = entry.stat(follow_symlinks=False).st_mtime
-        except FileNotFoundError:
+        except OSError:
             continue
         if oldest < modified < newest:
             session_ids.append(entry.name[: -len(_TRANSCRIPT_SUFFIX)])
     return session_ids
 
 
+def _uncaptured_now(paths: MemoryPaths, config: Config) -> int:
+    return count_uncaptured_transcripts(paths, config, claude_projects_dir(), datetime.now(timezone.utc))
+
+
+def _health_counts(paths: MemoryPaths, config: Config) -> Tuple[int, int, bool]:
+    damaged = False
+    try:
+        new_errors = read_new_errors(paths)
+    except (OSError, ValueError):
+        damaged = True
+        new_errors = 0
+    try:
+        uncaptured = _uncaptured_now(paths, config)
+    except (OSError, ValueError):
+        damaged = True
+        uncaptured = 0
+    return new_errors, uncaptured, damaged
+
+
 def health_lines(paths: MemoryPaths, config: Config, memory_has_remote: bool, worklog_has_remote: bool) -> List[str]:
     lines: List[str] = []
-    new_errors = read_new_errors(paths)
+    new_errors, uncaptured, damaged = _health_counts(paths, config)
+    if damaged:
+        lines.append(_DAMAGED_LINE)
     if new_errors > 0:
         lines.append("ai-memory-lite: %d hook error(s) since the last brief. Run aiml status." % new_errors)
     if memory_has_remote:
         lines.append("ai-memory-lite: the memory repository has a git remote. " + _REMOTE_WARNING)
     if worklog_has_remote:
         lines.append("ai-memory-lite: the work log repository has a git remote. " + _REMOTE_WARNING)
-    uncaptured = count_uncaptured_transcripts(paths, config, claude_projects_dir(), datetime.now(timezone.utc))
     if uncaptured > 0:
         lines.append(
             "ai-memory-lite: %d Claude Code session(s) from the last %d days in captured folders have no captured "
@@ -175,22 +259,32 @@ def _open_handoff_count(paths: MemoryPaths, project_keys: List[str]) -> int:
     return count
 
 
+def _store_counts(paths: MemoryPaths) -> Dict[str, int]:
+    try:
+        project_keys = capture.list_project_keys(paths)
+        return {
+            "projects": len(project_keys),
+            "sessions": sum(len(capture.list_session_ids(paths, key)) for key in project_keys),
+            "open_handoffs": _open_handoff_count(paths, project_keys),
+        }
+    except (OSError, ValueError):
+        return {"projects": 0, "sessions": 0, "open_handoffs": 0}
+
+
 def status_report(paths: MemoryPaths, config: Config) -> Dict[str, Any]:
     memory_git_root = gitrepo.find_git_root(paths.root)
     worklog_git_root = None if config.worklog_root is None else gitrepo.find_git_root(config.worklog_root)
-    project_keys = capture.list_project_keys(paths)
-    return {
+    new_errors, uncaptured, damaged = _health_counts(paths, config)
+    report: Dict[str, Any] = {
         "memory_root": str(paths.root),
         "memory_git_repo": memory_git_root is not None,
         "memory_has_remote": _repo_has_remote(memory_git_root),
         "worklog_root": None if config.worklog_root is None else str(config.worklog_root),
         "worklog_has_remote": _repo_has_remote(worklog_git_root),
-        "projects": len(project_keys),
-        "sessions": sum(len(capture.list_session_ids(paths, key)) for key in project_keys),
-        "open_handoffs": _open_handoff_count(paths, project_keys),
-        "new_errors": read_new_errors(paths),
-        "uncaptured_transcripts": count_uncaptured_transcripts(
-            paths, config, claude_projects_dir(), datetime.now(timezone.utc)
-        ),
+        "new_errors": new_errors,
+        "uncaptured_transcripts": uncaptured,
+        "health_state_damaged": damaged,
         "capture_roots": [str(root) for root in config.capture_roots],
     }
+    report.update(_store_counts(paths))
+    return report

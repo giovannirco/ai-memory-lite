@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import os
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from aiml import health
 from aiml.event import parse_ts
-from aiml.storage import ensure_memory_root
+from aiml.storage import MemoryPaths, ensure_memory_root, update_json
 from tests.builders import MemoryCase
 
 NOW = parse_ts("2026-12-10T15:00:00Z")
@@ -42,6 +42,47 @@ class ErrorLogTests(MemoryCase):
     def test_error_text_is_redacted(self) -> None:
         health.log_error(self.paths, "a", ValueError("Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789"))
         self.assertNotIn("abcdefghijklmnopqrstuvwxyz0123456789", self.paths.errors_log().read_text(encoding="utf-8"))
+
+    def test_unprintable_error_is_still_logged(self) -> None:
+        class Unprintable(Exception):
+            def __str__(self) -> str:
+                raise RuntimeError("no text")
+
+        health.log_error(self.paths, "a", Unprintable())
+        self.assertEqual(health.read_new_errors(self.paths), 1)
+        self.assertIn(" a Unprintable: ", self.paths.errors_log().read_text(encoding="utf-8"))
+
+    def test_unwritable_memory_root_does_not_raise(self) -> None:
+        root = self.tmp / "broken"
+        root.mkdir()
+        (root / "local").write_text("not a folder", encoding="utf-8")
+        health.log_error(MemoryPaths(root), "a", ValueError("lost"))
+
+    def test_where_is_collapsed_and_capped(self) -> None:
+        health.log_error(self.paths, "x  y\nz\t" + "w" * 200, ValueError("m"))
+        expected_where = ("x y z " + "w" * 200)[:80]
+        line = self.paths.errors_log().read_text(encoding="utf-8").splitlines()[0]
+        self.assertTrue(line.endswith(" " + expected_where + " ValueError: m"), line)
+
+    def test_truncated_log_does_not_hide_new_errors(self) -> None:
+        health.log_error(self.paths, "a", ValueError("one"))
+        health.log_error(self.paths, "a", ValueError("two"))
+        health.mark_errors_seen(self.paths)
+        self.paths.errors_log().write_text("", encoding="utf-8")
+        health.log_error(self.paths, "a", ValueError("three"))
+        self.assertEqual(health.read_new_errors(self.paths), 1)
+
+    def test_mark_seen_replaces_a_damaged_state_file(self) -> None:
+        health.log_error(self.paths, "a", ValueError("one"))
+        (self.paths.state_dir() / "health.json").write_text("{not json", encoding="utf-8")
+        health.mark_errors_seen(self.paths)
+        self.assertEqual(health.read_new_errors(self.paths), 0)
+
+    def test_record_skipped_replaces_a_damaged_list(self) -> None:
+        skipped = self.paths.state_dir() / "skipped-sessions.txt"
+        skipped.write_bytes(b"\xff\xfe\n")
+        health.record_skipped_session(self.paths, "s-1")
+        self.assertEqual(skipped.read_text(encoding="utf-8"), "s-1\n")
 
 
 class CoverageTests(MemoryCase):
@@ -135,3 +176,68 @@ class LinesTests(MemoryCase):
         self.assertEqual(report["capture_roots"], [str(self.work)])
         self.init_memory_git()
         self.assertTrue(health.status_report(self.paths, self.config)["memory_git_repo"])
+
+
+DAMAGED = "ai-memory-lite: health state is unreadable. Run aiml status."
+MEMORY_REMOTE = ("ai-memory-lite: the memory repository has a git remote. "
+                 "Pushing it would send prompt text off this machine.")
+ONE_ERROR = "ai-memory-lite: 1 hook error(s) since the last brief. Run aiml status."
+
+
+class DamageTests(MemoryCase):
+    def setUp(self) -> None:
+        super().setUp()
+        ensure_memory_root(self.paths)
+        self.state = self.paths.state_dir() / "health.json"
+        self.transcripts = health.claude_projects_dir()
+        self.encoded = "".join(c if c.isalnum() and c.isascii() else "-" for c in str(self.work))
+
+    def unreadable(self, path: Path) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o700)
+
+    def set_baseline_one_day_ago(self) -> None:
+        since = datetime.now(timezone.utc) - timedelta(days=1)
+        update_json(self.state, {"coverage_since": since.strftime("%Y-%m-%dT%H:%M:%SZ")})
+
+    def test_corrupt_state_file(self) -> None:
+        health.log_error(self.paths, "a", ValueError("one"))
+        self.state.write_text("{not json", encoding="utf-8")
+        self.assertEqual(health.health_lines(self.paths, self.config, True, False), [DAMAGED, MEMORY_REMOTE])
+        report = health.status_report(self.paths, self.config)
+        self.assertTrue(report["health_state_damaged"])
+        self.assertEqual((report["new_errors"], report["uncaptured_transcripts"]), (0, 0))
+
+    def test_coverage_since_that_is_not_a_timestamp(self) -> None:
+        health.log_error(self.paths, "a", ValueError("one"))
+        update_json(self.state, {"coverage_since": "yesterday"})
+        self.assertEqual(health.health_lines(self.paths, self.config, True, False),
+                         [DAMAGED, ONE_ERROR, MEMORY_REMOTE])
+        report = health.status_report(self.paths, self.config)
+        self.assertTrue(report["health_state_damaged"])
+        self.assertEqual((report["new_errors"], report["uncaptured_transcripts"]), (1, 0))
+
+    def test_unreadable_transcripts_folder(self) -> None:
+        self.set_baseline_one_day_ago()
+        self.unreadable(self.transcripts)
+        self.assertEqual(health.health_lines(self.paths, self.config, False, False), [])
+        report = health.status_report(self.paths, self.config)
+        self.assertFalse(report["health_state_damaged"])
+        self.assertEqual(report["uncaptured_transcripts"], 0)
+
+    def test_unreadable_project_folder(self) -> None:
+        self.set_baseline_one_day_ago()
+        self.unreadable(self.transcripts / (self.encoded + "-locked"))
+        lost = self.transcripts / (self.encoded + "-api") / "lost-1.jsonl"
+        lost.parent.mkdir(parents=True)
+        lost.write_text("", encoding="utf-8")
+        stamp = (datetime.now(timezone.utc) - timedelta(minutes=60)).timestamp()
+        os.utime(lost, (stamp, stamp))
+        self.assertEqual(health.health_lines(self.paths, self.config, False, False), [
+            "ai-memory-lite: 1 Claude Code session(s) from the last 7 days in captured folders have no captured "
+            "events. Run aiml status.",
+        ])
+        report = health.status_report(self.paths, self.config)
+        self.assertFalse(report["health_state_damaged"])
+        self.assertEqual(report["uncaptured_transcripts"], 1)
