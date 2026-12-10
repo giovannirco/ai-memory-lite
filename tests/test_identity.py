@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -181,6 +182,16 @@ class MarkerTests(unittest.TestCase):
                 self.write_marker(data)
                 with self.assertRaises(MarkerError):
                     read_marker(self.tmp)
+
+    def test_a_deeply_nested_marker_raises_marker_error(self) -> None:
+        self.write_marker("[" * 100000 + "]" * 100000)
+        with self.assertRaises(MarkerError):
+            read_marker(self.tmp)
+
+    def test_a_dangling_marker_symlink_raises_marker_error(self) -> None:
+        os.symlink(self.tmp / "missing.json", self.tmp / MARKER_FILENAME)
+        with self.assertRaises(MarkerError):
+            read_marker(self.tmp)
 
 
 class RemoteUrlTests(unittest.TestCase):

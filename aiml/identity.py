@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import configparser
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,13 +54,15 @@ def read_marker(repo_root: Path) -> Optional[Marker]:
     path = repo_root / MARKER_FILENAME
     try:
         text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
+    except FileNotFoundError as error:
+        if os.path.lexists(path):
+            raise MarkerError(f"{path}: cannot be read: {error}") from error
         return None
     except (OSError, UnicodeDecodeError) as error:
         raise MarkerError(f"{path}: cannot be read: {error}") from error
     try:
         data = json.loads(text)
-    except json.JSONDecodeError as error:
+    except (json.JSONDecodeError, RecursionError) as error:
         raise MarkerError(f"{path}: invalid JSON: {error}") from error
     return _parse_marker(path, data)
 
