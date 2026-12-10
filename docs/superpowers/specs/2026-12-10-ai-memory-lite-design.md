@@ -25,6 +25,10 @@ steps. This project takes ai-memory's behaviour and `daily-work`'s storage model
 - Memory that improves over time: finished sessions are distilled into proposed pages,
   which the user approves.
 - Read-only use of Claude Code's built-in memory.
+- A daily work log in a second folder: an automatic day file plus agent-written task
+  files, in the layout of the owner's `daily-work` repo.
+- A configurable model per background job, so a cheap model keeps the work log and a
+  stronger one builds memory pages.
 - An adapter layer for several agents. Only the Claude Code adapter ships now.
 - Code small and plain enough for a security reviewer to read in one sitting.
 
@@ -90,6 +94,10 @@ build step, since easy installation and review matter more here than speed.
   history, and it also holds the gitignored raw files.
 - Python 3.9, so it runs out of the box.
 - The memory folder and the tool folder are separate and both configurable.
+- A work log folder (`worklog_root`) is kept up to date with a day file and task files.
+  The rest of `daily-work` (backlog, archives, standups, issue watching, `brain/`) is
+  out of scope.
+- Models are configurable per job.
 - Python, standard library only.
 - Adapter layer from the start; Claude Code only for now.
 - Auto-improve is kept in a no-server form: proposals go to a pending folder and need
@@ -329,6 +337,68 @@ agent acting on the brief's instruction to distill, and the user approving propo
 The agent may also propose promoting an entry from Claude Code's built-in memory into a
 page, through the same pending review.
 
+### Work log
+
+A second folder, `worklog_root` in the config, separate from the memory root. It is a
+local git repository or a folder inside one, with the same commit rules as the memory
+root: redacted text only, throttled commits, never pushed, and a warning if a remote is
+configured. If `worklog_root` is not set, the feature is off.
+
+```
+<worklog-root>/
+  YYYY/MM/DD/
+    _day.md           written by the tool on every turn; no model involved
+    <task-slug>.md    task file, written by the agent
+```
+
+- **Day file.** Regenerated from that day's captured sessions across all projects: per
+  project, each session's title, start and end time, files touched, and the open next
+  steps from its handoff. Dates use the local time zone from the config; stored
+  timestamps are UTC.
+- **Task files.** One per piece of work, in the `daily-work` format: a `Status:` line,
+  then Summary, References, Progress, Findings, Decisions and Next sections. Frontmatter
+  records the project key and the session ids that contributed.
+- **Who writes task files.** The `memory-worklog` subagent, which reads the redacted
+  events since the last update through `aiml worklog context` and writes through
+  `aiml worklog write`. It creates a task file or updates the one the session is already
+  linked to. The distill step also fills in a task file for any session that ended
+  without one.
+- **No approval step.** Task files are never injected automatically, so they are written
+  directly.
+- **Search.** The work log is part of the search corpus.
+
+### Background jobs, models and enforcement
+
+Two jobs need a model. Each is a named Claude Code subagent installed by `aiml install`,
+with its model taken from the config:
+
+| Subagent | Job | Default model |
+|---|---|---|
+| `memory-worklog` | Keep the day's task files current | `haiku` |
+| `memory-distill` | Turn finished sessions into proposals | `opus` |
+
+A hook is a script and cannot start a subagent. Work is therefore split into three tiers
+by how strongly it can be guaranteed:
+
+1. **Guaranteed by code:** capture, session page, handoff, day file. Written by the hook
+   scripts on every turn.
+2. **Checked by the Stop hook:** after each turn the script inspects the files. If the
+   session has at least `worklog_min_new_events` (default 8) events since its task file
+   was last written, and the last request was more than `worklog_interval_minutes`
+   (default 20) ago, the hook keeps the agent from stopping and gives it a fixed
+   instruction to dispatch `memory-worklog` in the background. The hook never trusts
+   that this happened; it checks the task file again on later turns.
+3. **Queued:** distill is requested in the session-start brief when the queue is not
+   empty, and through the same Stop check at most once per session.
+
+The Stop check never fires twice in a row for the same session, so it cannot loop.
+Subagent activity is recognised by its agent id and is not counted as new activity,
+which keeps the work log job from triggering itself.
+
+A later option, not in the first release: the hook launches a separate headless Claude
+process to do these jobs with no involvement from the session. It is fully automatic but
+means a hook spawning a second agent process.
+
 ### Claude Code built-in memory
 
 - **Read-only.** The tool finds the project's built-in memory folder under
@@ -365,6 +435,10 @@ Installed into `~/.claude/skills/` by `aiml install`:
 - **memory-save:** write or delete a durable page when the user asks.
 - **memory-handoff:** create, list, claim, cancel.
 - **memory-distill:** process the queue into proposals; show pending ones to the user.
+- **memory-worklog:** update the session's task file from the events since the last
+  update.
+
+The installer also writes the two subagent definitions described under Background jobs.
 
 Each skill only calls `aiml` subcommands.
 
@@ -387,7 +461,8 @@ Each skill only calls `aiml` subcommands.
 
 ### Configuration
 
-One file, `~/.config/ai-memory-lite/config.json`: memory root, capture roots, brief
+One file, `~/.config/ai-memory-lite/config.json`: memory root, work log root, time zone,
+models per job, work log thresholds, commit interval, capture roots, brief
 budget, extra redaction patterns, allowlist for false positives, raw retention in days.
 The default keeps raw files forever, because long history is what the owner chose option
 B for; setting a number of days prunes older raw files at session start.
@@ -457,7 +532,9 @@ inside hooks.
    handoff, brief, recap, health, Claude Code adapter and installer.
 2. **Pages and search:** page read, write, delete with commits; search; the search, save
    and handoff skills; built-in memory in search.
-3. **Distill:** queue, the distill skill, pending review, promotion from built-in memory.
+3. **Work log:** day file, task files, the worklog subagent and the Stop check.
+4. **Distill:** queue, the distill subagent, pending review, promotion from built-in
+   memory.
 
 Each phase is usable on its own.
 
