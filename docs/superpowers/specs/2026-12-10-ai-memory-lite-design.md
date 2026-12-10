@@ -33,6 +33,10 @@ steps. This project takes ai-memory's behaviour and `daily-work`'s storage model
 - Server, MCP, web UI, authentication, tokens, multi-user features.
 - Embeddings, model downloads, any LLM call made by the tool itself.
 - Cross-project inbox, workstream launcher, cross-project profile. These may come later.
+- Other ai-memory features left out of the first release: entity and link-graph expansion
+  in ranking, the decay score and forget sweep (only `expires_at` is honoured), lint,
+  page feedback, the `_global` shared scope, bootstrap from git history, and time-travel
+  queries.
 - Adapters for Kimi or other agents in the first release.
 - Syncing memory between machines.
 
@@ -79,7 +83,8 @@ build step, since easy installation and review matter more here than speed.
 ## Decisions made by the owner
 
 - Raw session text is redacted and kept in the memory folder but gitignored.
-- Only summaries, handoffs and durable pages may be committed.
+- Only summaries, handoffs and durable pages may be committed. Which summaries and
+  handoffs is Open question 1.
 - Python, standard library only.
 - Adapter layer from the start; Claude Code only for now.
 - Auto-improve is kept in a no-server form: proposals go to a pending folder and need
@@ -113,10 +118,12 @@ Two separate folders:
     state/                          distill queue, markers, locks, error log
 ```
 
-The rule that decides what is committed: **text produced mechanically from raw events
-stays under `local/`; only text written by the agent or the user and accepted by the user
-is committed.** The rule-based session page and the heuristic handoff contain prompt text,
-so they are local. (Builder's call, following from the owner's raw-text decision.)
+The rule that decides what is committed in this draft: **text produced mechanically from
+raw events stays under `local/`; only text written by the agent or the user and accepted
+by the user is committed.** The rule-based session page and the heuristic handoff quote
+prompt text, so this draft keeps them local. The consequence is that phases 1 and 2
+commit nothing automatically: git history starts with the first saved or approved page.
+This narrows what the owner agreed to and is Open question 1.
 
 ### Components
 
@@ -180,6 +187,10 @@ Notes:
   searches through the skill.
 - Every hook call has a hard deadline of 2 seconds, always exits 0, and prints an empty
   result on any failure. Failures are appended to `local/state/errors.log`.
+- A resumed or forked session (`resume`, `fork`) never claims a handoff written by its
+  own session id.
+- Hook commands are installed with the absolute path of the Python interpreter chosen at
+  install time, so a version manager cannot switch interpreters per directory.
 
 ### The brief
 
@@ -193,8 +204,11 @@ Composed at session start, in this order, under a default budget of 4,000 charac
 4. Titles of the 10 most recently changed pages.
 5. One line each for: sessions waiting to be distilled, proposals waiting for approval.
 
-All injected text is wrapped as untrusted history with a closing-marker escape, as
-ai-memory does, and each section is cut to its share of the budget.
+The brief has two parts. **Tool-authored lines** (health, counts, the fixed instruction
+to distill) are constant strings with numbers filled in; they sit outside the markers so
+the agent may act on them. **Stored content** (the handoff, page bodies, titles) is
+wrapped as untrusted history with a closing-marker escape, as ai-memory does. Each
+section is cut to its share of the budget.
 
 ### Handoffs
 
@@ -241,6 +255,22 @@ Markdown with YAML-style frontmatter, limited to a flat subset the tool parses i
 Writes are atomic (temporary file, fsync, rename). `page write` and `page delete` append
 a line to the monthly log and commit.
 
+### Who may change what
+
+Pages in `_rules/` and `_slots/`, and any page with `pinned: true`, are injected into
+every session, so a bad one persists. The agent must not be able to put one there alone.
+
+- `aiml page write` and `page delete` refuse those paths and refuse `pinned: true`. For
+  them the command writes a proposal into `_pending/` instead.
+- `aiml pending approve` and `pending reject` are human-only. They require an interactive
+  terminal, show the diff, and ask for confirmation. The agent's shell has no terminal,
+  so a call from the agent fails.
+- The installer also adds a Claude Code permission rule so that these two commands prompt
+  the user if the agent attempts them. The exact rule syntax is to be verified against
+  the Claude Code permissions docs during planning.
+- Other page kinds (decisions, gotchas, procedures, concepts, notes) may be written
+  directly by the save skill when the user asks, and by approval otherwise.
+
 ### Git handling
 
 - The tool commits only paths under `projects/`, one commit per page operation or
@@ -271,6 +301,19 @@ a line to the monthly log and commit.
   `aiml pending reject` deletes them.
 - The brief shows the pending count so proposals do not pile up unseen.
 
+**This is the top risk in the design.** Two steps depend on behaviour, not on code: the
+agent acting on the brief's instruction to distill, and the user approving proposals.
+`daily-work` failed at exactly this kind of step. Three things limit the damage:
+
+- Capture, the session page, the handoff, the brief and search over raw text are all
+  deterministic. If distill never runs, those still work, which is already more than
+  `daily-work` delivered.
+- Phase 3 starts with a throwaway spike: run the brief instruction for a week of real
+  sessions and count how often the agent dispatches the distill subagent.
+- If the spike shows it is ignored, the fallback is a Stop hook that returns the distill
+  instruction as additional context once per session when the queue is not empty, which
+  Claude Code supports.
+
 The agent may also propose promoting an entry from Claude Code's built-in memory into a
 page, through the same pending review.
 
@@ -284,6 +327,8 @@ page, through the same pending review.
   committed folder.
 - Built-in memory keeps loading natively, so some memory survives if hooks are ever
   disabled on the laptop.
+- The folder name Claude Code derives for a project is not documented. The lookup is best
+  effort, with a config override, and search works without it.
 
 ### Project identity
 
@@ -314,8 +359,9 @@ Each skill only calls `aiml` subcommands.
 ### Configuration
 
 One file, `~/.config/ai-memory-lite/config.toml`: memory root, capture roots, brief
-budget, extra redaction patterns, allowlist for false positives, raw retention in days
-(default: keep).
+budget, extra redaction patterns, allowlist for false positives, raw retention in days.
+The default keeps raw files forever, because long history is what the owner chose option
+B for; setting a number of days prunes older raw files at session start.
 
 ## Safety properties
 
@@ -394,9 +440,15 @@ Each phase is usable on its own.
 
 ## Open questions
 
-1. **Minimum Python version.** The default here is 3.11, which gives a TOML reader in the
-   standard library. Apple's bundled `python3` is 3.9. If the work laptop only has that
-   one, the config and marker files become JSON and the code targets 3.9.
-2. **Approval friction.** Proposals need an explicit approve step. If that step is
+1. **What is committed automatically.** This draft commits nothing that quotes prompt
+   text, so the rule-based session page and handoffs stay local and git only receives
+   saved or approved pages. The alternative is to commit the redacted session pages and
+   handoffs as they are produced: history and continuity are in git from day one, at the
+   cost of prompt text in history and one commit per session.
+2. **Which Python is on the work laptop.** The default here is 3.11 or newer, which gives
+   a TOML reader in the standard library; the owner's own standard is 3.13. Apple's
+   bundled `python3` is 3.9. If that is the only one allowed, config and marker files
+   become JSON and the code targets 3.9.
+3. **Approval friction.** Proposals need an explicit approve step. If that step is
    skipped in practice, an option to auto-approve new gotcha and note pages (never rules)
    can be added.
