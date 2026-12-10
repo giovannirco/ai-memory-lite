@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+import re
+from pathlib import Path, PurePath
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from aiml.event import Event, EventKind, parse_ts
+from aiml.frontmatter import render_frontmatter
+from aiml.identity import ProjectIdentity
+from aiml.storage import MemoryPaths, confine
+
+SUBAGENT_PROMPT_PREAMBLE = "You are a subagent spawned by another session."
+
+_MARKUP_TAG = re.compile(r"[A-Za-z0-9_/-]{1,64}")
+_SCAFFOLDING_STARTS = frozenset("┌├└─│╭╰➜❯")
+_WHITESPACE_RUN = re.compile(r"\s+")
+_ELLIPSIS = "…"
+_TITLE_MAX_CHARS = 80
+_PROMPT_MAX_CHARS = 500
+
+
+def is_markup_block(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped.startswith("<"):
+        return False
+    closing = stripped.find(">")
+    if closing < 0:
+        return False
+    return _MARKUP_TAG.fullmatch(stripped[1:closing]) is not None
+
+
+def is_scaffolding(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if is_markup_block(stripped):
+        return True
+    return stripped[0] in _SCAFFOLDING_STARTS
+
+
+def user_prompts(events: Sequence[Event]) -> List[Event]:
+    return [
+        event
+        for event in events
+        if event.kind is EventKind.USER_PROMPT and event.subagent_id is None and _has_text(event)
+    ]
+
+
+def last_reply(events: Sequence[Event]) -> Optional[Event]:
+    for event in reversed(events):
+        if (
+            event.kind is EventKind.ASSISTANT_TEXT
+            and event.subagent_id is None
+            and not event.stop_hook_active
+            and _has_text(event)
+        ):
+            return event
+    return None
+
+
+def session_title(events: Sequence[Event]) -> str:
+    first = _first_event(events)
+    for event in user_prompts(events):
+        title = _title_from_prompt(event.text or "")
+        if title is not None:
+            return _cut(title, _TITLE_MAX_CHARS)
+    return f"Session {first.session_id[:8]}"
+
+
+def files_touched(events: Sequence[Event]) -> List[str]:
+    if not events:
+        return []
+    cwd = PurePath(events[0].cwd)
+    found: List[str] = []
+    for event in events:
+        if event.kind is not EventKind.TOOL_RESULT or event.subagent_id is not None or event.tool_ok is False:
+            continue
+        if not event.file_path:
+            continue
+        shown = _relative_to(PurePath(event.file_path), cwd)
+        if shown not in found:
+            found.append(shown)
+    return found
+
+
+def render_session_page(events: Sequence[Event], identity: ProjectIdentity) -> str:
+    first = _first_event(events)
+    meta: Dict[str, Any] = {
+        "title": session_title(events),
+        "kind": "session",
+        "tier": "episodic",
+        "session_id": first.session_id,
+        "agent": first.agent,
+        "started": first.ts,
+        "last_active": events[-1].ts,
+    }
+    ended = _ended_at(events)
+    if ended is not None:
+        meta["ended"] = ended
+    sections = [
+        _section("Prompts", [f"{number}. {_prompt_line(event)}" for number, event in
+                             enumerate(user_prompts(events), start=1)]),
+        _section("Files touched", [f"- {path}" for path in files_touched(events)]),
+        _section("Tools", [_tool_line(name, total, failed) for name, total, failed in _tool_counts(events)]),
+        _section("Last reply", _reply_lines(events)),
+    ]
+    return render_frontmatter(meta, "\n\n".join(section for section in sections if section))
+
+
+def session_page_path(paths: MemoryPaths, project_key: str, events: Sequence[Event]) -> Path:
+    first = _first_event(events)
+    day = parse_ts(first.ts).strftime("%Y-%m-%d")
+    return confine(paths.root, paths.sessions_dir(project_key) / f"{day}-{first.session_id[:8]}.md")
+
+
+def _first_event(events: Sequence[Event]) -> Event:
+    if not events:
+        raise ValueError("a session needs at least one event")
+    return events[0]
+
+
+def _has_text(event: Event) -> bool:
+    return bool(event.text and event.text.strip())
+
+
+def _cut(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + _ELLIPSIS
+
+
+def _title_from_prompt(text: str) -> Optional[str]:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    if lines[0] != SUBAGENT_PROMPT_PREAMBLE:
+        return None if is_scaffolding(lines[0]) else lines[0]
+    for line in lines[1:]:
+        if line != SUBAGENT_PROMPT_PREAMBLE and not is_scaffolding(line):
+            return line
+    return None
+
+
+def _relative_to(path: PurePath, cwd: PurePath) -> str:
+    if cwd in path.parents:
+        return str(path.relative_to(cwd))
+    return str(path)
+
+
+def _ended_at(events: Sequence[Event]) -> Optional[str]:
+    for event in reversed(events):
+        if event.subagent_id is not None:
+            continue
+        return event.ts if event.kind is EventKind.SESSION_END else None
+    return None
+
+
+def _prompt_line(event: Event) -> str:
+    return _cut(_WHITESPACE_RUN.sub(" ", (event.text or "").strip()), _PROMPT_MAX_CHARS)
+
+
+def _tool_counts(events: Sequence[Event]) -> List[Tuple[str, int, int]]:
+    totals: Dict[str, List[int]] = {}
+    for event in events:
+        if event.kind is not EventKind.TOOL_RESULT or event.subagent_id is not None or not event.tool:
+            continue
+        counts = totals.setdefault(event.tool, [0, 0])
+        counts[0] += 1
+        if event.tool_ok is False:
+            counts[1] += 1
+    return [(name, counts[0], counts[1]) for name, counts in sorted(totals.items())]
+
+
+def _tool_line(name: str, total: int, failed: int) -> str:
+    if failed > 0:
+        return f"- {name}: {total} ({failed} failed)"
+    return f"- {name}: {total}"
+
+
+def _reply_lines(events: Sequence[Event]) -> List[str]:
+    found = last_reply(events)
+    if found is None:
+        return []
+    return [(found.text or "").strip()]
+
+
+def _section(heading: str, lines: List[str]) -> str:
+    if not lines:
+        return ""
+    return f"## {heading}\n" + "\n".join(lines)
