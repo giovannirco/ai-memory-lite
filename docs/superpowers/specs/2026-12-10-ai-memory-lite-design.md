@@ -288,8 +288,11 @@ every session, so a bad one persists. The agent must not be able to put one ther
 - When a session ends, or is found idle at a later session start, it joins the distill
   queue if it has at least 8 events and lasted at least 2 minutes (ai-memory's
   thresholds).
-- The brief tells the agent how many sessions are waiting. The distill skill tells it to
-  process them in a background subagent so the user's task is not delayed.
+- Distilling starts automatically. When the queue is not empty, the brief carries a
+  fixed instruction to launch the distill skill in a background subagent, so the user's
+  task is not delayed and no command has to be typed.
+- A run handles at most 3 queued sessions, and the instruction is given once per session,
+  to bound the tokens spent.
 - For each session the agent reads the redacted events through `aiml distill next`,
   follows the ported consolidation rules (stay faithful to the events, the final state
   wins, keep the user's wording for decisions, keep metrics verbatim, write nothing
@@ -355,6 +358,23 @@ Installed into `~/.claude/skills/` by `aiml install`:
 - **memory-distill:** process the queue into proposals; show pending ones to the user.
 
 Each skill only calls `aiml` subcommands.
+
+### Installation and coexistence
+
+- The tool runs straight from its checkout. There is no `pip install`, no virtual
+  environment and nothing added to `PATH`: hook commands are
+  `<absolute python> <checkout>/aiml.py hook ...`, and skills call the same path.
+  Development tools are only needed where the tool is developed.
+- The work laptop is a fresh setup, so there is no import of `daily-work` or ai-memory
+  data. (Builder's assumption from the conversation.)
+- `aiml install` reads the agent's settings first. If it finds hooks from ai-memory or
+  `daily-work`, it lists them and stops, so two memory systems never capture and inject
+  side by side without the user choosing that.
+- `aiml status` reports whether a managed Claude Code policy is present and whether it
+  restricts user hooks or skills, since the whole design rests on them.
+- Phase 1 includes a `SECURITY.md` written for a reviewer: what the tool reads, writes
+  and runs, what it never does, the tests that enforce each property, and the remaining
+  risks. The owner plans to discuss the tool with the team before relying on it.
 
 ### Configuration
 
