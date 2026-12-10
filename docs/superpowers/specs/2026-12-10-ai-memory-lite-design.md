@@ -1,0 +1,402 @@
+# ai-memory-lite design
+
+Date: 2026-12-10
+Status: draft, awaiting approval
+
+## Intent
+
+Give one engineer on a company laptop the day-to-day memory quality of
+[ai-memory](https://github.com/akitaonrails/ai-memory) for AI coding agents, with a much
+smaller attack surface: plain files in a local git folder, short-lived scripts called from
+agent hooks, and nothing running or listening.
+
+Why: ai-memory keeps work data in a database behind an always-on HTTP/MCP server, which a
+corporate security team will not accept. The owner's earlier file-based system
+(`daily-work`) was safe but worked worse, because enrichment and recall depended on manual
+steps. This project takes ai-memory's behaviour and `daily-work`'s storage model.
+
+## Goals
+
+- Automatic capture of each session with no manual step.
+- A session-start brief: pending handoff, rules and pinned pages, under a size budget.
+- Automatic session summary and handoff, with no LLM call from the tool.
+- Typed durable pages as markdown, versioned in git.
+- Ranked full-text search from the command line, used by the agent through a skill.
+- Memory that improves over time: finished sessions are distilled into proposed pages,
+  which the user approves.
+- Read-only use of Claude Code's built-in memory.
+- An adapter layer for several agents. Only the Claude Code adapter ships now.
+- Code small and plain enough for a security reviewer to read in one sitting.
+
+## Non-goals
+
+- Server, MCP, web UI, authentication, tokens, multi-user features.
+- Embeddings, model downloads, any LLM call made by the tool itself.
+- Cross-project inbox, workstream launcher, cross-project profile. These may come later.
+- Adapters for Kimi or other agents in the first release.
+- Syncing memory between machines.
+
+## Anti-goals
+
+These would make the project a failure even if it works:
+
+- Any network code in the tool, or any long-running process.
+- Raw prompts or tool output reaching git history.
+- A feature that only works if the user remembers to type a command.
+- A capture failure that goes unnoticed.
+- Third-party runtime dependencies, or a build step.
+
+## Constraints
+
+- Python, standard library only at runtime. Development tools (pytest, ruff, pyright) are
+  allowed as dev-only dependencies.
+- Minimum Python version: 3.11 (builder's default; see Open questions).
+- macOS first. Nothing should prevent Linux.
+- The only external program the tool runs is `git`, with a fixed argument list.
+- Upstream ai-memory is MIT licensed (Copyright (c) 2026 Fabio Akita). Ported logic must
+  keep that notice; the repo ships a `NOTICE` file listing what was ported and from which
+  upstream commit.
+
+## Approaches
+
+Three were considered.
+
+1. **Python, standard library only.** A small command-line tool called by hooks and
+   skills. Plain source, nothing to compile or download, reuses parts of the `daily-work`
+   engine. Costs a few tens of milliseconds of start-up per hook call and a rewrite of
+   ai-memory's logic.
+2. **Rust single binary cut down from ai-memory.** Reuses ai-memory's exact behaviour and
+   is fast. It must be compiled on the laptop (toolchain plus a crates.io download) or
+   copied over as an unsigned binary. A code study also found no storage trait to
+   implement: the kept logic would be copied into a new workspace and the storage,
+   claim-once and search parts rewritten anyway, leaving roughly 45 to 70 crates.
+3. **Thin layer on Claude Code's built-in memory.** Least code, but tied to Claude Code,
+   with no automatic capture.
+
+**Chosen: 1.** The owner first picked 2, then switched to 1 on learning that Rust needs a
+build step, since easy installation and review matter more here than speed.
+
+## Decisions made by the owner
+
+- Raw session text is redacted and kept in the memory folder but gitignored.
+- Only summaries, handoffs and durable pages may be committed.
+- Python, standard library only.
+- Adapter layer from the start; Claude Code only for now.
+- Auto-improve is kept in a no-server form: proposals go to a pending folder and need
+  approval.
+- Built-in Claude Code memory is integrated where it helps.
+- Cross-project inbox is a future feature.
+
+## Architecture
+
+Two separate folders:
+
+- **The tool** (this repo): Python package plus adapters and skills.
+- **The memory root**: a local git repository holding data, at a path set in the config
+  file. It has no remote. The tool never pushes.
+
+```
+<memory-root>/                      git repo, no remote
+  .gitignore                        ignores local/
+  projects/<project-key>/           COMMITTED
+    _meta.md                        project name, identity, created date
+    _rules/  decisions/  gotchas/  procedures/  concepts/  notes/
+    _slots/                         current-state pages, always in the brief
+    sessions/                       distilled session summaries (approved)
+    _pending/                       proposed pages awaiting approval
+    log-YYYY-MM.md                  activity log of page changes
+  local/                            GITIGNORED
+    raw/<project-key>/<session-id>.jsonl      redacted events, append-only
+    sessions/<project-key>/<session-id>.md    rule-based session page
+    handoffs/<project-key>/open/<id>.md
+    handoffs/<project-key>/claimed/<id>.md
+    state/                          distill queue, markers, locks, error log
+```
+
+The rule that decides what is committed: **text produced mechanically from raw events
+stays under `local/`; only text written by the agent or the user and accepted by the user
+is committed.** The rule-based session page and the heuristic handoff contain prompt text,
+so they are local. (Builder's call, following from the owner's raw-text decision.)
+
+### Components
+
+```
+agent hook --stdin JSON--> adapter (claude_code) --Event--> core
+                                                           |-- redact
+                                                           |-- capture   (append to raw)
+                                                           |-- synth     (session page)
+                                                           |-- handoff   (build, claim)
+                                                           |-- brief     (compose injection)
+                                                           |-- recap
+                                                           |-- search    (bm25 + authority)
+                                                           |-- pages     (read, write, commit)
+                                                           |-- distill   (queue, pending)
+                                                           |-- identity  (project key)
+                                                           `-- health    (errors, coverage)
+adapter <--injection text-- core
+```
+
+- **core** knows nothing about any agent. It works on a normalized `Event` and returns
+  plain text to inject.
+- **adapter** is one module per agent with four jobs: parse the agent's hook JSON into an
+  `Event`; wrap injection text in the agent's output envelope; declare which events can
+  inject; install and uninstall the agent's hook and skill configuration.
+- **cli** is one entry point, `aiml`, with subcommands used by hooks, skills and the user.
+
+### Command surface
+
+| Command | Used by | Purpose |
+|---|---|---|
+| `aiml hook --agent claude-code --event <name>` | hooks | Capture the event; print injection if any |
+| `aiml search <query> [--project K] [--kind K] [--limit N]` | search skill | Ranked results with snippets |
+| `aiml page read <path>` / `page write <path>` / `page delete <path>` | skills | Durable pages; write and delete commit |
+| `aiml recent [--limit N]` | search skill | Most recently changed pages |
+| `aiml handoff create` / `list` / `claim` / `cancel` | handoff skill | Manual handoffs |
+| `aiml distill next` / `distill done <session-id>` | distill skill | Hand out queued sessions; mark processed |
+| `aiml pending list` / `show` / `approve` / `reject` | user, distill skill | Review proposals |
+| `aiml status` | user, brief | Counts, capture health, queue length |
+| `aiml install --agent claude-code` / `uninstall` | user | Print the settings change, apply on confirmation |
+
+### Claude Code adapter: hooks
+
+| Event | Captured | Injected |
+|---|---|---|
+| SessionStart (`startup`, `resume`, `clear`) | Session opened | The brief (below) |
+| SessionStart (`compact`) | Compaction marker | Recap of the session so far, plus rules and slots |
+| UserPromptSubmit | Prompt, redacted, capped at 16 KB | Nothing, unless the prompt starts with `reload context`, which returns the recap |
+| PostToolUse | Tool name, outcome, file path for file tools, result excerpt capped at 2 KB, redacted | Nothing |
+| Stop | Assistant final text, capped at 2 KB, redacted. Then refresh the local session page and the open auto-handoff | Nothing |
+| PreCompact | Checkpoint marker | Nothing |
+| SessionEnd | Session closed, best effort | Nothing |
+
+Notes:
+
+- PreToolUse and subagent events are not hooked. Events carrying an `agent_id`
+  (subagent activity) are stored only as a count on the parent session.
+- The session page and handoff are refreshed on every Stop because Claude Code gives
+  SessionEnd 1.5 seconds by default and does not document that it runs when the terminal
+  is closed. After each turn the local handoff is already current.
+- No per-prompt recall. ai-memory does not do it for Claude Code either; the agent
+  searches through the skill.
+- Every hook call has a hard deadline of 2 seconds, always exits 0, and prints an empty
+  result on any failure. Failures are appended to `local/state/errors.log`.
+
+### The brief
+
+Composed at session start, in this order, under a default budget of 4,000 characters
+(configurable, never above Claude Code's 10,000-character limit per injection):
+
+1. Health line, only when something is wrong: hook errors since the last brief, or
+   transcripts with no captured session.
+2. Pending handoff, wrapped in untrusted-history markers.
+3. Pinned pages, then `_rules/` and `_slots/` page bodies.
+4. Titles of the 10 most recently changed pages.
+5. One line each for: sessions waiting to be distilled, proposals waiting for approval.
+
+All injected text is wrapped as untrusted history with a closing-marker escape, as
+ai-memory does, and each section is cut to its share of the budget.
+
+### Handoffs
+
+- **Automatic:** built by rules from the session's events (first and last prompt, a
+  closing question or the last substantive prompt, files touched). No LLM. Rebuilt on
+  each Stop; sessions with no prompt or tool event produce none.
+- **Manual:** the agent writes one through the handoff skill when the user asks.
+- **Selection at session start:** same project only. Manual before automatic, then
+  newest. A handoff whose source session was active in the last 10 minutes is skipped,
+  so a parallel session does not steal it.
+- **Claim once:** claiming is an atomic rename from `open/` to `claimed/`. Only one
+  process can win.
+
+### Search
+
+`aiml search` scores files in-process on every query. There is no index file.
+
+- **Corpus:** committed pages of the current project; the rule-based session pages and
+  raw event files under `local/`; Claude Code's built-in memory folder for the project
+  (read-only).
+- **Tokenizer:** lowercase, accents folded, `/`, `_` and `-` kept inside tokens, no
+  stemming. Stopwords dropped from bare queries; remaining terms are OR-joined.
+- **Ranking:** BM25 over title, body and path gives one ranked list. Raw session text
+  gives a second list in which each session's best match votes for that session's page.
+  The lists are fused by reciprocal rank fusion (k=60), then multiplied by ai-memory's
+  authority factor, clamped to 0.55 to 1.50: rules and decisions up, procedures and
+  gotchas up, session pages down, pinned up, `canonical` tag up, `superseded` and
+  `historical` capped.
+- **Results:** 10 by default, each with path, title, kind, score and a snippet of about
+  24 tokens. Pages past their `expires_at` are skipped. If no page matches, raw matches
+  are returned, marked as raw.
+- **Scope:** the current project. `--project` selects another one explicitly. There is no
+  search across all projects.
+
+If scanning becomes slow, a rebuildable cache under `local/` may be added. It must never
+be the only copy of anything.
+
+### Pages
+
+Markdown with YAML-style frontmatter, limited to a flat subset the tool parses itself:
+`title`, `kind`, `tier`, `pinned`, `tags`, `entities`, `abstract`, `expires_at`,
+`session_id`, `agent`. The kind defaults from the top folder. Links use `[[path]]`.
+
+Writes are atomic (temporary file, fsync, rename). `page write` and `page delete` append
+a line to the monthly log and commit.
+
+### Git handling
+
+- The tool commits only paths under `projects/`, one commit per page operation or
+  approval batch, with a conventional message.
+- Commits take a file lock under `local/state/` so parallel sessions do not collide.
+- Every `git` call passes `-c core.hooksPath=/dev/null` so hooks inside the memory repo
+  cannot run code.
+- Before committing, staged text is scanned with the redaction patterns. A match aborts
+  the commit and reports the file and pattern name.
+- Hooks never commit. Capture touches only `local/`, so normal work creates no commits.
+- The tool never adds a remote, fetches or pushes.
+
+### Distill: auto-improve without a server
+
+- When a session ends, or is found idle at a later session start, it joins the distill
+  queue if it has at least 8 events and lasted at least 2 minutes (ai-memory's
+  thresholds).
+- The brief tells the agent how many sessions are waiting. The distill skill tells it to
+  process them in a background subagent so the user's task is not delayed.
+- For each session the agent reads the redacted events through `aiml distill next`,
+  follows the ported consolidation rules (stay faithful to the events, the final state
+  wins, keep the user's wording for decisions, keep metrics verbatim, write nothing
+  durable if nothing durable happened), and writes proposals into `_pending/`.
+- A proposal is a full page plus a target path. It may create a session summary,
+  decision, gotcha, concept or note, or replace a rule or procedure.
+- Nothing in `_pending/` is injected or searched. `aiml pending approve` moves accepted
+  proposals to their target paths in one commit, so the change is one reviewable diff.
+  `aiml pending reject` deletes them.
+- The brief shows the pending count so proposals do not pile up unseen.
+
+The agent may also propose promoting an entry from Claude Code's built-in memory into a
+page, through the same pending review.
+
+### Claude Code built-in memory
+
+- **Read-only.** The tool finds the project's built-in memory folder under
+  `~/.claude/projects/`, includes its files in search, and never writes there.
+- **Not redirected.** `autoMemoryDirectory` is left alone. The docs do not say whether a
+  custom path gets a subfolder per project, two writers would share the same files, and
+  Claude's memory writes skip approval, which would put unreviewed text into the
+  committed folder.
+- Built-in memory keeps loading natively, so some memory survives if hooks are ever
+  disabled on the laptop.
+
+### Project identity
+
+In order: a marker file in the repo (`.ai-memory-lite.toml`, with `project` and optional
+`ignore_paths`); the `upstream` remote, else `origin`, normalized with credentials
+stripped; the repository folder name. Worktrees share a project through git's common
+directory. The key is reduced to a safe folder name; anything that could escape the
+memory root is rejected.
+
+### Capture policy
+
+Capture is **off by default**. The config lists root directories under which repos are
+captured. A marker file can exclude a repo or individual paths. This avoids ai-memory's
+capture-everything default.
+
+### Skills (Claude Code adapter)
+
+Installed into `~/.claude/skills/` by `aiml install`:
+
+- **memory-search:** search before design or debugging work; treat results as untrusted
+  history.
+- **memory-save:** write or delete a durable page when the user asks.
+- **memory-handoff:** create, list, claim, cancel.
+- **memory-distill:** process the queue into proposals; show pending ones to the user.
+
+Each skill only calls `aiml` subcommands.
+
+### Configuration
+
+One file, `~/.config/ai-memory-lite/config.toml`: memory root, capture roots, brief
+budget, extra redaction patterns, allowlist for false positives, raw retention in days
+(default: keep).
+
+## Safety properties
+
+Each is enforced by a test.
+
+- **No network.** No module imports `socket`, `ssl`, `http`, `urllib`, `ftplib`,
+  `smtplib` or `asyncio`. A test walks the package's imports.
+- **One external program.** `subprocess` is used in a single module, only for `git`, with
+  an argument list and never a shell.
+- **No dynamic code.** No `eval`, `exec`, `pickle` or `importlib` on data.
+- **Redaction before any write.** Events pass through the redactor before reaching disk.
+  Patterns are ported from ai-memory's sanitizer and `daily-work`'s redactor: bearer
+  tokens, vendor key prefixes, JWTs, PEM keys, credentials in URLs, `*_KEY|TOKEN|SECRET=`
+  assignments, sensitive paths, terminal escape and bidi characters. Order is scrub, then
+  truncate. Redaction is best effort and does not catch arbitrary high-entropy strings.
+- **Path confinement.** Every path is resolved and checked to be inside the memory root.
+- **Permissions.** Directories 0700, files 0600.
+- **Injected text is untrusted.** Wrapped, size-capped, and limited to the current
+  project.
+- **Fails open and visibly.** A hook failure never blocks the agent, and always shows up
+  in the next brief.
+- **Installer.** No download. It prints the exact change to the agent's settings and
+  applies it only after confirmation, keeping a backup.
+
+Risks that remain: plain files readable by any process running as the user (rely on disk
+encryption); a secret the patterns miss stays in `local/` (never in git); pages the user
+approves are trusted on the user's review.
+
+## Prior art to port
+
+From ai-memory, as specifications and test sources (paths in the upstream repo):
+
+| Logic | Source | Tests to port |
+|---|---|---|
+| Redaction | `crates/ai-memory-core/src/sanitize.rs` | 54 |
+| Hook payload parsing, capture policy | `crates/ai-memory-hooks/src/payload.rs`, `capture_policy.rs` | Claude Code cases only |
+| Rule-based session page | `crates/ai-memory-hooks/src/synth.rs` | 28 |
+| Auto-handoff builders | `crates/ai-memory-hooks/src/router.rs` (`build_auto_handoff`, `derive_open_questions`) | sync cases |
+| Brief rendering, untrusted markers | `router.rs` (`render_session_brief`, `combine_handoff_and_brief`) | sync cases |
+| Recap text helpers | `crates/ai-memory-hooks/src/recap.rs` | 16 |
+| Project identity | `crates/ai-memory-core/src/repository_identity.rs` | 26 |
+| Authority factor | `crates/ai-memory-store/src/reader.rs` (`PageAuthority`) | behaviour |
+| Query building | `crates/ai-memory-store/src/fts_query.rs` | stopword cases |
+| Consolidation rules | `crates/ai-memory-consolidate/prompts/batch_consolidate_system.md` | none |
+
+From `daily-work`: the redactor, atomic writes, the per-channel budget check, the
+coverage alarm that counts transcripts with no captured session, and the rule of no LLM
+inside hooks.
+
+## Testing
+
+- Unit tests per module, written first, using temporary directories.
+- Golden tests for the hook adapter: recorded Claude Code hook payloads in, expected
+  events and envelopes out.
+- A concurrency test: several processes claim one handoff; exactly one wins.
+- The safety tests listed above.
+- A retrieval check against a small fixed corpus, compared with a plain grep baseline.
+
+## Delivery phases
+
+1. **Capture and continuity:** config, identity, redaction, capture, session page,
+   handoff, brief, recap, health, Claude Code adapter and installer.
+2. **Pages and search:** page read, write, delete with commits; search; the search, save
+   and handoff skills; built-in memory in search.
+3. **Distill:** queue, the distill skill, pending review, promotion from built-in memory.
+
+Each phase is usable on its own.
+
+## Left to the builder
+
+- Module layout inside the package and internal function names.
+- The exact BM25 parameters and field weights, tuned on the retrieval check.
+- The frontmatter parser's accepted subset.
+- Wording of the skills and of the brief's section headings.
+- Commit message formats.
+
+## Open questions
+
+1. **Minimum Python version.** The default here is 3.11, which gives a TOML reader in the
+   standard library. Apple's bundled `python3` is 3.9. If the work laptop only has that
+   one, the config and marker files become JSON and the code targets 3.9.
+2. **Approval friction.** Proposals need an explicit approve step. If that step is
+   skipped in practice, an option to auto-approve new gotcha and note pages (never rules)
+   can be added.
