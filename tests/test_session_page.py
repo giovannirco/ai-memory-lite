@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
+from typing import List
 
 from aiml.event import EventKind
 from aiml.frontmatter import parse_frontmatter
@@ -192,3 +194,53 @@ class ForgedStructureTests(unittest.TestCase):
         meta, _ = parse_frontmatter(render_session_page(events, IDENTITY))
         self.assertEqual(meta["last_active"], "2026-12-10T14:06:00Z")
         self.assertEqual(meta["ended"], "2026-12-10T14:06:00Z")
+
+
+PAGE_BOUND_BYTES = 131072
+WIDE = "\u4e2d"
+
+
+def section(page: str, heading: str) -> List[str]:
+    lines = page.split("## " + heading + "\n", 1)[1].split("\n\n", 1)[0]
+    return lines.splitlines()
+
+
+class PageSizeTests(unittest.TestCase):
+    def long_session(self, prompts: int, files: int, tools: int) -> list:
+        events = [ev(EventKind.SESSION_START, source="startup")]
+        events += [prompt("prompt %d %s" % (number, WIDE * 600)) for number in range(1, prompts + 1)]
+        events += [tool("Edit", file_path="/w/api/f%d/%s.py" % (number, WIDE * 1300)) for number in range(1, files + 1)]
+        events += [tool("tool%04d%s" % (number, WIDE * 300)) for number in range(1, tools + 1)]
+        events.append(reply(WIDE * 666))
+        return events
+
+    def test_a_session_of_thousands_of_long_prompts_stays_under_the_bound(self) -> None:
+        page = render_session_page(self.long_session(5000, 3000, 400), IDENTITY)
+        self.assertLess(len(page.encode("utf-8")), PAGE_BOUND_BYTES)
+        meta, _ = parse_frontmatter(page)
+        self.assertTrue(meta["title"].startswith("prompt 1 "))
+        self.assertIn("## Last reply\n" + WIDE * 666, page)
+
+    def test_the_most_recent_prompts_are_kept_with_their_numbers(self) -> None:
+        lines = section(render_session_page(self.long_session(5000, 0, 0), IDENTITY), "Prompts")
+        omitted = re.fullmatch(r"- (\d+) earlier prompts omitted to fit\.", lines[0])
+        self.assertIsNotNone(omitted)
+        kept = lines[1:]
+        self.assertEqual(int(omitted.group(1)) + len(kept), 5000)
+        self.assertGreater(len(kept), 10)
+        self.assertTrue(kept[-1].startswith("5000. prompt 5000 "))
+        self.assertTrue(kept[0].startswith("%d. prompt %d " % (5001 - len(kept), 5001 - len(kept))))
+
+    def test_the_most_recent_files_are_kept(self) -> None:
+        lines = section(render_session_page(self.long_session(1, 3000, 0), IDENTITY), "Files touched")
+        omitted = re.fullmatch(r"- (\d+) earlier files omitted to fit\.", lines[0])
+        self.assertIsNotNone(omitted)
+        self.assertEqual(int(omitted.group(1)) + len(lines) - 1, 3000)
+        self.assertTrue(lines[-1].startswith("- f3000/"))
+
+    def test_tools_beyond_the_room_are_counted(self) -> None:
+        lines = section(render_session_page(self.long_session(1, 0, 400), IDENTITY), "Tools")
+        omitted = re.fullmatch(r"- (\d+) more tools omitted to fit\.", lines[-1])
+        self.assertIsNotNone(omitted)
+        self.assertEqual(int(omitted.group(1)) + len(lines) - 1, 400)
+        self.assertTrue(lines[0].startswith("- tool0001"))

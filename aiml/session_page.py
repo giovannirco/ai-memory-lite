@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path, PurePath
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from aiml.event import Event, EventKind, parse_ts
 from aiml.frontmatter import render_frontmatter
@@ -17,6 +17,9 @@ _WHITESPACE_RUN = re.compile(r"\s+")
 _ELLIPSIS = "\u2026"
 _TITLE_MAX_CHARS = 80
 _PROMPT_MAX_CHARS = 500
+_PROMPTS_MAX_BYTES = 65536
+_FILES_MAX_BYTES = 32768
+_TOOLS_MAX_BYTES = 8192
 
 
 def is_markup_block(text: str) -> bool:
@@ -99,10 +102,9 @@ def render_session_page(events: Sequence[Event], identity: ProjectIdentity) -> s
     if ended is not None:
         meta["ended"] = ended
     sections = [
-        _section("Prompts", [f"{number}. {_prompt_line(event)}" for number, event in
-                             enumerate(user_prompts(events), start=1)]),
-        _section("Files touched", [f"- {path}" for path in files_touched(events)]),
-        _section("Tools", [_tool_line(name, total, failed) for name, total, failed in _tool_counts(events)]),
+        _section("Prompts", _prompt_lines(events)),
+        _section("Files touched", _file_lines(events)),
+        _section("Tools", _tool_lines(events)),
         _section("Last reply", _reply_lines(events)),
     ]
     return render_frontmatter(meta, "\n\n".join(section for section in sections if section))
@@ -173,6 +175,47 @@ def _collapse(text: str) -> str:
 
 def _prompt_line(event: Event) -> str:
     return _cut(_collapse(event.text or ""), _PROMPT_MAX_CHARS)
+
+
+def _take_within(lines: Iterable[str], max_bytes: int) -> List[str]:
+    kept: List[str] = []
+    used = 0
+    for line in lines:
+        size = len(line.encode("utf-8")) + 1
+        if used + size > max_bytes:
+            break
+        kept.append(line)
+        used += size
+    return kept
+
+
+def _prompt_lines(events: Sequence[Event]) -> List[str]:
+    prompts = user_prompts(events)
+    newest_first = (f"{number}. {_prompt_line(prompts[number - 1])}" for number in range(len(prompts), 0, -1))
+    kept = _take_within(newest_first, _PROMPTS_MAX_BYTES)
+    kept.reverse()
+    return _with_earlier_count(kept, len(prompts), "prompts")
+
+
+def _file_lines(events: Sequence[Event]) -> List[str]:
+    found = files_touched(events)
+    kept = _take_within((f"- {path}" for path in reversed(found)), _FILES_MAX_BYTES)
+    kept.reverse()
+    return _with_earlier_count(kept, len(found), "files")
+
+
+def _tool_lines(events: Sequence[Event]) -> List[str]:
+    counts = _tool_counts(events)
+    kept = _take_within((_tool_line(name, total, failed) for name, total, failed in counts), _TOOLS_MAX_BYTES)
+    if len(kept) < len(counts):
+        kept.append(f"- {len(counts) - len(kept)} more tools omitted to fit.")
+    return kept
+
+
+def _with_earlier_count(kept: List[str], total: int, noun: str) -> List[str]:
+    if len(kept) == total:
+        return kept
+    return [f"- {total - len(kept)} earlier {noun} omitted to fit."] + kept
 
 
 def _tool_counts(events: Sequence[Event]) -> List[Tuple[str, int, int]]:
