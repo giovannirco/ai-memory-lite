@@ -395,9 +395,8 @@ The Stop check never fires twice in a row for the same session, so it cannot loo
 Subagent activity is recognised by its agent id and is not counted as new activity,
 which keeps the work log job from triggering itself.
 
-A later option, not in the first release: the hook launches a separate headless Claude
-process to do these jobs with no involvement from the session. It is fully automatic but
-means a hook spawning a second agent process.
+Launching a separate headless agent process from a hook was considered and rejected by
+the owner.
 
 ### Claude Code built-in memory
 
