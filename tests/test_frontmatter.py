@@ -137,6 +137,10 @@ class RenderTests(unittest.TestCase):
                 "tags": ["time", "canonical"]}
         self.assertEqual(render_frontmatter(meta, "Body in markdown.\n"), PAGE)
 
+    def test_a_key_with_a_trailing_newline_is_refused(self) -> None:
+        with self.assertRaises(FrontmatterError):
+            render_frontmatter({"k\n": "v"}, "body")
+
     def test_keys_are_written_in_the_order_given(self) -> None:
         text = render_frontmatter(HANDOFF_META, "## Summary\nStarted\n")
         self.assertEqual(

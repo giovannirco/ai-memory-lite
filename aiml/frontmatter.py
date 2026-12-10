@@ -45,7 +45,7 @@ def render_frontmatter(meta: Dict[str, Any], body: str) -> str:
         return body
     lines = [_DELIMITER]
     for key, value in meta.items():
-        if not isinstance(key, str) or _KEY_PATTERN.match(key) is None:
+        if not isinstance(key, str) or _KEY_PATTERN.fullmatch(key) is None:
             raise FrontmatterError(f"invalid key {key!r}")
         lines.append(f"{key}: {_write_value(key, value)}")
     lines.append(_DELIMITER)
