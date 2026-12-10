@@ -1,0 +1,13 @@
+{
+  "session_id": "3f6c2a1e-0d4b-4c58-9a57-1b2c3d4e5f60",
+  "transcript_path": "/home/dev/.claude/projects/-w-api/3f6c2a1e-0d4b-4c58-9a57-1b2c3d4e5f60.jsonl",
+  "cwd": "/w/api",
+  "hook_event_name": "PostToolUseFailure",
+  "tool_name": "Bash",
+  "tool_use_id": "toolu_02",
+  "tool_input": {
+    "command": "make test"
+  },
+  "error": "Command exited with non-zero status code 1",
+  "is_interrupt": false
+}
