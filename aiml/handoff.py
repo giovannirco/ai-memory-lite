@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from aiml.event import Event, EventKind
+from aiml.event import Event, EventKind, parse_ts
+from aiml.frontmatter import FrontmatterError, parse_frontmatter, render_frontmatter
 from aiml.redact import Redactor
 from aiml.session_page import files_touched, is_markup_block, last_reply, user_prompts
+from aiml.storage import MemoryPaths, confine, ensure_dir, write_atomic
 
 HANDOFF_ACTIVE_WINDOW_MINUTES = 10
 
@@ -28,6 +33,13 @@ _LIST_HEADINGS = {
     "## Files touched": _FILES_TOUCHED,
 }
 _BULLET = "- "
+_META_KEYS = ("id", "kind", "session_id", "agent", "created", "updated")
+_KINDS = ("auto", "manual")
+_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,160}")
+_FILE_SUFFIX = ".md"
+_HEADING_LIKE = re.compile(r"[\s\\]*##")
+_ESCAPE = "\\"
+_CONTINUATION = "  "
 
 
 class HandoffError(Exception):
@@ -168,3 +180,173 @@ def _auto_next_steps(main: List[Event]) -> Tuple[str, ...]:
     if not names:
         return ()
     return (f"Tools used: {', '.join(names)}",)
+
+
+def render_handoff(handoff: Handoff) -> str:
+    meta: Dict[str, Any] = {
+        "id": handoff.id,
+        "kind": handoff.kind,
+        "session_id": handoff.session_id,
+        "agent": handoff.agent,
+        "created": handoff.created,
+        "updated": handoff.updated,
+    }
+    sections = ["\n".join([_SUMMARY_HEADING] + [_escape_line(line) for line in handoff.summary.split("\n")])]
+    for heading, field in _LIST_HEADINGS.items():
+        items: Tuple[str, ...] = getattr(handoff, field)
+        if items:
+            sections.append("\n".join([heading] + [_render_item(item) for item in items]))
+    return render_frontmatter(meta, "\n\n".join(sections))
+
+
+def parse_handoff(text: str, project_key: str = "") -> Handoff:
+    try:
+        meta, body = parse_frontmatter(text)
+    except FrontmatterError as error:
+        raise HandoffError(f"handoff frontmatter is malformed: {error}") from error
+    if not meta:
+        raise HandoffError("handoff has no frontmatter")
+    values = _read_meta(meta)
+    summary, lists = _parse_sections(body)
+    return Handoff(
+        id=values["id"],
+        project_key=project_key,
+        session_id=values["session_id"],
+        agent=values["agent"],
+        kind=values["kind"],
+        created=values["created"],
+        updated=values["updated"],
+        summary=summary,
+        open_questions=tuple(lists[_OPEN_QUESTIONS]),
+        next_steps=tuple(lists[_NEXT_STEPS]),
+        files_touched=tuple(lists[_FILES_TOUCHED]),
+    )
+
+
+def write_open(paths: MemoryPaths, handoff: Handoff) -> Path:
+    path = _open_file(paths, handoff.project_key, handoff.id)
+    write_atomic(path, render_handoff(handoff))
+    return path
+
+
+def list_open(paths: MemoryPaths, project_key: str) -> List[Handoff]:
+    directory = paths.handoffs_open_dir(project_key)
+    if not directory.is_dir():
+        return []
+    handoffs = []
+    for path in sorted(directory.glob("*" + _FILE_SUFFIX)):
+        try:
+            text = path.read_text(encoding="utf-8")
+            handoff = parse_handoff(text, project_key)
+        except (FileNotFoundError, UnicodeDecodeError, HandoffError):
+            continue
+        if handoff.id + _FILE_SUFFIX == path.name:
+            handoffs.append(handoff)
+    return handoffs
+
+
+def select_for_session(paths: MemoryPaths, project_key: str, session_id: str, now: datetime) -> Optional[Handoff]:
+    window = timedelta(minutes=HANDOFF_ACTIVE_WINDOW_MINUTES)
+    candidates = [
+        handoff for handoff in list_open(paths, project_key)
+        if handoff.session_id != session_id
+        and not (handoff.kind == "auto" and now - parse_ts(handoff.updated) < window)
+    ]
+    candidates.sort(key=lambda handoff: handoff.updated, reverse=True)
+    candidates.sort(key=lambda handoff: handoff.kind != "manual")
+    return candidates[0] if candidates else None
+
+
+def claim(paths: MemoryPaths, handoff: Handoff) -> bool:
+    if not _is_valid_id(handoff.id):
+        return False
+    source = _open_file(paths, handoff.project_key, handoff.id)
+    claimed_dir = paths.handoffs_claimed_dir(handoff.project_key)
+    ensure_dir(claimed_dir)
+    target = confine(paths.root, claimed_dir / (handoff.id + _FILE_SUFFIX))
+    try:
+        os.rename(str(source), str(target))
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def cancel(paths: MemoryPaths, project_key: str, handoff_id: str) -> bool:
+    if not _is_valid_id(handoff_id):
+        return False
+    try:
+        _open_file(paths, project_key, handoff_id).unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _read_meta(meta: Dict[str, Any]) -> Dict[str, str]:
+    values: Dict[str, str] = {}
+    for key in _META_KEYS:
+        value = meta.get(key)
+        if not isinstance(value, str):
+            raise HandoffError(f"handoff field {key!r} is missing or not text")
+        values[key] = value
+    if not _is_valid_id(values["id"]):
+        raise HandoffError(f"invalid handoff id: {values['id']!r}")
+    if values["kind"] not in _KINDS:
+        raise HandoffError(f"unknown handoff kind: {values['kind']!r}")
+    for key in ("created", "updated"):
+        try:
+            parse_ts(values[key])
+        except ValueError as error:
+            raise HandoffError(f"handoff field {key!r}: {error}") from error
+    return values
+
+
+def _is_valid_id(handoff_id: str) -> bool:
+    return isinstance(handoff_id, str) and _ID_PATTERN.fullmatch(handoff_id) is not None
+
+
+def _open_file(paths: MemoryPaths, project_key: str, handoff_id: str) -> Path:
+    if not _is_valid_id(handoff_id):
+        raise HandoffError(f"invalid handoff id: {handoff_id!r}")
+    return confine(paths.root, paths.handoffs_open_dir(project_key) / (handoff_id + _FILE_SUFFIX))
+
+
+def _render_item(item: str) -> str:
+    first, *rest = item.split("\n")
+    return "\n".join([_BULLET + first] + [_CONTINUATION + _escape_line(line) for line in rest])
+
+
+def _escape_line(line: str) -> str:
+    if _HEADING_LIKE.match(line):
+        return _ESCAPE + line
+    return line
+
+
+def _unescape_line(line: str) -> str:
+    if line.startswith(_ESCAPE) and _HEADING_LIKE.match(line, len(_ESCAPE)):
+        return line[len(_ESCAPE):]
+    return line
+
+
+def _parse_sections(body: str) -> Tuple[str, Dict[str, List[str]]]:
+    summary_lines: List[str] = []
+    lists: Dict[str, List[str]] = {field: [] for field in _LIST_HEADINGS.values()}
+    section: Optional[str] = None
+    for line in body.split("\n"):
+        if line == _SUMMARY_HEADING:
+            section = _SUMMARY_HEADING
+            continue
+        if line in _LIST_HEADINGS:
+            section = _LIST_HEADINGS[line]
+            continue
+        if section == _SUMMARY_HEADING:
+            summary_lines.append(_unescape_line(line))
+            continue
+        if section is not None and line.startswith(_BULLET):
+            lists[section].append(line[len(_BULLET):])
+            continue
+        if section is not None and lists[section] and line.startswith(_CONTINUATION):
+            lists[section][-1] += "\n" + _unescape_line(line[len(_CONTINUATION):])
+            continue
+        if line.strip():
+            raise HandoffError(f"unexpected line in handoff: {line!r}")
+    return "\n".join(summary_lines).rstrip("\n"), lists
