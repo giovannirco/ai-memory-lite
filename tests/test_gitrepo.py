@@ -50,6 +50,29 @@ child=$!
 wait
 """
 
+SLOW_ADD_GIT = """#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "add" ]; then
+    trap 'echo terminated > "$AIML_TEST_MARKER"; exit 143' TERM
+    sleep 1
+    "$AIML_REAL_GIT" "$@"
+    code=$?
+    echo done > "$AIML_TEST_DONE"
+    exit $code
+  fi
+done
+exec "$AIML_REAL_GIT" "$@"
+"""
+
+
+def real_git() -> str:
+    for folder in os.environ["PATH"].split(os.pathsep):
+        candidate = os.path.join(folder, "git")
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise AssertionError("git not found on PATH")
+
+
 def git(repo: Path, *args: str) -> str:
     done = subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
     return done.stdout
@@ -715,7 +738,7 @@ class CommitPathsTests(unittest.TestCase):
         self.fail_signing(self.repo)
         before = self.head()
         with self.assertRaises(GitError):
-            self.commit(sign=True)
+            self.commit(sign=True, timeout=10.0)
         self.assertEqual(self.staged(self.repo), [])
         self.assertEqual(self.head(), before)
         self.assertIn("?? projects/acme-api/sessions/a.md",
@@ -747,7 +770,7 @@ class CommitPathsTests(unittest.TestCase):
         write_atomic(self.sessions / "tool.md", "tool page")
         self.fail_signing(self.repo)
         with self.assertRaises(GitError):
-            self.commit(sign=True)
+            self.commit(sign=True, timeout=10.0)
         self.assertEqual(self.staged(self.repo), ["projects/acme-api/sessions/kept.md",
                                                   "projects/acme-api/sessions/owner.md", "users-staged.txt"])
         self.assertEqual(git(self.repo, "ls-files", "--stage"), index_before)
@@ -758,7 +781,8 @@ class CommitPathsTests(unittest.TestCase):
         write_atomic(sessions / "a.md", "v1")
         self.fail_signing(paths.root)
         with self.assertRaises(GitError):
-            self.commit(repo_root=paths.root, pathspecs=[sessions], lock_file=paths.commit_lock(), sign=True)
+            self.commit(repo_root=paths.root, pathspecs=[sessions], lock_file=paths.commit_lock(), sign=True,
+                        timeout=10.0)
         self.assertEqual(git(paths.root, "ls-files", "--stage"), "")
         self.assertEqual(git_log(paths.root), [])
 
@@ -812,7 +836,7 @@ class CommitPathsTests(unittest.TestCase):
         results: List[CommitResult] = []
         with mock.patch.object(time, "monotonic", lambda: real_monotonic() + skew[0]):
             while len(results) < 14 and (not results or results[-1].reason != "committed"):
-                results.append(self.commit(redactor=SlowRedactor(), timeout=0.5))
+                results.append(self.commit(redactor=SlowRedactor(), timeout=1.0))
         self.assertTrue(all(result.committed for result in results))
         self.assertEqual(results[-1].reason, "committed")
         self.assertLessEqual(len(results), 12)
@@ -825,7 +849,7 @@ class CommitPathsTests(unittest.TestCase):
         def fake(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
             output = real_run_git(repo_root, args, timeout, sign)
             if args[0] == "commit":
-                raise gitrepo._GitTimeout("git commit timed out")
+                raise gitrepo._GitStillRunning("git commit is still running")
             return output
 
         with mock.patch("aiml.gitrepo._run_git", fake):
@@ -898,6 +922,78 @@ class CommitPathsTests(unittest.TestCase):
         self.assertNotIn("D", git(self.repo, "diff", "--cached", "--name-status").split())
         self.assertEqual(git(self.repo, "ls-files", "projects/acme-api/sessions").split(),
                          ["projects/acme-api/sessions/a.md"])
+
+    def test_small_files_ahead_of_near_cap_files_do_not_stall_the_backlog(self) -> None:
+        for index in range(17):
+            write_atomic(self.sessions / ("a-%02d.md" % index), "x" * 20000)
+        for index in range(15):
+            write_atomic(self.sessions / ("b-%02d.md" % index), "y" * (SCAN_MAX_BYTES - 1000))
+        real_monotonic = time.monotonic
+        skew = [0.0]
+
+        class SizeChargingRedactor(Redactor):
+            def find(self, text: str) -> list:
+                skew[0] += len(text) * 0.3 / SCAN_MAX_BYTES
+                return []
+
+        results: List[CommitResult] = []
+        with mock.patch.object(time, "monotonic", lambda: real_monotonic() + skew[0]):
+            while len(results) < 20 and (not results or results[-1].reason != "committed"):
+                results.append(self.commit(redactor=SizeChargingRedactor(), timeout=1.0))
+        self.assertTrue(all(result.committed for result in results))
+        self.assertEqual(results[-1].reason, "committed")
+        self.assertLessEqual(len(results), 17)
+        self.assertEqual(len(git(self.repo, "ls-files", "projects/acme-api/sessions").split()), 32)
+
+    def test_a_write_is_never_started_with_less_than_the_floor_left(self) -> None:
+        with mock.patch("subprocess.Popen") as popen:
+            for command in ("add", "commit", "reset", "rm"):
+                with self.assertRaises(gitrepo._GitTimeout):
+                    gitrepo._run_git(self.repo, [command, "--", "x"], gitrepo.WRITE_MIN_SECONDS - 0.01)
+            popen.assert_not_called()
+
+    def test_a_commit_window_below_the_floor_stages_nothing(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        real_run_git = gitrepo._run_git
+        calls: List[str] = []
+
+        def recording(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            calls.append(args[0])
+            return real_run_git(repo_root, args, timeout, sign)
+
+        with mock.patch("aiml.gitrepo._run_git", recording):
+            self.assertEqual(self.commit(timeout=0.12).reason, "timeout")
+        self.assertNotIn("commit", calls)
+        self.assertEqual(self.staged(self.repo), [])
+        self.assertTrue(self.commit().committed)
+
+    def test_a_slow_write_is_never_signalled_and_leaves_no_lock(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        fake_git = fake_bin / "git"
+        fake_git.write_text(SLOW_ADD_GIT, encoding="utf-8")
+        fake_git.chmod(0o755)
+        marker = self.tmp / "terminated"
+        done = self.tmp / "done"
+        os.environ["AIML_REAL_GIT"] = real_git()
+        os.environ["AIML_TEST_MARKER"] = str(marker)
+        os.environ["AIML_TEST_DONE"] = str(done)
+        original_path = os.environ["PATH"]
+        os.environ["PATH"] = str(fake_bin) + os.pathsep + original_path
+        started = time.monotonic()
+        self.assertEqual(self.commit(timeout=0.6).reason, "timeout")
+        self.assertLess(time.monotonic() - started, 0.9)
+        while not done.exists() and time.monotonic() - started < 10:
+            time.sleep(0.05)
+        self.assertTrue(done.exists())
+        self.assertFalse(marker.exists())
+        self.assertEqual(sorted(path.name for path in (self.repo / ".git").glob("*.lock")), [])
+        self.assertEqual(self.staged(self.repo), ["projects/acme-api/sessions/a.md"])
+        os.environ["PATH"] = original_path
+        self.assertTrue(self.commit().committed)
+        self.assertEqual(gitrepo._LEFT_RUNNING, [])
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/a.md"])
 
 
 if __name__ == "__main__":

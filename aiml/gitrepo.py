@@ -5,10 +5,11 @@ import os
 import re
 import stat
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import IO, Dict, List, Optional, Sequence, Tuple
 
 from aiml.redact import Redactor
 from aiml.storage import FILE_MODE, TEMP_FILE_PREFIX, ensure_dir
@@ -18,6 +19,9 @@ TERMINATE_GRACE_SECONDS = 0.5
 SCAN_MAX_BYTES = 262144
 SCAN_SHARE = 0.5
 CLEANUP_SHARE = 0.25
+WRITE_MIN_SECONDS = 0.1
+CLEANUP_SLACK_SECONDS = 0.05
+SCAN_MIN_COST_BYTES = 4096
 COMMIT_USER_NAME = "ai-memory-lite"
 COMMIT_USER_EMAIL = "ai-memory-lite@localhost"
 
@@ -53,6 +57,14 @@ class _GitTimeout(GitError):
     pass
 
 
+class _GitStillRunning(_GitTimeout):
+    pass
+
+
+_WRITE_COMMANDS = frozenset({"add", "commit", "reset", "rm"})
+_LEFT_RUNNING: List["subprocess.Popen[bytes]"] = []
+
+
 @dataclass(frozen=True)
 class CommitResult:
     committed: bool
@@ -74,19 +86,29 @@ def _run_git(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = 
     for name in list(env):
         if name in _CLEARED_ENV or name.startswith(_CLEARED_ENV_PREFIXES):
             del env[name]
-    if timeout <= 0:
-        raise _GitTimeout("no time left for git " + args[0])
+    _reap_left_running()
+    write = args[0] in _WRITE_COMMANDS
+    if timeout <= 0 or (write and timeout < WRITE_MIN_SECONDS):
+        raise _GitTimeout("too little time left to start git " + args[0])
+    errors = tempfile.TemporaryFile() if write else None
     try:
-        process = subprocess.Popen(
-            ["git", "-C", str(repo_root), *options, *args],
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-    except OSError as err:
-        raise GitError("cannot run git: " + str(err)) from err
+        try:
+            process = subprocess.Popen(
+                ["git", "-C", str(repo_root), *options, *args],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL if write else subprocess.PIPE,
+                stderr=errors if errors is not None else subprocess.PIPE,
+                env=env,
+            )
+        except OSError as err:
+            raise GitError("cannot run git: " + str(err)) from err
+        if errors is not None:
+            _wait_for_write(process, errors, timeout, args[0])
+            return ""
+    finally:
+        if errors is not None:
+            errors.close()
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as err:
@@ -95,6 +117,23 @@ def _run_git(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = 
     if process.returncode != 0:
         raise GitError("git " + args[0] + " failed: " + stderr.decode("utf-8", errors="replace").strip())
     return stdout.decode("utf-8", errors="surrogateescape")
+
+
+def _reap_left_running() -> None:
+    for process in list(_LEFT_RUNNING):
+        if process.poll() is not None:
+            _LEFT_RUNNING.remove(process)
+
+
+def _wait_for_write(process: "subprocess.Popen[bytes]", errors: IO[bytes], timeout: float, name: str) -> None:
+    try:
+        returncode = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as err:
+        _LEFT_RUNNING.append(process)
+        raise _GitStillRunning("git " + name + " is still running and is left to finish") from err
+    if returncode != 0:
+        errors.seek(0)
+        raise GitError("git " + name + " failed: " + errors.read().decode("utf-8", errors="replace").strip())
 
 
 def _stop(process: "subprocess.Popen[bytes]") -> None:
@@ -197,6 +236,14 @@ _SKIP = "skip"
 _LEAVE_OUT = "leave-out"
 
 
+def _scan_size(path: Path) -> int:
+    try:
+        size = os.lstat(path).st_size
+    except OSError:
+        return 0
+    return size if size <= SCAN_MAX_BYTES else 0
+
+
 def _scan(path: Path, code: str, redactor: Redactor) -> str:
     if path.name.startswith(TEMP_FILE_PREFIX):
         return _LEAVE_OUT
@@ -280,8 +327,8 @@ def commit_paths(
         except OSError as err:
             raise GitError("cannot take commit lock " + str(lock_file) + ": " + str(err)) from err
         start = time.monotonic()
-        scan_deadline = start + timeout * SCAN_SHARE
-        work_deadline = deadline - timeout * CLEANUP_SHARE
+        work_deadline = deadline - max(timeout * CLEANUP_SHARE, WRITE_MIN_SECONDS + CLEANUP_SLACK_SECONDS)
+        scan_deadline = min(start + timeout * SCAN_SHARE, work_deadline - 2 * WRITE_MIN_SECONDS)
         try:
             codes = _status_codes(root, _relative_specs(root, pathspecs), work_deadline - time.monotonic())
         except _GitTimeout:
@@ -289,14 +336,15 @@ def commit_paths(
         files: List[str] = []
         skipped_list: List[str] = []
         complete = True
-        slowest = 0.0
+        seconds_per_byte = 0.0
         for rel in sorted(codes):
             now = time.monotonic()
-            if now >= scan_deadline or (files and now + slowest > scan_deadline):
+            size = _scan_size(root / rel)
+            if now >= scan_deadline or (files and now + size * seconds_per_byte > scan_deadline):
                 complete = False
                 break
             verdict = _scan(root / rel, codes[rel], redactor)
-            slowest = max(slowest, time.monotonic() - now)
+            seconds_per_byte = max(seconds_per_byte, (time.monotonic() - now) / max(size, SCAN_MIN_COST_BYTES))
             if verdict == _COMMIT:
                 files.append(rel)
             elif verdict == _SKIP:
@@ -318,7 +366,6 @@ def commit_paths(
             if staged:
                 _run_git(root, ["add", "--", *staged], work_deadline - time.monotonic())
         except _GitTimeout:
-            _unstage(root, clean_before, head_before, deadline)
             return CommitResult(False, "timeout", skipped)
         tracked = [rel for rel in files if codes[rel] not in ("AD", "RD", "CD")]
         if not tracked:
@@ -326,9 +373,11 @@ def commit_paths(
         try:
             _run_git(root, ["commit", "-q", "-m", message, "--", *tracked], work_deadline - time.monotonic(),
                      sign=sign)
-        except _GitTimeout:
+        except _GitStillRunning:
             if _head_moved(root, head_before, deadline):
                 return CommitResult(True, "partial", skipped)
+            return CommitResult(False, "timeout", skipped)
+        except _GitTimeout:
             _unstage(root, clean_before, head_before, deadline)
             return CommitResult(False, "timeout", skipped)
         except GitError:
