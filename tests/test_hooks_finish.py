@@ -141,7 +141,10 @@ class FinishEventTests(MemoryCase):
             self.run_event(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="one")
             self.run_event(EventKind.SESSION_END, "2026-12-10T14:02:00Z", source="logout")
         self.assertEqual(health.read_new_errors(self.paths), 1)
-        self.assertIn("projects/api/sessions/x.md", self.paths.errors_log().read_text(encoding="utf-8"))
+        logged = self.paths.errors_log().read_text(encoding="utf-8")
+        self.assertIn("left out of the commit by the pre-commit checks", logged)
+        self.assertNotIn("redaction scan", logged)
+        self.assertIn("projects/api/sessions/x.md", logged)
 
     def test_no_git_repo_is_not_an_error(self) -> None:
         (self.root / ".git").rename(self.tmp / "parked-git")
@@ -206,3 +209,37 @@ class FinishEventTests(MemoryCase):
         self.assertEqual(git_commit_count(self.root), 1)
         self.assertEqual(git_staged(self.root), [])
         self.assertEqual(self.state()["last_commit_ts"], "2026-12-10T14:03:00Z")
+
+    def test_three_timeouts_in_a_row_log_one_error_and_a_commit_resets_the_count(self) -> None:
+        timeout = CommitResult(committed=False, reason="timeout")
+        done = CommitResult(committed=True, reason="committed")
+        with mock.patch("aiml.hooks.gitrepo.commit_paths", return_value=timeout):
+            self.run_event(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="one")
+            self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="a")
+            self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:03:00Z", text="b")
+            self.assertEqual(health.read_new_errors(self.paths), 0)
+            self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:04:00Z", text="c")
+            self.assertEqual(health.read_new_errors(self.paths), 1)
+            self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:05:00Z", text="d")
+        self.assertEqual(health.read_new_errors(self.paths), 1)
+        self.assertEqual(self.state()["commit_timeouts"], 4)
+        self.assertIn("timed out 3 times in a row", self.paths.errors_log().read_text(encoding="utf-8"))
+        with mock.patch("aiml.hooks.gitrepo.commit_paths", return_value=done):
+            self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:06:00Z", text="e")
+        self.assertEqual(self.state()["commit_timeouts"], 0)
+
+    def test_a_partial_commit_keeps_the_next_stop_due(self) -> None:
+        partial = CommitResult(committed=True, reason="partial")
+        with mock.patch("aiml.hooks.gitrepo.commit_paths", return_value=partial) as commit:
+            self.run_event(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="one")
+            self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="a")
+            self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:03:00Z", text="b")
+        self.assertEqual(commit.call_count, 2)
+        self.assertNotIn("last_commit_ts", self.state())
+
+    def test_a_malformed_last_commit_ts_is_treated_as_absent(self) -> None:
+        self.run_event(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="one")
+        update_json(self.paths.session_state_file(SID), {"last_commit_ts": "not a time"})
+        self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="reply")
+        self.assertEqual(git_commit_count(self.root), 1)
+        self.assertEqual(self.state()["last_commit_ts"], "2026-12-10T14:02:00Z")
