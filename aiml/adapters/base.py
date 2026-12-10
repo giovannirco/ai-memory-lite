@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Sequence, Tuple
 
 from aiml.event import Event
+from aiml.storage import ensure_dir, write_atomic
 
 if TYPE_CHECKING:
     from aiml.config import Config
@@ -42,6 +43,21 @@ class Adapter(Protocol):
     def plan_install(self, tool_dir: Path, python: Path, config: Config) -> List[InstallChange]: ...
 
     def plan_uninstall(self) -> List[InstallChange]: ...
+
+
+def apply_changes(changes: Sequence[InstallChange]) -> None:
+    for change in changes:
+        if change.new_text is not None:
+            ensure_dir(change.path.parent)
+            write_atomic(change.path, change.new_text)
+            continue
+        try:
+            change.path.unlink()
+        except FileNotFoundError:
+            pass
+        parent = change.path.parent
+        if parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()
 
 
 def get_adapter(name: str) -> Adapter:
