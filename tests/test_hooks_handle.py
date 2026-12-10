@@ -1,0 +1,245 @@
+from __future__ import annotations
+
+import dataclasses
+import json
+from typing import Any, List
+from unittest import mock
+
+from aiml import capture, health
+from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
+from aiml.config import RedactPattern
+from aiml.event import EventKind
+from aiml.handoff import Handoff, HandoffError, list_open, write_open
+from aiml.hooks import HookResult, handle_event
+from aiml.storage import ensure_memory_root, update_json
+from tests.builders import SID, MemoryCase, ev
+
+PAGE = "projects/api/sessions/2026-12-10-sess-000.md"
+
+
+def waiting(session_id: str = "earlier", updated: str = "2026-12-10T13:00:00Z", summary: str = "") -> Handoff:
+    return Handoff(id="auto-" + session_id, project_key="api", session_id=session_id, agent="claude-code",
+                   kind="auto", created="2026-12-10T12:00:00Z", updated=updated,
+                   summary=summary or "Session focused on: fix the login timeout", open_questions=(),
+                   next_steps=(), files_touched=())
+
+
+class HandleEventTests(MemoryCase):
+    def send(self, kind: EventKind, ts: str = "2026-12-10T14:00:00Z", cwd: Any = None, session_id: str = SID,
+             **fields: Any) -> HookResult:
+        return handle_event(ev(kind, ts, session_id=session_id, cwd=str(cwd or self.repo), **fields), self.config)
+
+    def events(self) -> List[Any]:
+        return capture.read_events(self.paths, "api", SID)
+
+    def page(self) -> str:
+        return (self.root / PAGE).read_text(encoding="utf-8")
+
+    def tree(self) -> List[str]:
+        return sorted(str(path) for path in self.root.rglob("*"))
+
+    def test_uncaptured_repo_writes_nothing(self) -> None:
+        self.config = self.make_config(capture_roots=())
+        self.assertEqual(self.send(EventKind.SESSION_START, source="startup"), HookResult())
+        self.assertEqual(self.send(EventKind.USER_PROMPT, text="hello"), HookResult())
+        self.assertEqual(self.tree(), [])
+
+    def test_marker_excluded_session_is_only_noted(self) -> None:
+        private = self.make_repo("private", {"capture": False})
+        self.assertEqual(self.send(EventKind.SESSION_START, cwd=private, source="startup"), HookResult())
+        self.send(EventKind.USER_PROMPT, cwd=private, text="hello")
+        self.assertEqual((self.paths.state_dir() / "skipped-sessions.txt").read_text(encoding="utf-8"), SID + "\n")
+        self.assertEqual(capture.list_project_keys(self.paths), [])
+        self.assertFalse(self.paths.session_state_file(SID).exists())
+
+    def test_first_event_need_not_be_session_start(self) -> None:
+        self.config = self.make_config(redact_extra_patterns=(RedactPattern("ticket", r"TICKET-\d+"),))
+        self.assertEqual(self.send(EventKind.USER_PROMPT, text="see TICKET-4411"), HookResult())
+        raw = self.paths.raw_file("api", SID).read_text(encoding="utf-8")
+        self.assertIn("[REDACTED:ticket]", raw)
+        self.assertNotIn("TICKET-4411", raw)
+        state = json.loads(self.paths.session_state_file(SID).read_text(encoding="utf-8"))
+        self.assertEqual((state["project_key"], state["repo_root"]), ("api", str(self.repo)))
+        self.assertIn("local/", (self.root / ".gitignore").read_text(encoding="utf-8"))
+
+    def test_first_event_writes_project_meta_once(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="hello")
+        meta = self.root / "projects" / "api" / "_meta.md"
+        self.assertEqual(meta.read_text(encoding="utf-8"),
+                         "---\ntitle: api\nidentity_source: folder\ncreated: 2026-12-10T14:01:00Z\n---\n")
+        self.send(EventKind.USER_PROMPT, "2026-12-11T09:00:00Z", session_id="sess-0002", text="next day")
+        self.assertIn("created: 2026-12-10T14:01:00Z", meta.read_text(encoding="utf-8"))
+
+    def test_state_written_by_another_process_is_not_overwritten(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="hello")
+        state_file = self.paths.session_state_file(SID)
+
+        def interfere(*args: Any, **kwargs: Any) -> str:
+            update_json(state_file, {"worklog_task": "2026/12/10/fix-login.md"})
+            return ""
+
+        with mock.patch("aiml.hooks.compose_brief", side_effect=interfere):
+            self.send(EventKind.SESSION_START, "2026-12-10T14:02:00Z", source="resume")
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual((state["project_key"], state["worklog_task"], state["brief_shown"]),
+                         ("api", "2026/12/10/fix-login.md", True))
+
+    def test_stop_writes_page_and_handoff(self) -> None:
+        self.send(EventKind.SESSION_START, "2026-12-10T14:00:00Z", source="startup")
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="fix the login timeout")
+        self.send(EventKind.TOOL_RESULT, "2026-12-10T14:02:00Z", tool="Edit", tool_ok=True,
+                  file_path=str(self.repo / "src" / "login.py"))
+        result = self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:04:00Z", text="Done.")
+        self.assertEqual(result, HookResult())
+        for part in ("title: fix the login timeout", "- src/login.py", "## Last reply\nDone."):
+            self.assertIn(part, self.page())
+        handoff = list_open(self.paths, "api")[0]
+        self.assertEqual((handoff.id, handoff.updated), ("auto-sess-0001", "2026-12-10T14:04:00Z"))
+
+    def test_stop_without_text_still_rewrites_page(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="hello")
+        self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z")
+        self.assertIn("1. hello", self.page())
+        self.assertNotIn("## Last reply", self.page())
+
+    def test_housekeeping_reply_is_kept_out_of_page_and_handoff(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="fix it")
+        self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="Real answer.")
+        result = self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:03:00Z", text="Work log updated.",
+                           stop_hook_active=True)
+        self.assertIsNone(result.block_stop_reason)
+        self.assertEqual(len(self.events()), 3)
+        self.assertIn("## Last reply\nReal answer.", self.page())
+        self.assertNotIn("Work log updated.", self.page())
+        self.assertTrue(list_open(self.paths, "api")[0].summary.endswith("Latest assistant response: Real answer."))
+
+    def test_subagent_events_are_stored_but_do_not_shape_the_page(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="outer")
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:02:00Z", text="inner", subagent_id="agent-1")
+        self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:03:00Z", text="Done.")
+        self.assertEqual(len(self.events()), 3)
+        self.assertNotIn("inner", self.page())
+
+    def test_session_stays_in_its_project_when_cwd_changes(self) -> None:
+        web = self.make_repo("web")
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="start in api")
+        self.send(EventKind.TOOL_RESULT, "2026-12-10T14:02:00Z", cwd=web, tool="Bash", tool_ok=True)
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:03:00Z", cwd=self.tmp, text="now outside every root")
+        self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:04:00Z", cwd=web, text="Done.")
+        self.assertEqual(capture.list_project_keys(self.paths), ["api"])
+        self.assertEqual(len(self.events()), 4)
+        self.assertFalse((self.root / "projects" / "web").exists())
+
+    def test_ignored_path_is_dropped(self) -> None:
+        vault = self.make_repo("vault", {"ignore_paths": ["secrets/**"]})
+        self.send(EventKind.TOOL_RESULT, cwd=vault, tool="Read", tool_ok=True, text="KEY",
+                  file_path=str(vault / "secrets" / "key.pem"))
+        self.send(EventKind.TOOL_RESULT, cwd=vault, tool="Read", tool_ok=True, file_path=str(vault / "src" / "a.py"))
+        stored = capture.read_events(self.paths, "vault", SID)
+        self.assertEqual([event.file_path.endswith("a.py") for event in stored], [True])
+
+    def test_session_start_claims_a_handoff_and_injects_the_brief(self) -> None:
+        write_open(self.paths, waiting())
+        result = self.send(EventKind.SESSION_START, source="startup")
+        self.assertIn("Session focused on: fix the login timeout", result.inject)
+        self.assertEqual((result.inject.count(UNTRUSTED_OPEN), result.inject.count(UNTRUSTED_CLOSE)), (1, 1))
+        self.assertEqual(list_open(self.paths, "api"), [])
+        self.assertTrue((self.paths.handoffs_claimed_dir("api") / "auto-earlier.md").is_file())
+        self.assertTrue(json.loads(self.paths.session_state_file(SID).read_text(encoding="utf-8"))["brief_shown"])
+
+    def test_resumed_session_does_not_claim_its_own_handoff(self) -> None:
+        write_open(self.paths, waiting(session_id=SID))
+        for source in ("resume", "fork"):
+            self.assertIsNone(self.send(EventKind.SESSION_START, source=source).inject)
+        self.assertEqual(len(list_open(self.paths, "api")), 1)
+
+    def test_parallel_session_is_not_robbed(self) -> None:
+        write_open(self.paths, waiting(updated="2026-12-10T13:55:00Z"))
+        self.assertIsNone(self.send(EventKind.SESSION_START, "2026-12-10T14:00:00Z", source="startup").inject)
+        self.assertEqual(len(list_open(self.paths, "api")), 1)
+
+    def test_handoff_stays_open_when_brief_fails(self) -> None:
+        write_open(self.paths, waiting())
+        with mock.patch("aiml.hooks.compose_brief", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                self.send(EventKind.SESSION_START, source="startup")
+        self.assertEqual(len(list_open(self.paths, "api")), 1)
+
+    def test_lost_claim_injects_no_handoff(self) -> None:
+        write_open(self.paths, waiting())
+        with mock.patch("aiml.hooks.claim", return_value=False):
+            self.assertIsNone(self.send(EventKind.SESSION_START, source="startup").inject)
+
+    def test_compact_start_injects_the_recap_and_claims_nothing(self) -> None:
+        write_open(self.paths, waiting())
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="prompt A")
+        self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="reply A")
+        self.send(EventKind.PRE_COMPACT, "2026-12-10T14:30:00Z", source="auto")
+        result = self.send(EventKind.SESSION_START, "2026-12-10T14:30:05Z", source="compact")
+        self.assertTrue(result.inject.startswith("ai-memory-lite: recap of session sess-000"))
+        self.assertIn("prompt A", result.inject)
+        self.assertEqual(sorted(handoff.id for handoff in list_open(self.paths, "api")),
+                         ["auto-earlier", "auto-sess-0001"])
+
+    def test_reload_context_prompt_gets_the_recap(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="hello there")
+        self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="hi")
+        result = self.send(EventKind.USER_PROMPT, "2026-12-10T14:03:00Z", text="  Reload Context, then continue")
+        self.assertIn("hello there", result.inject)
+        self.assertNotIn("Reload Context", result.inject)
+        for other in ("can you reload context later?", "reload contexts"):
+            self.assertIsNone(self.send(EventKind.USER_PROMPT, "2026-12-10T14:04:00Z", text=other).inject)
+
+    def test_hook_error_shows_in_the_next_brief_once(self) -> None:
+        ensure_memory_root(self.paths)
+        health.log_error(self.paths, "hook:stop", ValueError("boom"))
+        first = self.send(EventKind.SESSION_START, source="startup")
+        self.assertIn("ai-memory-lite: 1 hook error(s) since the last brief.", first.inject)
+        self.assertNotIn(UNTRUSTED_OPEN, first.inject)
+        self.assertIsNone(self.send(EventKind.SESSION_START, session_id="sess-0002", source="startup").inject)
+
+    def test_injection_never_exceeds_the_hard_cap(self) -> None:
+        self.config = self.make_config(brief_max_chars=9500)
+        write_open(self.paths, waiting(summary="s" * 50000))
+        result = self.send(EventKind.SESSION_START, source="startup")
+        self.assertLessEqual(len(result.inject), 9500)
+        self.assertTrue(result.inject.endswith(UNTRUSTED_CLOSE))
+
+    def test_raw_files_are_pruned_only_when_configured(self) -> None:
+        with mock.patch("aiml.hooks.capture.prune_raw", return_value=0) as prune:
+            self.send(EventKind.SESSION_START, source="startup")
+            prune.assert_not_called()
+            self.config = self.make_config(raw_retention_days=30)
+            self.send(EventKind.SESSION_START, session_id="sess-0002", source="startup")
+            prune.assert_called_once()
+
+    def test_project_is_resolved_before_the_cwd_is_redacted(self) -> None:
+        self.config = self.make_config(redact_extra_patterns=(RedactPattern("ticket", r"TICKET-\d+"),))
+        ticket = self.make_repo("TICKET-4411")
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", cwd=ticket, text="hello")
+        self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", cwd=ticket, text="Done.")
+        self.assertEqual(capture.list_project_keys(self.paths), ["ticket-4411"])
+        stored = capture.read_events(self.paths, "ticket-4411", SID)
+        self.assertEqual(len(stored), 2)
+        self.assertTrue(all("[REDACTED:ticket]" in event.cwd for event in stored))
+        self.assertNotIn("TICKET-4411", self.paths.raw_file("ticket-4411", SID).read_text(encoding="utf-8"))
+
+    def test_handoff_left_out_of_a_small_brief_stays_open(self) -> None:
+        self.config = self.make_config(brief_max_chars=1500)
+        steps = tuple("step %d of the long plan" % number + " x" * 40 for number in range(20))
+        write_open(self.paths, dataclasses.replace(waiting(), next_steps=steps))
+        result = self.send(EventKind.SESSION_START, source="startup")
+        self.assertIsNone(result.inject)
+        self.assertEqual([handoff.id for handoff in list_open(self.paths, "api")], ["auto-earlier"])
+        self.assertFalse((self.paths.handoffs_claimed_dir("api") / "auto-earlier.md").exists())
+        self.assertTrue(json.loads(self.paths.session_state_file(SID).read_text(encoding="utf-8"))["brief_shown"])
+
+    def test_refused_handoff_is_logged_and_the_event_still_captured(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="fix it")
+        with mock.patch("aiml.hooks.write_open", side_effect=HandoffError("invalid handoff id")):
+            result = self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="Done.")
+        self.assertEqual(result, HookResult())
+        self.assertEqual(len(self.events()), 2)
+        self.assertIn("## Last reply\nDone.", self.page())
+        brief = self.send(EventKind.SESSION_START, session_id="sess-0002", source="startup")
+        self.assertIn("ai-memory-lite: 1 hook error(s) since the last brief.", brief.inject)
