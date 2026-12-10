@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import List, Sequence
 
-from aiml.brief import INJECTION_HARD_CAP, UNTRUSTED_CLOSE, UNTRUSTED_OPEN, wrap_untrusted
+from aiml.brief import INJECTION_HARD_CAP, UNTRUSTED_CLOSE, UNTRUSTED_OPEN, escape_untrusted, wrap_untrusted
 from aiml.event import Event, EventKind, parse_ts
 from aiml.session_page import is_scaffolding, last_reply, user_prompts
 
@@ -32,8 +32,7 @@ def _window(events: Sequence[Event]) -> List[Event]:
 
 
 def _escaped(text: str) -> str:
-    wrapped = wrap_untrusted(text)
-    return wrapped[len(UNTRUSTED_OPEN) + 1:len(wrapped) - len(UNTRUSTED_CLOSE) - 1]
+    return escape_untrusted(text.strip("\n"))
 
 
 def _cut(text: str, limit: int) -> str:
