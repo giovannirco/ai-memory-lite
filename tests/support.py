@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from unittest import mock
 
 from aiml.config import Config, Models
+from aiml.storage import MemoryPaths, ensure_memory_root
 
 _ENTRY_POINT = Path(__file__).resolve().parent.parent / "aiml.py"
 _PATH_FIELDS = ("memory_root", "worklog_root", "native_memory_dir")
@@ -104,3 +105,13 @@ def write_config_file(path: Path, config: Config) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
     return path
+
+
+def make_memory_root(base: Path, git: bool = True) -> MemoryPaths:
+    base.mkdir(parents=True, exist_ok=True)
+    root = base.resolve()
+    if git:
+        make_git_repo(root)
+    paths = MemoryPaths(root=root)
+    ensure_memory_root(paths)
+    return paths
