@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,6 +21,8 @@ from aiml.session_page import render_session_page, session_page_path
 from aiml.storage import MemoryPaths, confine, ensure_dir, ensure_memory_root, read_json, update_json, write_atomic
 
 RECAP_MAX_CHARS = 8000
+COMMIT_STOP_MARGIN_SECONDS = 0.7
+COMMIT_MIN_SECONDS = 0.3
 
 _RELOAD_CONTEXT = re.compile(r"^\s*reload context(?!\w)", re.IGNORECASE)
 
@@ -55,6 +58,56 @@ def handle_event(event: Event, config: Config) -> HookResult:
     clean = capture.sanitize_event(event, redactor)
     result = _route(clean, ignored, identity, state, state_file, config, paths, now)
     return HookResult(inject=result.inject or None, block_stop_reason=result.block_stop_reason)
+
+
+def finish_event(event: Event, config: Config, budget_seconds: float) -> None:
+    deadline = time.monotonic() + budget_seconds
+    paths = MemoryPaths(config.memory_root)
+    state_file = paths.session_state_file(event.session_id)
+    state = read_json(state_file, {})
+    key = state.get("project_key")
+    if key is None:
+        return
+    if _commit_due(event, state, config):
+        _commit_capture(event, key, state_file, config, paths, deadline)
+    _finish_extra(event, state, config, paths, deadline)
+
+
+def _commit_due(event: Event, state: Dict[str, Any], config: Config) -> bool:
+    if event.kind in (EventKind.SESSION_START, EventKind.SESSION_END):
+        return True
+    if event.kind is not EventKind.ASSISTANT_TEXT:
+        return False
+    last = state.get("last_commit_ts")
+    if last is None:
+        return True
+    return parse_ts(event.ts) - parse_ts(last) >= timedelta(minutes=config.commit_interval_minutes)
+
+
+def _commit_capture(event: Event, key: str, state_file: Path, config: Config, paths: MemoryPaths,
+                    deadline: float) -> None:
+    repo_root = gitrepo.find_git_root(config.memory_root)
+    if repo_root is None:
+        return
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    remaining = deadline - time.monotonic()
+    if remaining - COMMIT_STOP_MARGIN_SECONDS < COMMIT_MIN_SECONDS:
+        return
+    try:
+        result = gitrepo.commit_paths(repo_root=repo_root,
+                                      pathspecs=[paths.sessions_dir(key), paths.handoffs_open_dir(key).parent,
+                                                 paths.project_dir(key) / "_meta.md"],
+                                      message="capture(%s): session %s" % (key, event.session_id[:8]),
+                                      lock_file=paths.commit_lock(), redactor=redactor, sign=config.git_sign_commits,
+                                      timeout=remaining - COMMIT_STOP_MARGIN_SECONDS)
+    except gitrepo.GitError as error:
+        health.log_error(paths, "commit", error)
+        return
+    if event.kind is not EventKind.SESSION_START and (result.committed or result.reason == "nothing"):
+        update_json(state_file, {"last_commit_ts": event.ts})
+    if result.skipped_files:
+        health.log_error(paths, "commit", RuntimeError("left out by the redaction scan: "
+                                                       + ", ".join(result.skipped_files)))
 
 
 def _inside_capture_root(identity: ProjectIdentity, cwd: Path, config: Config) -> bool:
@@ -202,4 +255,8 @@ def _after_turn(event: Event, state: Dict[str, Any], events: List[Event], config
 
 def _after_session_end(event: Event, state: Dict[str, Any], events: List[Event], config: Config,
                        paths: MemoryPaths) -> None:
+    return None
+
+
+def _finish_extra(event: Event, state: Dict[str, Any], config: Config, paths: MemoryPaths, deadline: float) -> None:
     return None
