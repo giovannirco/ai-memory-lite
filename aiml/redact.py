@@ -80,7 +80,8 @@ _ESCAPES = re.compile(
 )
 _ESCAPE_PASSES = 8
 _CONTROLS = re.compile(
-    "[\x00-\x06\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f-\x9f\u00ad\u200b\u202a-\u202e\u2066-\u2069\ud800-\udfff]"
+    "[\x00-\x06\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u202a-\u202e"
+    "\u2060-\u2064\u2066-\u2069\ufeff\ud800-\udfff]"
 )
 _LONE_BELLS = re.compile("(\x1b\\][^\x07\x1b]*\x07)|\x07")
 _ESCAPE_BYTES = re.compile("[\x07\x1b]")

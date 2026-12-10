@@ -342,6 +342,21 @@ class ControlCharacterTests(unittest.TestCase):
                 self.assertEqual(out, "token=[REDACTED:github_token]")
 
 
+class InvisibleCharacterTests(unittest.TestCase):
+    INVISIBLE = ("\u061c", "\u200c", "\u200d", "\u200e", "\u200f", "\u2060", "\u2061", "\u2062", "\u2063",
+                 "\u2064", "\ufeff")
+
+    def test_every_invisible_character_is_stripped_and_cannot_hide_a_secret(self) -> None:
+        for split in self.INVISIBLE:
+            with self.subTest(code_point=hex(ord(split))):
+                out = Redactor().scrub("token=ghp_FAKEfa" + split + "keFAKEfakeFAKEfake012345678")
+                self.assertEqual(out, "token=[REDACTED:github_token]")
+
+    def test_left_to_right_right_to_left_and_arabic_marks_are_stripped(self) -> None:
+        out = Redactor().scrub("a\u200eb\u200fc\u061cd \ufeffe")
+        self.assertEqual(out, "abcd e")
+
+
 class ConfiguredRedactorTests(unittest.TestCase):
     def test_extra_pattern_uses_its_configured_name(self) -> None:
         redactor = Redactor(extra_patterns=[RedactPattern(name="canary", regex=r"CANARY-[0-9]+")])
