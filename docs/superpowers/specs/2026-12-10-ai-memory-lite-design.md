@@ -184,7 +184,7 @@ adapter <--injection text-- core
 | SessionStart (`startup`, `resume`, `clear`) | Session opened | The brief (below) |
 | SessionStart (`compact`) | Compaction marker | Recap of the session so far, plus rules and slots |
 | UserPromptSubmit | Prompt, redacted, capped at 16 KB | Nothing, unless the prompt starts with `reload context`, which returns the recap |
-| PostToolUse | Tool name, outcome, file path for file tools, result excerpt capped at 2 KB, redacted | Nothing |
+| PostToolUse, PostToolUseFailure | Tool name, outcome, file path for file tools, result excerpt capped at 2 KB, redacted | Nothing |
 | Stop | Assistant final text, capped at 2 KB, redacted. Then refresh the local session page and the open auto-handoff | Nothing |
 | PreCompact | Checkpoint marker | Nothing |
 | SessionEnd | Session closed, best effort | Nothing |
@@ -199,7 +199,9 @@ Notes:
 - No per-prompt recall. ai-memory does not do it for Claude Code either; the agent
   searches through the skill.
 - Every hook call has a hard deadline of 2 seconds, always exits 0, and prints an empty
-  result on any failure. Failures are appended to `local/state/errors.log`.
+  result on any failure. Failures are appended to `local/state/errors.log`. The result
+  is printed before any commit runs, so a slow commit cannot drop a brief.
+- A session belongs to the project of its first event, even if the directory changes.
 - A resumed or forked session (`resume`, `fork`) never claims a handoff written by its
   own session id.
 - Hook commands are installed with the absolute path of the Python interpreter chosen at
@@ -282,16 +284,23 @@ every session, so a bad one persists. The agent must not be able to put one ther
   the Claude Code permissions docs during planning.
 - Other page kinds (decisions, gotchas, procedures, concepts, notes) may be written
   directly by the save skill when the user asks, and by approval otherwise.
+- Only committed content is injected. Hooks commit nothing but session pages and
+  handoffs, and the brief skips any page whose file is untracked or modified, so a file
+  written around these commands never reaches a session. The health line counts such
+  files.
+- Remaining risk: an agent with shell access could run `git` in the memory repository
+  itself. `SECURITY.md` states this.
 
 ### Git handling
 
-- The tool commits only paths under `projects/`, with a conventional message: one
-  commit per page operation or approval batch, plus the session commits below.
+- Each commit names the exact files it covers, so nothing else staged in that repository
+  is swept in. Hooks commit only `sessions/` and `handoffs/` of the session's project;
+  page and approval commands commit the files they changed.
 - Commits take a file lock under `local/state/` so parallel sessions do not collide.
 - Every `git` call passes `-c core.hooksPath=/dev/null` so hooks inside the memory repo
   cannot run code.
-- Before committing, staged text is scanned with the redaction patterns. A match aborts
-  the commit and reports the file and pattern name.
+- Before committing, each file is scanned with the redaction patterns. A file with a
+  match is left out and reported; the other files are still committed.
 - The Stop hook refreshes the session page and handoff on every turn and commits them at
   most once every 10 minutes per session (configurable). Session start and session end
   commit anything left over. If the commit lock is busy the hook skips, and the next
