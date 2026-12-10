@@ -1,1 +1,7 @@
 docs/plans/
+__pycache__/
+*.pyc
+.ruff_cache/
+.pyright/
+.venv/
+.DS_Store
