@@ -3,16 +3,22 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import signal
+import subprocess
+import sys
 import time
-from typing import Any, Tuple
+from pathlib import Path
+from typing import Any, List, Tuple
 from unittest import mock
 
 from aiml import health
 from aiml.cli import main
 from aiml.handoff import Handoff, write_open
 from aiml.hooks import HookResult
-from tests.builders import SID, MemoryCase
+from tests.builders import SID, MemoryCase, git_commit_count
+
+ENTRY_POINT = Path(__file__).resolve().parent.parent / "aiml.py"
 
 OLD_HANDOFF = Handoff(id="auto-earlier", project_key="api", session_id="earlier", agent="claude-code", kind="auto",
                       created="2020-01-01T00:00:00Z", updated="2020-01-01T00:00:00Z",
@@ -133,3 +139,52 @@ class HookCommandTests(MemoryCase):
         self.assertIn("hook:session-start AdapterError: injection of 9501 characters exceeds 9500",
                       self.paths.errors_log().read_text(encoding="utf-8"))
         finish.assert_not_called()
+
+    def test_unknown_agent_is_logged_when_a_config_exists(self) -> None:
+        self.write_config_file()
+        self.assertEqual(self.run_hook("stop", self.payload(), ["hook", "--agent", "kimi", "--event", "stop"]),
+                         (0, "{}\n"))
+        self.assertIn("hook:stop AdapterError: unknown adapter: 'kimi'",
+                      self.paths.errors_log().read_text(encoding="utf-8"))
+
+    def test_blocked_alarm_signal_cannot_disable_the_deadline(self) -> None:
+        self.write_config_file()
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+        self.addCleanup(signal.pthread_sigmask, signal.SIG_UNBLOCK, {signal.SIGALRM})
+        started = time.monotonic()
+        with mock.patch("aiml.cli.HOOK_DEADLINE_SECONDS", 0.3), mock.patch("aiml.cli.handle_event", side_effect=slow):
+            self.assertEqual(self.run_hook("stop", self.payload()), (0, "{}\n"))
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertIn("hook:stop _Deadline", self.paths.errors_log().read_text(encoding="utf-8"))
+
+    def run_hook_process(self, command: List[str], stdout: int) -> "subprocess.CompletedProcess[str]":
+        return subprocess.run(command, input=self.payload(source="startup"), stdout=stdout, stderr=subprocess.PIPE,
+                              text=True, env=dict(os.environ), timeout=30, check=False)
+
+    def hook_command(self) -> List[str]:
+        return [sys.executable, str(ENTRY_POINT), "hook", "--agent", "claude-code", "--event", "session-start"]
+
+    def assert_survived_the_lost_stdout(self, done: "subprocess.CompletedProcess[str]", error_name: str) -> None:
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertIn("emit:session-start " + error_name, self.paths.errors_log().read_text(encoding="utf-8"))
+        self.assertGreater(git_commit_count(self.root), 0)
+
+    def test_broken_stdout_pipe_is_logged_and_the_commit_still_runs(self) -> None:
+        self.write_config_file()
+        self.init_memory_git()
+        write_open(self.paths, OLD_HANDOFF)
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        try:
+            done = self.run_hook_process(self.hook_command(), write_end)
+        finally:
+            os.close(write_end)
+        self.assert_survived_the_lost_stdout(done, "BrokenPipeError")
+
+    def test_closed_stdout_is_logged_and_the_commit_still_runs(self) -> None:
+        self.write_config_file()
+        self.init_memory_git()
+        command = ["/bin/sh", "-c", 'exec "$0" "$@" >&-', *self.hook_command()]
+        done = self.run_hook_process(command, subprocess.DEVNULL)
+        self.assert_survived_the_lost_stdout(done, "AttributeError")

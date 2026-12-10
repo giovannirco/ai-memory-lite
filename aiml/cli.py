@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 import time
@@ -32,6 +33,21 @@ def _log_hook_error(config: Optional[Config], where: str, error: BaseException) 
         return
 
 
+def _silence_stdout() -> None:
+    try:
+        target = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    if target == 1:
+        return
+    try:
+        os.dup2(target, 1)
+    except OSError:
+        return
+    finally:
+        os.close(target)
+
+
 def _run_hook(agent: str, event_name: str) -> int:
     state: Dict[str, bool] = {"printed": False}
     empty = _EMPTY_RESULT
@@ -39,23 +55,29 @@ def _run_hook(agent: str, event_name: str) -> int:
     def emit(text: str) -> None:
         if state["printed"]:
             return
+        try:
+            sys.stdout.write(text + "\n")
+            sys.stdout.flush()
+        except (OSError, ValueError, AttributeError) as error:
+            _log_hook_error(config, "emit:" + event_name, error)
+            _silence_stdout()
+            return
         state["printed"] = True
-        sys.stdout.write(text + "\n")
-        sys.stdout.flush()
 
     def on_alarm(signum: int, frame: Any) -> None:
         raise _Deadline()
 
     deadline = time.monotonic() + HOOK_DEADLINE_SECONDS
     previous = signal.signal(signal.SIGALRM, on_alarm)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
     signal.setitimer(signal.ITIMER_REAL, HOOK_DEADLINE_SECONDS)
     config: Optional[Config] = None
     event: Optional[Event] = None
     try:
         try:
+            config = load_config()
             adapter = get_adapter(agent)
             empty = adapter.render(event_name, HookResult())
-            config = load_config()
             event = adapter.parse(event_name, json.loads(sys.stdin.read()), utc_now())
             output = empty if event is None else adapter.render(event_name, handle_event(event, config))
         except (Exception, _Deadline) as error:
@@ -71,8 +93,10 @@ def _run_hook(agent: str, event_name: str) -> int:
     except _Deadline:
         emit(empty)
     finally:
+        signal.signal(signal.SIGALRM, signal.SIG_IGN)
         signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+        if previous is not None:
+            signal.signal(signal.SIGALRM, previous)
     return 0
 
 
