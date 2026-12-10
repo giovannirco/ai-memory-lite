@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import List, Pattern, Sequence, Tuple
 
 from aiml.config import RedactPattern
+
+TRUNCATION_MARKER = "…[truncated]"
+SCRUB_WINDOW_FACTOR = 4
+SCRUB_GUARD_CHARS = 8192
 
 _AUTH_WORDS = (
     "authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken"
@@ -65,6 +70,13 @@ _CONTROLS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-
 _MARKER = re.compile(r"\[REDACTED:[a-z0-9_]+\]")
 
 
+@dataclass(frozen=True)
+class Finding:
+    pattern: str
+    start: int
+    end: int
+
+
 class Redactor:
     def __init__(self, extra_patterns: Sequence[RedactPattern] = (), allowlist: Sequence[str] = ()) -> None:
         compiled: List[Tuple[str, Pattern[str]]] = [(name, re.compile(regex)) for name, regex in BUILTIN_PATTERNS]
@@ -78,9 +90,54 @@ class Redactor:
             cleaned = pattern.sub(lambda match: self._replace(name, match), cleaned)
         return cleaned
 
+    def find(self, text: str) -> List[Finding]:
+        findings: List[Finding] = []
+        piece_start = 0
+        for marker in _MARKER.finditer(text):
+            findings.extend(self._find_in(text, piece_start, marker.start()))
+            piece_start = marker.end()
+        findings.extend(self._find_in(text, piece_start, len(text)))
+        return sorted(findings, key=lambda finding: (finding.start, finding.end, finding.pattern))
+
+    def _find_in(self, text: str, start: int, end: int) -> List[Finding]:
+        piece = text[start:end]
+        findings: List[Finding] = []
+        for name, pattern in self._patterns:
+            for match in pattern.finditer(piece):
+                if any(entry in match.group(0) for entry in self._allowlist):
+                    continue
+                secret_start = match.end("keep") if "keep" in pattern.groupindex else match.start()
+                findings.append(Finding(pattern=name, start=start + secret_start, end=start + match.end()))
+        return findings
+
     def _replace(self, name: str, match: re.Match[str]) -> str:
         whole = match.group(0)
         if any(entry in whole for entry in self._allowlist):
             return whole
         keep = match.group("keep") if "keep" in match.re.groupindex else ""
         return (keep or "") + "[REDACTED:" + name + "]"
+
+
+def truncate_utf8(text: str, max_bytes: int) -> str:
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    return _cut_with_marker(text, max_bytes)
+
+
+def redact_and_cap(redactor: Redactor, text: str, max_bytes: int) -> str:
+    window = max_bytes * SCRUB_WINDOW_FACTOR + SCRUB_GUARD_CHARS
+    if len(text) <= window:
+        return truncate_utf8(redactor.scrub(text), max_bytes)
+    scrubbed = redactor.scrub(text[:window])
+    return _cut_with_marker(scrubbed[:-SCRUB_GUARD_CHARS], max_bytes)
+
+
+def _cut_with_marker(text: str, max_bytes: int) -> str:
+    marker_size = len(TRUNCATION_MARKER.encode("utf-8"))
+    if max_bytes < marker_size:
+        return ""
+    encoded = text.encode("utf-8")
+    cut = min(max_bytes - marker_size, len(encoded))
+    while 0 < cut < len(encoded) and encoded[cut] & 0xC0 == 0x80:
+        cut -= 1
+    return encoded[:cut].decode("utf-8") + TRUNCATION_MARKER

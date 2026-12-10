@@ -4,7 +4,18 @@ import time
 import unittest
 
 from aiml.config import RedactPattern
-from aiml.redact import BUILTIN_PATTERNS, Redactor
+from aiml.redact import (
+    BUILTIN_PATTERNS,
+    SCRUB_GUARD_CHARS,
+    SCRUB_WINDOW_FACTOR,
+    TRUNCATION_MARKER,
+    Finding,
+    Redactor,
+    redact_and_cap,
+    truncate_utf8,
+)
+
+TOKEN = "ghp_FAKEfakeFAKEfakeFAKEfake012345678"
 
 SECRETS = (
     ("bearer_token", "Authorization: Bearer abcdef0123456789ABCDEF0123456789", "abcdef0123"),
@@ -247,6 +258,119 @@ class ScrubSpeedTests(unittest.TestCase):
         secret = "F" * 40
         out = Redactor().scrub("X" + "-a" * 4000 + "-auth-token: " + secret)
         self.assertEqual(out, "[REDACTED:auth_header]")
+
+
+class FindTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.redactor = Redactor()
+
+    def test_reports_pattern_name_and_span(self) -> None:
+        text = "x ghp_FAKEfakeFAKEfakeFAKEfake012345678 y"
+        self.assertEqual(self.redactor.find(text), [Finding(pattern="github_token", start=2, end=39)])
+
+    def test_span_excludes_text_the_scrubber_keeps(self) -> None:
+        text = "set KUBECONFIG=/home/user/.kube/config"
+        findings = self.redactor.find(text)
+        self.assertEqual([(f.pattern, text[f.start : f.end]) for f in findings],
+                         [("credential_path", "/home/user/.kube/config")])
+
+    def test_clean_text_has_no_findings(self) -> None:
+        for text in UNTOUCHED:
+            with self.subTest(text=text):
+                self.assertEqual(self.redactor.find(text), [])
+
+    def test_scrubbed_text_has_no_findings(self) -> None:
+        for _, text, _ in SECRETS:
+            with self.subTest(text=text):
+                self.assertEqual(self.redactor.find(self.redactor.scrub(text)), [])
+
+    def test_a_secret_next_to_a_marker_is_still_found(self) -> None:
+        text = "postgres://admin:hunter2@db.internal/[REDACTED:api_key] and DB_PASSWORD=[REDACTED:api_key]"
+        self.assertEqual([f.pattern for f in self.redactor.find(text)], ["url_credentials"])
+
+    def test_allowlisted_match_is_not_a_finding(self) -> None:
+        redactor = Redactor(allowlist=["PROJECT_TOKEN_PUBLIC"])
+        self.assertEqual(redactor.find("we use PROJECT_TOKEN_PUBLIC=abc internally"), [])
+        self.assertEqual([f.pattern for f in redactor.find("DB_PASSWORD=hunter2")], ["env_secret"])
+
+    def test_findings_are_sorted_by_position(self) -> None:
+        text = "DB_PASSWORD=hunter2 then ghp_FAKEfakeFAKEfakeFAKEfake012345678"
+        self.assertEqual([f.pattern for f in self.redactor.find(text)], ["env_secret", "github_token"])
+
+
+class TruncateTests(unittest.TestCase):
+    def test_marker_text(self) -> None:
+        self.assertEqual(TRUNCATION_MARKER, "…[truncated]")
+        self.assertEqual(len(TRUNCATION_MARKER.encode("utf-8")), 14)
+
+    def test_short_text_is_unchanged(self) -> None:
+        self.assertEqual(truncate_utf8("unchanged", 9), "unchanged")
+        self.assertEqual(truncate_utf8("ééé", 6), "ééé")
+        self.assertEqual(truncate_utf8("", 0), "")
+
+    def test_cut_text_ends_with_the_marker_and_fits_the_cap(self) -> None:
+        self.assertEqual(truncate_utf8("a" * 100, 20), "aaaaaa…[truncated]")
+        self.assertEqual(len(truncate_utf8("a" * 100, 20).encode("utf-8")), 20)
+
+    def test_never_splits_a_multibyte_character(self) -> None:
+        self.assertEqual(truncate_utf8("é" * 50, 21), "ééé…[truncated]")
+        self.assertEqual(truncate_utf8("日本語" * 20, 20), "日本…[truncated]")
+        self.assertEqual(truncate_utf8("😀" * 20, 21), "😀…[truncated]")
+
+    def test_cap_smaller_than_the_marker_gives_an_empty_string(self) -> None:
+        self.assertEqual(truncate_utf8("a" * 100, 13), "")
+        self.assertEqual(truncate_utf8("a" * 100, 14), "…[truncated]")
+
+
+class RedactAndCapTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.redactor = Redactor()
+
+    def test_window_constants(self) -> None:
+        self.assertEqual((SCRUB_WINDOW_FACTOR, SCRUB_GUARD_CHARS), (4, 8192))
+
+    def test_short_text_is_only_scrubbed(self) -> None:
+        self.assertEqual(redact_and_cap(self.redactor, "token " + TOKEN, 2000), "token [REDACTED:github_token]")
+
+    def test_a_secret_straddling_the_cap_is_scrubbed_before_the_cut(self) -> None:
+        text = "x" * 1980 + " " + TOKEN + " tail"
+        out = redact_and_cap(self.redactor, text, 2000)
+        self.assertNotIn("ghp_", out)
+        self.assertLessEqual(len(out.encode("utf-8")), 2000)
+        self.assertTrue(out.endswith(TRUNCATION_MARKER))
+
+    def test_long_text_is_cut_to_the_cap(self) -> None:
+        out = redact_and_cap(self.redactor, "é" * 100000, 2000)
+        self.assertLessEqual(len(out.encode("utf-8")), 2000)
+        self.assertEqual(out, "é" * 993 + TRUNCATION_MARKER)
+
+    def test_only_a_bounded_window_of_a_huge_input_is_scrubbed(self) -> None:
+        seen = []
+
+        class Recording(Redactor):
+            def scrub(self, text: str) -> str:
+                seen.append(len(text))
+                return super().scrub(text)
+
+        out = redact_and_cap(Recording(), "word " * 2000000, 2000)
+        self.assertEqual(seen, [2000 * 4 + 8192])
+        self.assertTrue(out.endswith(TRUNCATION_MARKER))
+        self.assertLessEqual(len(out.encode("utf-8")), 2000)
+
+    def test_a_secret_straddling_the_window_edge_never_reaches_the_output(self) -> None:
+        window = 2000 * 4 + 8192
+        fillers = {
+            "plain": "x" * (window - 20),
+            "shrinking": (("DB_PASSWORD=" + "p" * 400 + " ") * 40)[: window - 20],
+        }
+        for name, filler in fillers.items():
+            with self.subTest(filler=name):
+                self.assertEqual(len(filler), window - 20)
+                out = redact_and_cap(self.redactor, filler + " " + TOKEN + " tail", 2000)
+                self.assertNotIn("ghp_", out)
+                self.assertNotIn("FAKEfake", out)
+                self.assertTrue(out.endswith(TRUNCATION_MARKER))
+                self.assertLessEqual(len(out.encode("utf-8")), 2000)
 
 
 if __name__ == "__main__":
