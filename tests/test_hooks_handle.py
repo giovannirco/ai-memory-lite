@@ -6,7 +6,7 @@ import os
 from typing import Any, List
 from unittest import mock
 
-from aiml import capture, health
+from aiml import capture, health, hooks
 from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN, BriefInputs, compose_brief
 from aiml.config import RedactPattern
 from aiml.event import EventKind, parse_ts
@@ -392,3 +392,20 @@ class HandleEventTests(MemoryCase):
                 self.send(EventKind.USER_PROMPT, "2026-12-10T14:0%d:00Z" % number, cwd=self.tmp, text="outside")
             is_skipped.assert_not_called()
         self.assertEqual(health.read_new_errors(self.paths), 0)
+
+    def test_dot_dot_through_a_missing_folder_into_an_excluded_repo_is_dropped(self) -> None:
+        self.make_private(self.repo / "vendor" / "inner")
+        self.send(EventKind.TOOL_RESULT, "2026-12-10T14:02:00Z", tool="Read", tool_ok=True,
+                  text="PRIVATE CONTENT", file_path="vendor/x/../inner/notes.md")
+        self.assertEqual(self.events(), [])
+
+    def test_deleted_file_in_an_excluded_repo_is_dropped(self) -> None:
+        private = self.make_private(self.work / "private")
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="look around")
+        self.send(EventKind.TOOL_RESULT, "2026-12-10T14:02:00Z", tool="Read", tool_ok=True,
+                  text="PRIVATE CONTENT", file_path=str(private / "gone" / "deleted.md"))
+        self.assertEqual([event.kind for event in self.events()], [EventKind.USER_PROMPT])
+
+    def test_non_string_file_path_is_not_an_exclusion(self) -> None:
+        event = ev(EventKind.TOOL_RESULT, cwd=str(self.repo), tool="Read", tool_ok=True, file_path=123)
+        self.assertFalse(hooks._file_excluded_by_marker(event))

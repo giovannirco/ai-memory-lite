@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import dataclasses
-import os
 import re
 import time
 from dataclasses import dataclass
@@ -135,11 +134,9 @@ def _excluded_by_marker(cwd: Path) -> bool:
 
 
 def _file_excluded_by_marker(event: Event) -> bool:
-    if event.kind is not EventKind.TOOL_RESULT or not event.file_path:
+    if event.kind is not EventKind.TOOL_RESULT or not isinstance(event.file_path, str) or not event.file_path:
         return False
     path = Path(event.cwd) / event.file_path
-    if not os.path.lexists(path):
-        return False
     repo_root = find_repo_root(path)
     return repo_root is not None and _marker_excludes(repo_root)
 
