@@ -116,6 +116,22 @@ class RepositoryTests(unittest.TestCase):
         with self.assertRaises(GitError):
             dirty_paths(self.tmp / "plain", [self.tmp / "plain" / "sub"])
 
+    def test_missing_git_executable_raises_git_error(self) -> None:
+        paths = make_memory_root(self.tmp / "memory")
+        write_atomic(paths.sessions_dir("acme-api") / "a.md", "v1")
+        os.environ["PATH"] = str(self.tmp / "empty-bin")
+        with self.assertRaises(GitError):
+            dirty_paths(paths.root, [paths.sessions_dir("acme-api")])
+        with self.assertRaises(GitError):
+            commit_paths(paths.root, [paths.sessions_dir("acme-api")], MESSAGE, paths.commit_lock(), Redactor())
+
+    def test_has_remote_is_false_when_the_config_cannot_be_read(self) -> None:
+        repo = make_git_repo(self.tmp / "repo", remote_url="git@github.com:acme/memory.git")
+        config = repo / ".git" / "config"
+        config.chmod(0)
+        self.addCleanup(config.chmod, 0o600)
+        self.assertFalse(has_remote(repo))
+
 
 class DirtyPathsTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -362,6 +378,62 @@ class CommitPathsTests(unittest.TestCase):
         write_atomic(self.sessions / "a.md", "v1")
         self.assertEqual(self.commit(timeout=0.0), CommitResult(committed=False, reason="timeout", skipped_files=()))
         self.assertTrue(self.commit().committed)
+
+    def assert_name_does_not_pull_in_a_skipped_file(self, name: str) -> None:
+        write_atomic(self.sessions / "leaky.md", "token " + TOKEN)
+        write_atomic(self.sessions / name, "clean")
+        result = self.commit()
+        self.assertEqual(result, CommitResult(committed=True, reason="committed",
+                                              skipped_files=("projects/acme-api/sessions/leaky.md",)))
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/" + name])
+        self.assertNotIn(TOKEN, git(self.repo, "log", "-p", "--all"))
+
+    def test_a_star_in_a_file_name_is_literal(self) -> None:
+        self.assert_name_does_not_pull_in_a_skipped_file("*.md")
+
+    def test_a_question_mark_in_a_file_name_is_literal(self) -> None:
+        self.assert_name_does_not_pull_in_a_skipped_file("?eaky.md")
+
+    def test_a_bracket_in_a_file_name_is_literal(self) -> None:
+        self.assert_name_does_not_pull_in_a_skipped_file("le[a]ky.md")
+
+    def test_a_leading_colon_in_a_pathspec_is_literal(self) -> None:
+        write_atomic(self.repo / "leaky.md", "token " + TOKEN)
+        write_atomic(self.repo / ":(glob)*", "clean")
+        result = self.commit(pathspecs=[self.repo / ":(glob)*"])
+        self.assertEqual(result, CommitResult(committed=True, reason="committed", skipped_files=()))
+        self.assertEqual(committed_files(self.repo), [":(glob)*"])
+        self.assertNotIn(TOKEN, git(self.repo, "log", "-p", "--all"))
+
+    def test_entries_that_are_not_regular_files_are_skipped(self) -> None:
+        write_atomic(self.sessions / "clean.md", "clean")
+        (self.sessions / "real").mkdir()
+        write_atomic(self.sessions / "real" / "inner.md", "token " + TOKEN)
+        (self.sessions / "dirlink").symlink_to("real", target_is_directory=True)
+        subprocess.run(["git", "init", "-q", str(self.sessions / "nested")], check=True)
+        os.mkfifo(self.sessions / "pipe")
+        result = self.commit()
+        self.assertTrue(result.committed)
+        self.assertEqual(result.skipped_files, ("projects/acme-api/sessions/dirlink",
+                                                "projects/acme-api/sessions/nested/",
+                                                "projects/acme-api/sessions/real/inner.md"))
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/clean.md"])
+
+    def test_an_inherited_git_environment_does_not_redirect_git(self) -> None:
+        other = make_git_repo(self.tmp / "other")
+        write_atomic(other / "theirs.txt", "theirs")
+        git(other, "add", "theirs.txt")
+        other_index = (other / ".git" / "index").read_bytes()
+        os.environ["GIT_DIR"] = str(other / ".git")
+        os.environ["GIT_INDEX_FILE"] = str(other / ".git" / "index")
+        write_atomic(self.sessions / "a.md", "v1")
+        self.assertEqual(dirty_paths(self.repo, [self.sessions]), [self.sessions / "a.md"])
+        self.assertTrue(self.commit().committed)
+        del os.environ["GIT_DIR"]
+        del os.environ["GIT_INDEX_FILE"]
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/a.md"])
+        self.assertEqual(git_log(other), [])
+        self.assertEqual((other / ".git" / "index").read_bytes(), other_index)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import os
 import re
+import stat
 import subprocess
 import time
 from dataclasses import dataclass
@@ -19,6 +20,14 @@ COMMIT_USER_EMAIL = "ai-memory-lite@localhost"
 
 _REMOTE_SECTION = re.compile(r'(?im)^[ \t]*\[[ \t]*remote[ \t]+"')
 _GITDIR_LINE = re.compile(r"(?m)^gitdir:[ \t]*(.+?)[ \t]*$")
+_REDIRECTING_ENV = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+)
 
 
 class GitError(Exception):
@@ -45,16 +54,22 @@ def _run_git(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = 
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_LITERAL_PATHSPECS"] = "1"
+    for name in _REDIRECTING_ENV:
+        env.pop(name, None)
     if timeout <= 0:
         raise _GitTimeout("no time left for git " + args[0])
-    process = subprocess.Popen(
-        ["git", "-C", str(repo_root), *options, *args],
-        shell=False,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-    )
+    try:
+        process = subprocess.Popen(
+            ["git", "-C", str(repo_root), *options, *args],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+    except OSError as err:
+        raise GitError("cannot run git: " + str(err)) from err
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as err:
@@ -102,10 +117,13 @@ def _config_file(repo_root: Path) -> Optional[Path]:
 
 
 def has_remote(repo_root: Path) -> bool:
-    config = _config_file(repo_root)
-    if config is None or not config.is_file():
+    try:
+        config = _config_file(repo_root)
+        if config is None or not config.is_file():
+            return False
+        return _REMOTE_SECTION.search(config.read_text(encoding="utf-8", errors="replace")) is not None
+    except OSError:
         return False
-    return _REMOTE_SECTION.search(config.read_text(encoding="utf-8", errors="replace")) is not None
 
 
 def init_repo(path: Path) -> None:
@@ -151,12 +169,18 @@ def dirty_paths(repo_root: Path, pathspecs: Sequence[Path]) -> List[Path]:
     return [root / rel for rel in _status(root, _relative_specs(root, pathspecs), GIT_TIMEOUT_SECONDS)]
 
 
-def _has_finding(path: Path, redactor: Redactor) -> bool:
-    if not path.exists():
+def _must_skip(path: Path, redactor: Redactor) -> bool:
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
         return False
+    except OSError:
+        return True
+    if not stat.S_ISREG(mode):
+        return True
     try:
         text = path.read_bytes().decode("utf-8")
-    except UnicodeDecodeError:
+    except (OSError, UnicodeDecodeError):
         return True
     return bool(redactor.find(text))
 
@@ -183,7 +207,7 @@ def commit_paths(
             return CommitResult(False, "locked")
         try:
             dirty = _status(root, _relative_specs(root, pathspecs), deadline - time.monotonic())
-            skipped = tuple(sorted(rel for rel in dirty if _has_finding(root / rel, redactor)))
+            skipped = tuple(sorted(rel for rel in dirty if _must_skip(root / rel, redactor)))
             files = [rel for rel in dirty if rel not in skipped]
             if not files:
                 return CommitResult(False, "nothing", skipped)
