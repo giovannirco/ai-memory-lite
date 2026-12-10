@@ -193,6 +193,24 @@ class SanitizeEventTests(unittest.TestCase):
         out = sanitize_event(event, self.redactor)
         self.assertEqual(out, dataclasses.replace(event, file_path="[REDACTED:credential_path]"))
 
+    def test_every_string_field_is_scrubbed(self) -> None:
+        event = make_event(EventKind.TOOL_RESULT, text="ok", cwd="/w/" + TOKEN, tool="Read " + TOKEN,
+                           source="startup " + TOKEN, subagent_id="agent \ud83d" + TOKEN, file_path="src/" + TOKEN)
+        out = sanitize_event(event, self.redactor)
+        for name in ("cwd", "tool", "source", "subagent_id", "file_path"):
+            with self.subTest(field=name):
+                value = getattr(out, name)
+                self.assertNotIn("FAKEfake", value)
+                self.assertIn("[REDACTED:github_token]", value)
+        event_to_json(out).encode("utf-8")
+
+    def test_cwd_and_file_path_are_capped(self) -> None:
+        long_path = "/w/" + "a" * 20000
+        out = sanitize_event(make_event(EventKind.TOOL_RESULT, cwd=long_path, file_path=long_path), self.redactor)
+        for value in (out.cwd, out.file_path):
+            self.assertLessEqual(len(value.encode("utf-8")), 4096)
+            self.assertTrue(value.endswith(TRUNCATION_MARKER))
+
     def test_events_without_text_pass_through(self) -> None:
         event = make_event(EventKind.SESSION_START, source="startup")
         self.assertEqual(sanitize_event(event, self.redactor), event)

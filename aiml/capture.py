@@ -18,6 +18,7 @@ from aiml.storage import MemoryPaths, append_line
 PROMPT_MAX_BYTES = 16384
 TOOL_RESULT_MAX_BYTES = 2000
 ASSISTANT_MAX_BYTES = 2000
+_PATH_MAX_BYTES = 4096
 
 
 def is_captured(identity: ProjectIdentity, cwd: Path, config: Config) -> bool:
@@ -66,8 +67,20 @@ def _text_cap(kind: EventKind) -> int:
 
 def sanitize_event(event: Event, redactor: Redactor) -> Event:
     text = None if event.text is None else redact_and_cap(redactor, event.text, _text_cap(event.kind))
-    file_path = None if event.file_path is None else redactor.scrub(event.file_path)
-    return dataclasses.replace(event, text=text, file_path=file_path)
+    file_path = None if event.file_path is None else redact_and_cap(redactor, event.file_path, _PATH_MAX_BYTES)
+    return dataclasses.replace(
+        event,
+        text=text,
+        file_path=file_path,
+        cwd=redact_and_cap(redactor, event.cwd, _PATH_MAX_BYTES),
+        tool=_scrub_optional(redactor, event.tool),
+        source=_scrub_optional(redactor, event.source),
+        subagent_id=_scrub_optional(redactor, event.subagent_id),
+    )
+
+
+def _scrub_optional(redactor: Redactor, value: Optional[str]) -> Optional[str]:
+    return None if value is None else redactor.scrub(value)
 
 
 def append_event(paths: MemoryPaths, project_key: str, event: Event) -> None:
