@@ -213,17 +213,72 @@ class BuiltinPatternTests(unittest.TestCase):
         )
         self.assertEqual(out, "before\n[REDACTED:private_key]\nafter")
 
-    def test_private_key_without_end_line_is_redacted_to_the_end(self) -> None:
-        for body in ("b3BlbnNzaC1rZXktdjEAAAAA\nRkFLRUZBS0U=", "b3BlbnNzaC1rZXktdjEAAAAA\n-----\nRkFLRUZBS0U="):
-            with self.subTest(body=body):
-                out = self.redactor.scrub("head -3 id_rsa\n-----BEGIN OPENSSH PRIVATE KEY-----\n" + body)
-                self.assertEqual(out, "head -3 id_rsa\n[REDACTED:private_key]")
+    def test_private_key_without_end_line_redacts_only_the_key_block(self) -> None:
+        cases = (
+            (
+                "head -3 id_rsa\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nRkFLRUZBS0U=",
+                "head -3 id_rsa\n[REDACTED:private_key]",
+            ),
+            (
+                "head -3 id_rsa\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----\nRkFLRUZBS0U=",
+                "head -3 id_rsa\n[REDACTED:private_key]\n-----\nRkFLRUZBS0U=",
+            ),
+            (
+                "-----BEGIN OPENSSH PRIVATE KEY-----\r\nb3BlbnNz \r\nRkFLRUZB\r\n\r\nAfter the key, ordinary notes.",
+                "[REDACTED:private_key]\n\r\nAfter the key, ordinary notes.",
+            ),
+            (
+                "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,FAKEFAKE\n\n"
+                "RkFLRUZBS0U=\nRkFLRUZBS0U=\n\nnext paragraph",
+                "[REDACTED:private_key]\n\nnext paragraph",
+            ),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.redactor.scrub(text), expected)
+
+    def test_a_mention_of_a_key_header_is_not_a_key_block(self) -> None:
+        for text in (
+            "the docs say files start with -----BEGIN PRIVATE KEY----- and end with a footer",
+            'src/pem.py:4:    if line.startswith("-----BEGIN RSA PRIVATE KEY-----"):\n'
+            "src/pem.py:5:        return parse_rsa(lines)\nsrc/pem.py:9:    raise ValueError(line)",
+            "-----BEGIN RSA PRIVATE KEY-----\nThis is how a PEM file starts.\nThe rest stays.",
+            "-----BEGIN PRIVATE KEY-----\n\nMIIEFAKEfake",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.redactor.scrub(text), text)
+
+    def test_a_long_document_survives_a_key_header_mention(self) -> None:
+        text = "# PEM notes\nKeys open with -----BEGIN RSA PRIVATE KEY----- on a line.\n" + "".join(
+            "line " + str(number) + " of ordinary notes, nothing secret here.\n" for number in range(2000)
+        )
+        self.assertEqual(self.redactor.scrub(text), text)
+
+    def test_url_path_base64_token_is_redacted(self) -> None:
+        out = self.redactor.scrub(
+            "https://x.example/cb/eyJhIjoiRkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFIiwidCI6IkZBS0VGQUtFIn0="
+        )
+        self.assertEqual(out, "https://x.example/cb/[REDACTED:base64_json_token]")
+
+    def test_single_quoted_env_names_are_redacted(self) -> None:
+        cases = (
+            ("{'api_key': 'FAKEfakeFAKEfake0123'}", "{'[REDACTED:env_secret]'}"),
+            ("{'GH_TOKEN': 'FAKE fake'}", "{'[REDACTED:env_secret]'}"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.redactor.scrub(text), expected)
+
+    def test_a_quoted_value_keeps_its_closing_quote(self) -> None:
+        out = self.redactor.scrub('{"cmd": "login", "password": "two words here fake", "ok": true}')
+        self.assertEqual(out, '{"cmd": "login", "[REDACTED:auth_header]", "ok": true}')
+        self.assertEqual(out.count('"') % 2, 0)
 
     def test_single_quoted_values_are_redacted(self) -> None:
         cases = (
-            ("password: 'hunter2hunter2'", "[REDACTED:auth_header]"),
-            ("password = 'hunter2hunter2'", "[REDACTED:auth_header]"),
-            ("PGPASSWORD='hunter2hunter2' psql", "[REDACTED:auth_header] psql"),
+            ("password: 'hunter2hunter2'", "[REDACTED:auth_header]'"),
+            ("password = 'hunter2hunter2'", "[REDACTED:auth_header]'"),
+            ("PGPASSWORD='hunter2hunter2' psql", "[REDACTED:auth_header]' psql"),
         )
         for text, expected in cases:
             with self.subTest(text=text):
@@ -231,10 +286,10 @@ class BuiltinPatternTests(unittest.TestCase):
 
     def test_quoted_values_with_spaces_are_redacted_whole(self) -> None:
         cases = (
-            ('DB_PASSWORD="correct horse battery"', "[REDACTED:auth_header]"),
-            ('{"password": "two words here fake"}', '{"[REDACTED:auth_header]}'),
-            ('GH_TOKEN="fake fake"', "[REDACTED:env_secret]"),
-            ("export API_TOKEN='two fake words' now", "export [REDACTED:env_secret] now"),
+            ('DB_PASSWORD="correct horse battery"', '[REDACTED:auth_header]"'),
+            ('{"password": "two words here fake"}', '{"[REDACTED:auth_header]"}'),
+            ('GH_TOKEN="fake fake"', '[REDACTED:env_secret]"'),
+            ("export API_TOKEN='two fake words' now", "export [REDACTED:env_secret]' now"),
         )
         for text, expected in cases:
             with self.subTest(text=text):
@@ -275,6 +330,10 @@ class ControlCharacterTests(unittest.TestCase):
             with self.subTest(split=split):
                 out = Redactor().scrub("token=ghp_FAKEfa" + split + "keFAKEfakeFAKEfake012345678")
                 self.assertEqual(out, "token=[REDACTED:github_token]")
+
+    def test_a_bell_inside_a_secret_does_not_hide_it(self) -> None:
+        out = Redactor().scrub("token=ghp_FAKEfa\x1b\x07[0mkeFAKEfakeFAKEfake012345678")
+        self.assertEqual(out, "token=[REDACTED:github_token]")
 
     def test_invisible_characters_do_not_hide_a_secret(self) -> None:
         for split in ("\u200b", "\u00ad"):
@@ -318,8 +377,12 @@ class ScrubSpeedTests(unittest.TestCase):
     def test_repeated_prefixes_are_scrubbed_in_linear_time(self) -> None:
         cases = (
             ("eyJ" * 40000, "[REDACTED:base64_json_token]"),
+            ("+eyJ" * 40000, "+[REDACTED:base64_json_token]"),
+            ("/eyJ" * 40000, "/[REDACTED:base64_json_token]"),
             ("AWS_ACCESS_KEY" * 8000, "AWS_ACCESS_KEY" * 8000),
-            ("-----BEGIN PRIVATE KEY-----" * 2000, "[REDACTED:private_key]"),
+            ("-----BEGIN PRIVATE KEY-----" * 2000, "-----BEGIN PRIVATE KEY-----" * 2000),
+            ("-----BEGIN PRIVATE KEY-----\n" * 20000, "-----BEGIN PRIVATE KEY-----\n" * 20000),
+            ("-----BEGIN PRIVATE KEY-----\nRkFLRUZB\n" * 20000, "[REDACTED:private_key]\n" * 20000),
         )
         redactor = Redactor()
         for text, expected in cases:

@@ -14,9 +14,15 @@ _AUTH_WORDS = (
     "authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken"
     "|(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-(?:key|token)"
 )
-_QUOTED_VALUE = r"\"[^\"\n]{%d,512}\"|'[^'\n]{%d,512}'"
+_QUOTED_VALUE = r"\"[^\"\n]{%d,512}(?=\")|'[^'\n]{%d,512}(?=')"
 _ENV_VALUE = r"(?:" + _QUOTED_VALUE % (1, 1) + r"|\S+)"
 _PRIVATE_KEY_LINE = r"[A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
+_KEY_BASE64_LINE = r"\n[ \t]*[A-Za-z0-9+/=]+[ \t]*\r?(?![^\n])"
+_KEY_HEADER_LINE = r"\n[A-Za-z][A-Za-z0-9-]*:[ \t][^\n]*"
+_KEY_UNTERMINATED_BODY = (
+    r"[ \t]*\r?(?:(?:" + _KEY_HEADER_LINE + r")+(?:\n[ \t]*\r?(?=" + _KEY_BASE64_LINE + r"))?"
+    r"(?:" + _KEY_BASE64_LINE + r")*|(?:" + _KEY_BASE64_LINE + r")+)"
+)
 
 BUILTIN_PATTERNS: Tuple[Tuple[str, str], ...] = (
     ("bearer_token", r"(?i)bearer\s+[A-Za-z0-9._\-+/=]{16,}"),
@@ -35,11 +41,11 @@ BUILTIN_PATTERNS: Tuple[Tuple[str, str], ...] = (
     ("slack_token", r"xox[abprs]-[A-Za-z0-9\-]{10,}"),
     ("slack_token", r"xapp-[A-Za-z0-9\-]{10,}"),
     ("jwt", r"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}"),
-    ("base64_json_token", r"(?<![A-Za-z0-9_\-+/])eyJ[A-Za-z0-9_\-+/]{40,}={0,2}"),
+    ("base64_json_token", r"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-+/]{40,}={0,2}"),
     (
         "private_key",
-        r"-----BEGIN " + _PRIVATE_KEY_LINE + r"[^-]*(?:-(?!----END " + _PRIVATE_KEY_LINE + r")[^-]*)*"
-        r"(?:-----END " + _PRIVATE_KEY_LINE + r"|\Z)",
+        r"-----BEGIN " + _PRIVATE_KEY_LINE + r"(?:[^-]*(?:-(?!----(?:BEGIN|END) )[^-]*)*-----END " + _PRIVATE_KEY_LINE
+        + r"|" + _KEY_UNTERMINATED_BODY + r")",
     ),
     (
         "url_credentials",
@@ -54,14 +60,14 @@ BUILTIN_PATTERNS: Tuple[Tuple[str, str], ...] = (
         "env_secret",
         r"(?i)(?<![A-Za-z0-9_])(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY"
         r"|GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(?:SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN"
-        r"|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY)\"?\s*[=:]\s*" + _ENV_VALUE,
+        r"|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY)[\"']?\s*[=:]\s*" + _ENV_VALUE,
     ),
     (
         "env_secret",
         r"(?i)\b[A-Z][A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|PRIVATE_KEY)"
-        r"\"?\s*[=:]\s*" + _ENV_VALUE,
+        r"[\"']?\s*[=:]\s*" + _ENV_VALUE,
     ),
-    ("env_secret", r"\b[A-Z][A-Z0-9_]*_(?:KEY_ID|PASSPHRASE|SIGNING_KEY|PEPPER|SALT)\"?\s*[=:]\s*" + _ENV_VALUE),
+    ("env_secret", r"\b[A-Z][A-Z0-9_]*_(?:KEY_ID|PASSPHRASE|SIGNING_KEY|PEPPER|SALT)[\"']?\s*[=:]\s*" + _ENV_VALUE),
     (
         "credential_path",
         r"(?i)(?<!\S)(?P<keep>[^\\/\s]*?)(?:[A-Za-z]:)?(?=[\\/])\S*?[\\/]\.(?:ssh|aws|kube|gnupg|config[\\/]gcloud)"
@@ -76,6 +82,7 @@ _ESCAPE_PASSES = 8
 _CONTROLS = re.compile(
     "[\x00-\x06\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f-\x9f\u00ad\u200b\u202a-\u202e\u2066-\u2069\ud800-\udfff]"
 )
+_LONE_BELLS = re.compile("(\x1b\\][^\x07\x1b]*\x07)|\x07")
 _ESCAPE_BYTES = re.compile("[\x07\x1b]")
 _MARKER = re.compile(r"\[REDACTED:[a-z0-9_]+\]")
 
@@ -129,7 +136,7 @@ class Redactor:
 
 
 def _strip_terminal_codes(text: str) -> str:
-    cleaned = _CONTROLS.sub("", text)
+    cleaned = _LONE_BELLS.sub(lambda match: match.group(1) or "", _CONTROLS.sub("", text))
     for _ in range(_ESCAPE_PASSES):
         stripped = _ESCAPES.sub("", cleaned)
         if stripped == cleaned:
