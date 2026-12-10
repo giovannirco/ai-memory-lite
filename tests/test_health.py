@@ -84,6 +84,21 @@ class ErrorLogTests(MemoryCase):
         health.record_skipped_session(self.paths, "s-1")
         self.assertEqual(skipped.read_text(encoding="utf-8"), "s-1\n")
 
+    def test_is_skipped_session_reads_the_recorded_ids(self) -> None:
+        self.assertFalse(health.is_skipped_session(self.paths, "s-1"))
+        health.record_skipped_session(self.paths, "s-1")
+        self.assertTrue(health.is_skipped_session(self.paths, "s-1"))
+        self.assertFalse(health.is_skipped_session(self.paths, "s-2"))
+        self.assertFalse(health.is_skipped_session(self.paths, "s"))
+
+    def test_is_skipped_session_does_not_raise_on_a_damaged_list(self) -> None:
+        skipped = self.paths.state_dir() / "skipped-sessions.txt"
+        skipped.write_bytes(b"\xff\xfe\ns-1\n")
+        self.assertFalse(health.is_skipped_session(self.paths, "s-1"))
+        skipped.unlink()
+        skipped.mkdir()
+        self.assertFalse(health.is_skipped_session(self.paths, "s-1"))
+
 
 class CoverageTests(MemoryCase):
     def setUp(self) -> None:

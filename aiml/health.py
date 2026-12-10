@@ -107,6 +107,14 @@ def mark_errors_seen(paths: MemoryPaths) -> None:
         return
 
 
+def is_skipped_session(paths: MemoryPaths, session_id: str) -> bool:
+    try:
+        text = _skipped_file(paths).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return False
+    return session_id in text.splitlines()
+
+
 def record_skipped_session(paths: MemoryPaths, session_id: str) -> None:
     skipped = _skipped_file(paths)
     try:

@@ -7,6 +7,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Tuple
+from unittest import mock
 
 from aiml.capture import (
     ASSISTANT_MAX_BYTES,
@@ -274,6 +275,14 @@ class RawFileTests(unittest.TestCase):
         self.assertEqual(prune_raw(self.paths, 30, now), 1)
         self.assertEqual(list_session_ids(self.paths, "acme-api"), ["edge", "new"])
         self.assertEqual(prune_raw(self.paths, 30, now), 0)
+
+    def test_prune_raw_tolerates_a_file_removed_by_another_process(self) -> None:
+        now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        append_event(self.paths, "acme-api", make_event(session_id="old"))
+        stamp = now.timestamp() - 31 * 86400
+        os.utime(self.paths.raw_file("acme-api", "old"), (stamp, stamp))
+        with mock.patch.object(Path, "unlink", side_effect=FileNotFoundError("gone")):
+            self.assertEqual(prune_raw(self.paths, 30, now), 0)
 
 
 if __name__ == "__main__":

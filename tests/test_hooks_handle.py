@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from typing import Any, List
 from unittest import mock
 
 from aiml import capture, health
 from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
 from aiml.config import RedactPattern
-from aiml.event import EventKind
+from aiml.event import EventKind, parse_ts
 from aiml.handoff import Handoff, HandoffError, list_open, write_open
 from aiml.hooks import HookResult, handle_event
 from aiml.storage import ensure_memory_root, update_json
@@ -243,3 +244,72 @@ class HandleEventTests(MemoryCase):
         self.assertIn("## Last reply\nDone.", self.page())
         brief = self.send(EventKind.SESSION_START, session_id="sess-0002", source="startup")
         self.assertIn("ai-memory-lite: 1 hook error(s) since the last brief.", brief.inject)
+
+    def test_marker_excluded_session_stays_excluded_after_moving(self) -> None:
+        private = self.make_repo("private", {"capture": False})
+        self.send(EventKind.SESSION_START, "2026-12-10T14:00:00Z", cwd=private, source="startup")
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", cwd=private, text="private work")
+        self.assertEqual(self.send(EventKind.USER_PROMPT, "2026-12-10T14:02:00Z", text="moved"), HookResult())
+        self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:03:00Z", text="Done.")
+        self.assertEqual(capture.list_project_keys(self.paths), [])
+        self.assertFalse(self.paths.session_state_file(SID).exists())
+
+    def test_marker_excluded_session_without_start_stays_excluded(self) -> None:
+        private = self.make_repo("private", {"capture": False})
+        self.assertEqual(self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", cwd=private, text="private"),
+                         HookResult())
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:02:00Z", text="moved")
+        self.assertEqual(capture.list_project_keys(self.paths), [])
+        self.assertFalse(self.paths.session_state_file(SID).exists())
+
+    def test_session_moving_into_a_captured_repo_is_captured_from_there(self) -> None:
+        self.send(EventKind.SESSION_START, "2026-12-10T14:00:00Z", cwd=self.tmp, source="startup")
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", cwd=self.tmp, text="outside")
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:02:00Z", text="inside")
+        self.assertEqual(capture.list_project_keys(self.paths), ["api"])
+        self.assertEqual([event.text for event in self.events()], ["inside"])
+
+    def test_failed_prune_still_captures_and_briefs(self) -> None:
+        self.config = self.make_config(raw_retention_days=30)
+        write_open(self.paths, waiting())
+        for number, error in enumerate((FileNotFoundError("gone"), PermissionError("denied"))):
+            session_id = "sess-000%d" % (number + 1)
+            with mock.patch("aiml.hooks.capture.prune_raw", side_effect=error):
+                write_open(self.paths, waiting(session_id="earlier%d" % number))
+                result = self.send(EventKind.SESSION_START, session_id=session_id, source="startup")
+            self.assertIn("Session focused on: fix the login timeout", result.inject)
+            self.assertEqual(len(capture.read_events(self.paths, "api", session_id)), 1)
+
+    def test_prune_never_removes_the_current_session(self) -> None:
+        self.config = self.make_config(raw_retention_days=30)
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="long ago")
+        raw = self.paths.raw_file("api", SID)
+        stamp = parse_ts("2026-12-10T14:00:00Z").timestamp() - 60 * 86400
+        os.utime(raw, (stamp, stamp))
+        self.send(EventKind.SESSION_START, "2026-12-10T14:05:00Z", source="resume")
+        self.assertEqual(len(self.events()), 2)
+
+    def test_subagent_reply_never_reaches_the_turn_check(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="fix it")
+        with mock.patch("aiml.hooks._after_turn", return_value="blocked") as after_turn:
+            result = self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="inner", subagent_id="agent-1")
+            self.assertIsNone(result.block_stop_reason)
+            after_turn.assert_not_called()
+            result = self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:03:00Z", text="Done.")
+            self.assertEqual(result.block_stop_reason, "blocked")
+
+    def test_concurrent_first_event_uses_the_project_already_stored(self) -> None:
+        web = self.make_repo("web")
+        state_file = self.paths.session_state_file(SID)
+        real_ensure = ensure_memory_root
+
+        def interfere(paths: Any) -> None:
+            real_ensure(paths)
+            update_json(state_file, {"project_key": "web", "repo_root": str(web)})
+
+        with mock.patch("aiml.hooks.ensure_memory_root", side_effect=interfere):
+            self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="hello")
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual((state["project_key"], state["repo_root"]), ("web", str(web)))
+        self.assertEqual(len(capture.read_events(self.paths, "web", SID)), 1)
+        self.assertFalse(self.paths.raw_file("api", SID).exists())

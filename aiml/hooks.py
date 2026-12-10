@@ -36,16 +36,19 @@ def handle_event(event: Event, config: Config) -> HookResult:
     state = read_json(state_file, {})
     stored_key = state.get("project_key")
     if stored_key is None:
+        if health.is_skipped_session(paths, event.session_id):
+            return HookResult()
         cwd = Path(event.cwd)
         identity = resolve_project(cwd)
         if not capture.is_captured(identity, cwd, config):
-            if event.kind is EventKind.SESSION_START and _inside_capture_root(identity, cwd, config):
+            if _inside_capture_root(identity, cwd, config):
                 ensure_memory_root(paths)
                 health.record_skipped_session(paths, event.session_id)
             return HookResult()
         state = _start_session_state(paths, state_file, identity, event)
+        identity = _stored_identity(state, identity)
     else:
-        identity = dataclasses.replace(resolve_project(Path(state["repo_root"])), key=stored_key)
+        identity = _stored_identity(state, None)
     ignored = event.kind is EventKind.TOOL_RESULT and capture.is_path_ignored(identity, event.file_path)
     now = parse_ts(event.ts)
     redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
@@ -61,20 +64,31 @@ def _inside_capture_root(identity: ProjectIdentity, cwd: Path, config: Config) -
 def _start_session_state(paths: MemoryPaths, state_file: Path, identity: ProjectIdentity,
                          event: Event) -> Dict[str, Any]:
     ensure_memory_root(paths)
+    state = read_json(state_file, {})
+    if state.get("project_key") is not None:
+        return state
     meta_file = confine(paths.root, paths.project_dir(identity.key) / "_meta.md")
     if not meta_file.exists():
         meta = {"title": identity.name, "identity_source": identity.source, "created": event.ts}
         write_atomic(meta_file, render_frontmatter(meta, ""))
-    return update_json(state_file, {"project_key": identity.key, "repo_root": str(identity.repo_root)})
+    update_json(state_file, {"project_key": identity.key, "repo_root": str(identity.repo_root)})
+    return read_json(state_file, {})
+
+
+def _stored_identity(state: Dict[str, Any], resolved: Optional[ProjectIdentity]) -> ProjectIdentity:
+    key = state["project_key"]
+    repo_root = state["repo_root"]
+    if resolved is not None and resolved.key == key and str(resolved.repo_root) == repo_root:
+        return resolved
+    return dataclasses.replace(resolve_project(Path(repo_root)), key=key)
 
 
 def _route(event: Event, ignored: bool, identity: ProjectIdentity, state: Dict[str, Any], state_file: Path,
            config: Config, paths: MemoryPaths, now: datetime) -> HookResult:
     key = identity.key
     if event.kind is EventKind.SESSION_START:
-        if config.raw_retention_days > 0:
-            capture.prune_raw(paths, config.raw_retention_days, now)
         capture.append_event(paths, key, event)
+        _prune(paths, config, now)
         if event.source == "compact":
             return HookResult(inject=_compact_text(paths, key, event, now))
         return HookResult(inject=_brief(paths, key, event, state, state_file, config, now))
@@ -91,12 +105,22 @@ def _route(event: Event, ignored: bool, identity: ProjectIdentity, state: Dict[s
     capture.append_event(paths, key, event)
     if event.kind is EventKind.ASSISTANT_TEXT:
         events = _rewrite(paths, identity, event)
-        reason = None if event.stop_hook_active else _after_turn(event, state, events, config, paths)
+        turn_ended = not event.stop_hook_active and event.subagent_id is None
+        reason = _after_turn(event, state, events, config, paths) if turn_ended else None
         return HookResult(block_stop_reason=reason)
     if event.kind is EventKind.SESSION_END:
         events = _rewrite(paths, identity, event)
         _after_session_end(event, state, events, config, paths)
     return HookResult()
+
+
+def _prune(paths: MemoryPaths, config: Config, now: datetime) -> None:
+    if config.raw_retention_days <= 0:
+        return
+    try:
+        capture.prune_raw(paths, config.raw_retention_days, now)
+    except OSError as error:
+        health.log_error(paths, "hook:prune", error)
 
 
 def _rewrite(paths: MemoryPaths, identity: ProjectIdentity, event: Event) -> List[Event]:
