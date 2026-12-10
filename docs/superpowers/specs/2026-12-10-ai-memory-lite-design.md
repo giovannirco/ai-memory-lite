@@ -323,8 +323,12 @@ every session, so a bad one persists. The agent must not be able to put one ther
   follows the ported consolidation rules (stay faithful to the events, the final state
   wins, keep the user's wording for decisions, keep metrics verbatim, write nothing
   durable if nothing durable happened), and writes proposals into `_pending/`.
-- A proposal is a full page plus a target path. It may create a session summary,
-  decision, gotcha, concept or note, or replace a rule or procedure.
+- A proposal is a full page plus a target path. It may create a decision, gotcha,
+  concept or note, or replace a rule or procedure. It never targets a session page; a
+  session's narrative goes to its work log task file.
+- A session being distilled is leased for 30 minutes so two sessions do not process it
+  at once. A session that gains enough new activity after being distilled is queued
+  again, with only the new events.
 - Nothing in `_pending/` is injected or searched. `aiml pending approve` moves accepted
   proposals to their target paths in one commit, so the change is one reviewable diff.
   `aiml pending reject` deletes them.
