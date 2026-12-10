@@ -75,9 +75,10 @@ def files_touched(events: Sequence[Event]) -> List[str]:
     for event in events:
         if event.kind is not EventKind.TOOL_RESULT or event.subagent_id is not None or event.tool_ok is False:
             continue
-        if not event.file_path:
+        flat = _collapse(event.file_path or "")
+        if not flat:
             continue
-        shown = _relative_to(PurePath(event.file_path), cwd)
+        shown = _relative_to(PurePath(flat), cwd)
         if shown not in found:
             found.append(shown)
     return found
@@ -92,7 +93,7 @@ def render_session_page(events: Sequence[Event], identity: ProjectIdentity) -> s
         "session_id": first.session_id,
         "agent": first.agent,
         "started": first.ts,
-        "last_active": events[-1].ts,
+        "last_active": _last_active(events),
     }
     ended = _ended_at(events)
     if ended is not None:
@@ -147,24 +148,42 @@ def _relative_to(path: PurePath, cwd: PurePath) -> str:
     return str(path)
 
 
-def _ended_at(events: Sequence[Event]) -> Optional[str]:
+def _last_main_event(events: Sequence[Event]) -> Optional[Event]:
     for event in reversed(events):
-        if event.subagent_id is not None:
-            continue
-        return event.ts if event.kind is EventKind.SESSION_END else None
+        if event.subagent_id is None:
+            return event
     return None
 
 
+def _last_active(events: Sequence[Event]) -> str:
+    last = _last_main_event(events)
+    return _first_event(events).ts if last is None else last.ts
+
+
+def _ended_at(events: Sequence[Event]) -> Optional[str]:
+    last = _last_main_event(events)
+    if last is None or last.kind is not EventKind.SESSION_END:
+        return None
+    return last.ts
+
+
+def _collapse(text: str) -> str:
+    return _WHITESPACE_RUN.sub(" ", text).strip()
+
+
 def _prompt_line(event: Event) -> str:
-    return _cut(_WHITESPACE_RUN.sub(" ", (event.text or "").strip()), _PROMPT_MAX_CHARS)
+    return _cut(_collapse(event.text or ""), _PROMPT_MAX_CHARS)
 
 
 def _tool_counts(events: Sequence[Event]) -> List[Tuple[str, int, int]]:
     totals: Dict[str, List[int]] = {}
     for event in events:
-        if event.kind is not EventKind.TOOL_RESULT or event.subagent_id is not None or not event.tool:
+        if event.kind is not EventKind.TOOL_RESULT or event.subagent_id is not None:
             continue
-        counts = totals.setdefault(event.tool, [0, 0])
+        name = _collapse(event.tool or "")
+        if not name:
+            continue
+        counts = totals.setdefault(name, [0, 0])
         counts[0] += 1
         if event.tool_ok is False:
             counts[1] += 1
@@ -181,7 +200,13 @@ def _reply_lines(events: Sequence[Event]) -> List[str]:
     found = last_reply(events)
     if found is None:
         return []
-    return [(found.text or "").strip()]
+    return [_escape_heading(line) for line in (found.text or "").strip().splitlines()]
+
+
+def _escape_heading(line: str) -> str:
+    if line.lstrip().startswith("##"):
+        return "\\" + line
+    return line
 
 
 def _section(heading: str, lines: List[str]) -> str:
