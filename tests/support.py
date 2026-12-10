@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import dataclasses
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 from unittest import mock
 
+from aiml.config import Config, Models
+
 _ENTRY_POINT = Path(__file__).resolve().parent.parent / "aiml.py"
+_PATH_FIELDS = ("memory_root", "worklog_root", "native_memory_dir")
 
 
 def isolate_environment(test: unittest.TestCase) -> Path:
@@ -65,3 +70,37 @@ def run_cli(args: Sequence[str], stdin: str = "", env: Optional[Dict[str, str]] 
         env=merged,
         timeout=30,
     )
+
+
+def make_config(memory_root: Path, **overrides: Any) -> Config:
+    config = Config(
+        memory_root=memory_root,
+        worklog_root=None,
+        capture_roots=(),
+        timezone="UTC",
+        brief_max_chars=4000,
+        commit_interval_minutes=10,
+        raw_retention_days=0,
+        redact_extra_patterns=(),
+        redact_allowlist=(),
+        models=Models(),
+        worklog_min_new_events=8,
+        worklog_interval_minutes=20,
+        distill_min_events=8,
+        distill_min_minutes=2,
+        distill_max_sessions_per_run=3,
+        native_memory_dir=None,
+        git_sign_commits=False,
+    )
+    return dataclasses.replace(config, **overrides)
+
+
+def write_config_file(path: Path, config: Config) -> Path:
+    data = dataclasses.asdict(config)
+    for name in _PATH_FIELDS:
+        data[name] = None if data[name] is None else str(data[name])
+    data["capture_roots"] = [str(root) for root in config.capture_roots]
+    data["redact_allowlist"] = list(config.redact_allowlist)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return path
