@@ -12,9 +12,9 @@ from aiml.storage import MemoryPaths, confine
 SUBAGENT_PROMPT_PREAMBLE = "You are a subagent spawned by another session."
 
 _MARKUP_TAG = re.compile(r"[A-Za-z0-9_/-]{1,64}")
-_SCAFFOLDING_STARTS = frozenset("┌├└─│╭╰➜❯")
+_SCAFFOLDING_STARTS = frozenset("\u250c\u251c\u2514\u2500\u2502\u256d\u2570\u279c\u276f")
 _WHITESPACE_RUN = re.compile(r"\s+")
-_ELLIPSIS = "…"
+_ELLIPSIS = "\u2026"
 _TITLE_MAX_CHARS = 80
 _PROMPT_MAX_CHARS = 500
 

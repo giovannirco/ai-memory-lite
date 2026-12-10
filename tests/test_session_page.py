@@ -65,7 +65,7 @@ class PredicateTests(unittest.TestCase):
     def test_scaffolding(self) -> None:
         self.assertTrue(is_scaffolding("   "))
         self.assertTrue(is_scaffolding("<ide_opened_file>The user opened the file /x/main.rs"))
-        self.assertTrue(is_scaffolding("┌─[user@host 12:56:36] ~/x"))
+        self.assertTrue(is_scaffolding("\u250c\u2500[user@host 12:56:36] ~/x"))
         for kept in ("pr-477", "issue-484", "well-done", "Make the test deterministic"):
             self.assertFalse(is_scaffolding(kept), kept)
 
@@ -110,7 +110,7 @@ class TitleTests(unittest.TestCase):
 
     def test_long_title_is_cut_to_80(self) -> None:
         title = session_title([prompt("x" * 200)])
-        self.assertEqual(title, "x" * 79 + "…")
+        self.assertEqual(title, "x" * 79 + "\u2026")
 
 
 class PageTests(unittest.TestCase):
@@ -151,7 +151,7 @@ class PageTests(unittest.TestCase):
 
     def test_prompt_is_cut_to_500(self) -> None:
         page = render_session_page([prompt("y" * 900)], IDENTITY)
-        self.assertIn("1. " + "y" * 499 + "…\n", page)
+        self.assertIn("1. " + "y" * 499 + "\u2026\n", page)
 
     def test_subagent_prompts_are_not_listed(self) -> None:
         page = render_session_page([prompt("outer"), prompt("inner", subagent_id="agent-1")], IDENTITY)
