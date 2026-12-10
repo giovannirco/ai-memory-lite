@@ -10,7 +10,7 @@ from aiml import capture, gitrepo
 from aiml.config import Config
 from aiml.event import parse_ts, utc_now
 from aiml.redact import Redactor
-from aiml.storage import MemoryPaths, append_line, ensure_dir, read_json, update_json, write_atomic, write_json_atomic
+from aiml.storage import FILE_MODE, MemoryPaths, append_line, ensure_dir, read_json, update_json, write_json_atomic
 
 COVERAGE_WINDOW_DAYS = 7
 COVERAGE_SETTLE_MINUTES = 10
@@ -107,28 +107,46 @@ def mark_errors_seen(paths: MemoryPaths) -> None:
         return
 
 
+def _skipped_lines(paths: MemoryPaths) -> List[bytes]:
+    try:
+        return _skipped_file(paths).read_bytes().split(b"\n")
+    except FileNotFoundError:
+        return []
+
+
 def is_skipped_session(paths: MemoryPaths, session_id: str) -> bool:
     try:
-        text = _skipped_file(paths).read_text(encoding="utf-8")
-    except (OSError, ValueError):
+        lines = _skipped_lines(paths)
+    except OSError as error:
+        log_error(paths, "hook:skipped-sessions", error)
         return False
-    return session_id in text.splitlines()
+    return session_id.encode("utf-8") in lines
 
 
 def record_skipped_session(paths: MemoryPaths, session_id: str) -> None:
-    skipped = _skipped_file(paths)
     try:
         ensure_dir(paths.state_dir())
         try:
-            skipped.read_text(encoding="utf-8")
+            data = _skipped_file(paths).read_bytes()
         except FileNotFoundError:
-            pass
-        except (OSError, ValueError):
-            write_atomic(skipped, session_id + "\n")
+            data = b""
+        entry = session_id.encode("utf-8")
+        if entry in data.split(b"\n"):
             return
-        append_line(skipped, session_id)
+        separator = b"\n" if data and not data.endswith(b"\n") else b""
+        _append_bytes(_skipped_file(paths), separator + entry + b"\n")
     except (OSError, ValueError):
         return
+
+
+def _append_bytes(path: Path, data: bytes) -> None:
+    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, FILE_MODE)
+    try:
+        written = os.write(fd, data)
+    finally:
+        os.close(fd)
+    if written != len(data):
+        raise OSError(f"short write to {path}: {written} of {len(data)} bytes")
 
 
 def _encode_project_folder(path: Path) -> str:

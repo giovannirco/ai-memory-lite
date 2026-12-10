@@ -78,11 +78,11 @@ class ErrorLogTests(MemoryCase):
         health.mark_errors_seen(self.paths)
         self.assertEqual(health.read_new_errors(self.paths), 0)
 
-    def test_record_skipped_replaces_a_damaged_list(self) -> None:
+    def test_record_skipped_appends_to_a_damaged_list(self) -> None:
         skipped = self.paths.state_dir() / "skipped-sessions.txt"
         skipped.write_bytes(b"\xff\xfe\n")
         health.record_skipped_session(self.paths, "s-1")
-        self.assertEqual(skipped.read_text(encoding="utf-8"), "s-1\n")
+        self.assertEqual(skipped.read_bytes(), b"\xff\xfe\ns-1\n")
 
     def test_is_skipped_session_reads_the_recorded_ids(self) -> None:
         self.assertFalse(health.is_skipped_session(self.paths, "s-1"))
@@ -91,12 +91,32 @@ class ErrorLogTests(MemoryCase):
         self.assertFalse(health.is_skipped_session(self.paths, "s-2"))
         self.assertFalse(health.is_skipped_session(self.paths, "s"))
 
-    def test_is_skipped_session_does_not_raise_on_a_damaged_list(self) -> None:
+    def test_is_skipped_session_reads_ids_around_a_damaged_line(self) -> None:
         skipped = self.paths.state_dir() / "skipped-sessions.txt"
         skipped.write_bytes(b"\xff\xfe\ns-1\n")
+        self.assertTrue(health.is_skipped_session(self.paths, "s-1"))
+        health.record_skipped_session(self.paths, "s-0")
+        with skipped.open("ab") as handle:
+            handle.write(b"\xffjunk\n")
+        self.assertTrue(health.is_skipped_session(self.paths, "s-0"))
+        self.assertFalse(health.is_skipped_session(self.paths, "junk"))
+
+    def test_recording_after_damage_keeps_the_earlier_ids(self) -> None:
+        skipped = self.paths.state_dir() / "skipped-sessions.txt"
+        health.record_skipped_session(self.paths, "ex-1")
+        with skipped.open("ab") as handle:
+            handle.write(b"\xff")
+        health.record_skipped_session(self.paths, "ex-2")
+        health.record_skipped_session(self.paths, "ex-1")
+        self.assertEqual(skipped.read_bytes(), b"ex-1\n\xff\nex-2\n")
+        self.assertTrue(health.is_skipped_session(self.paths, "ex-1"))
+        self.assertTrue(health.is_skipped_session(self.paths, "ex-2"))
+
+    def test_unreadable_skipped_list_is_logged_and_never_raises(self) -> None:
+        (self.paths.state_dir() / "skipped-sessions.txt").mkdir()
         self.assertFalse(health.is_skipped_session(self.paths, "s-1"))
-        skipped.unlink()
-        skipped.mkdir()
+        self.assertEqual(health.read_new_errors(self.paths), 1)
+        health.record_skipped_session(self.paths, "s-1")
         self.assertFalse(health.is_skipped_session(self.paths, "s-1"))
 
 

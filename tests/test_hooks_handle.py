@@ -13,6 +13,7 @@ from aiml.event import EventKind, parse_ts
 from aiml.handoff import Handoff, HandoffError, list_open, write_open
 from aiml.hooks import HookResult, handle_event
 from aiml.storage import ensure_memory_root, update_json
+from tests import support
 from tests.builders import SID, MemoryCase, ev
 
 PAGE = "projects/api/sessions/2026-12-10-sess-000.md"
@@ -279,6 +280,7 @@ class HandleEventTests(MemoryCase):
                 result = self.send(EventKind.SESSION_START, session_id=session_id, source="startup")
             self.assertIn("Session focused on: fix the login timeout", result.inject)
             self.assertEqual(len(capture.read_events(self.paths, "api", session_id)), 1)
+        self.assertIn(" hook:prune PermissionError: denied", self.paths.errors_log().read_text(encoding="utf-8"))
 
     def test_prune_never_removes_the_current_session(self) -> None:
         self.config = self.make_config(raw_retention_days=30)
@@ -313,3 +315,29 @@ class HandleEventTests(MemoryCase):
         self.assertEqual((state["project_key"], state["repo_root"]), ("web", str(web)))
         self.assertEqual(len(capture.read_events(self.paths, "web", SID)), 1)
         self.assertFalse(self.paths.raw_file("api", SID).exists())
+
+    def test_moving_into_an_excluded_repo_captures_nothing_there(self) -> None:
+        private = self.make_repo("private", {"capture": False})
+        write_open(self.paths, waiting())
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="before")
+        for kind, fields in ((EventKind.SESSION_START, {"source": "resume"}),
+                             (EventKind.USER_PROMPT, {"text": "private prompt"}),
+                             (EventKind.TOOL_RESULT, {"tool": "Read", "tool_ok": True}),
+                             (EventKind.ASSISTANT_TEXT, {"text": "private reply"}),
+                             (EventKind.SESSION_END, {})):
+            self.assertEqual(self.send(kind, "2026-12-10T14:02:00Z", cwd=private, **fields), HookResult())
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:03:00Z", text="after")
+        self.send(EventKind.ASSISTANT_TEXT, "2026-12-10T14:04:00Z", text="Done.")
+        self.assertEqual([event.text for event in self.events()], ["before", "after", "Done."])
+        self.assertNotIn("private", self.page())
+        self.assertEqual(capture.list_project_keys(self.paths), ["api"])
+        self.assertEqual([handoff.id for handoff in list_open(self.paths, "api")], ["auto-earlier", "auto-sess-0001"])
+
+    def test_excluded_repo_nested_in_a_captured_one_captures_nothing(self) -> None:
+        nested = support.make_git_repo(self.repo / "vendor" / "inner")
+        (nested / ".ai-memory-lite.json").write_text(json.dumps({"capture": False}), encoding="utf-8")
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="outer")
+        self.assertEqual(self.send(EventKind.USER_PROMPT, "2026-12-10T14:02:00Z", cwd=nested, text="inner"),
+                         HookResult())
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:03:00Z", cwd=self.repo / "vendor", text="vendor")
+        self.assertEqual([event.text for event in self.events()], ["outer", "vendor"])

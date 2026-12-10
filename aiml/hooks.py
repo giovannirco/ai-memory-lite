@@ -14,7 +14,7 @@ from aiml.config import Config
 from aiml.event import Event, EventKind, parse_ts
 from aiml.frontmatter import render_frontmatter
 from aiml.handoff import Handoff, HandoffError, build_auto_handoff, claim, select_for_session, write_open
-from aiml.identity import ProjectIdentity, resolve_project
+from aiml.identity import ProjectIdentity, find_repo_root, read_marker, resolve_project
 from aiml.recap import compose_recap
 from aiml.redact import Redactor
 from aiml.session_page import render_session_page, session_page_path
@@ -51,6 +51,8 @@ def handle_event(event: Event, config: Config) -> HookResult:
         state = _start_session_state(paths, state_file, identity, event)
         identity = _stored_identity(state, identity)
     else:
+        if _excluded_by_marker(Path(event.cwd)):
+            return HookResult()
         identity = _stored_identity(state, None)
     ignored = event.kind is EventKind.TOOL_RESULT and capture.is_path_ignored(identity, event.file_path)
     now = parse_ts(event.ts)
@@ -108,6 +110,11 @@ def _commit_capture(event: Event, key: str, state_file: Path, config: Config, pa
     if result.skipped_files:
         health.log_error(paths, "commit", RuntimeError("left out by the redaction scan: "
                                                        + ", ".join(result.skipped_files)))
+
+
+def _excluded_by_marker(cwd: Path) -> bool:
+    marker = read_marker(find_repo_root(cwd) or cwd.resolve())
+    return marker is not None and marker.capture is False
 
 
 def _inside_capture_root(identity: ProjectIdentity, cwd: Path, config: Config) -> bool:
