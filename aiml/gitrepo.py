@@ -8,10 +8,10 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from aiml.redact import Redactor
-from aiml.storage import FILE_MODE, ensure_dir
+from aiml.storage import FILE_MODE, TEMP_FILE_PREFIX, ensure_dir
 
 GIT_TIMEOUT_SECONDS = 1.5
 TERMINATE_GRACE_SECONDS = 0.5
@@ -20,13 +20,16 @@ COMMIT_USER_EMAIL = "ai-memory-lite@localhost"
 
 _REMOTE_SECTION = re.compile(r'(?im)^[ \t]*\[[ \t]*remote[ \t]+"')
 _GITDIR_LINE = re.compile(r"(?m)^gitdir:[ \t]*(.+?)[ \t]*$")
-_REDIRECTING_ENV = (
+_CLEARED_ENV = (
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_COMMON_DIR",
     "GIT_NAMESPACE",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
 )
 
 
@@ -55,7 +58,7 @@ def _run_git(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = 
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_LITERAL_PATHSPECS"] = "1"
-    for name in _REDIRECTING_ENV:
+    for name in _CLEARED_ENV:
         env.pop(name, None)
     if timeout <= 0:
         raise _GitTimeout("no time left for git " + args[0])
@@ -144,24 +147,28 @@ def _relative_specs(repo_root: Path, pathspecs: Sequence[Path]) -> List[str]:
     return specs
 
 
-def _status(repo_root: Path, specs: Sequence[str], timeout: float) -> List[str]:
+def _status_codes(repo_root: Path, specs: Sequence[str], timeout: float) -> Dict[str, str]:
     if not specs:
-        return []
+        return {}
     output = _run_git(repo_root, ["status", "--porcelain", "-z", "--untracked-files=all", "--", *specs], timeout)
     fields = output.split("\0")
-    paths: Set[str] = set()
+    codes: Dict[str, str] = {}
     index = 0
     while index < len(fields):
         entry = fields[index]
         index += 1
         if len(entry) < 4:
             continue
-        paths.add(entry[3:])
+        codes[entry[3:]] = entry[:2]
         if "R" in entry[:2] or "C" in entry[:2]:
             if index < len(fields) and fields[index]:
-                paths.add(fields[index])
+                codes.setdefault(fields[index], "D" if "R" in entry[:2] else entry[:2])
             index += 1
-    return sorted(paths)
+    return codes
+
+
+def _status(repo_root: Path, specs: Sequence[str], timeout: float) -> List[str]:
+    return sorted(_status_codes(repo_root, specs, timeout))
 
 
 def dirty_paths(repo_root: Path, pathspecs: Sequence[Path]) -> List[Path]:
@@ -174,11 +181,13 @@ _SKIP = "skip"
 _LEAVE_OUT = "leave-out"
 
 
-def _scan(path: Path, redactor: Redactor) -> str:
+def _scan(path: Path, code: str, redactor: Redactor) -> str:
+    if path.name.startswith(TEMP_FILE_PREFIX):
+        return _LEAVE_OUT
     try:
         mode = os.lstat(path).st_mode
     except FileNotFoundError:
-        return _COMMIT
+        return _COMMIT if "D" in code else _LEAVE_OUT
     except OSError:
         return _SKIP
     if not stat.S_ISREG(mode):
@@ -226,13 +235,13 @@ def commit_paths(
         except OSError as err:
             raise GitError("cannot take commit lock " + str(lock_file) + ": " + str(err)) from err
         try:
-            dirty = _status(root, _relative_specs(root, pathspecs), deadline - time.monotonic())
+            codes = _status_codes(root, _relative_specs(root, pathspecs), deadline - time.monotonic())
             files: List[str] = []
             skipped_list: List[str] = []
-            for rel in dirty:
+            for rel in sorted(codes):
                 if time.monotonic() >= deadline:
                     return CommitResult(False, "timeout")
-                verdict = _scan(root / rel, redactor)
+                verdict = _scan(root / rel, codes[rel], redactor)
                 if verdict == _COMMIT:
                     files.append(rel)
                 elif verdict == _SKIP:

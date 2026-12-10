@@ -7,9 +7,11 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Callable, List
+from unittest import mock
 
 from aiml.storage import (
     ConfinementError,
+    TEMP_FILE_PREFIX,
     MemoryPaths,
     append_line,
     confine,
@@ -195,6 +197,13 @@ class WriteTests(unittest.TestCase):
             write_atomic(target, "bad \ud83d surrogate")
         self.assertEqual(target.read_text(encoding="utf-8"), "kept")
         self.assertEqual([p.name for p in target.parent.iterdir()], ["page.md"])
+
+    def test_write_atomic_names_its_temporary_file_with_the_shared_prefix(self) -> None:
+        self.assertEqual(TEMP_FILE_PREFIX, ".aiml-tmp.")
+        target = self.tmp / "pages" / "page.md"
+        with mock.patch("aiml.storage.os.replace", wraps=os.replace) as replace:
+            write_atomic(target, "text")
+        self.assertTrue(Path(replace.call_args[0][0]).name.startswith(TEMP_FILE_PREFIX))
 
     def test_append_line_appends_one_line_with_private_mode(self) -> None:
         previous = os.umask(0o022)

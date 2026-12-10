@@ -21,7 +21,7 @@ from aiml.gitrepo import (
     init_repo,
 )
 from aiml.redact import Redactor
-from aiml.storage import MemoryPaths, ensure_memory_root, write_atomic
+from aiml.storage import TEMP_FILE_PREFIX, MemoryPaths, ensure_memory_root, write_atomic
 from tests.support import git_log, isolate_environment, make_git_repo, make_memory_root
 
 TOKEN = "ghp_FAKEfakeFAKEfakeFAKEfake012345678"
@@ -460,19 +460,60 @@ class CommitPathsTests(unittest.TestCase):
         for name in ("a.md", "b.md", "c.md"):
             write_atomic(self.sessions / name, "clean")
         scanned: List[str] = []
+        real_monotonic = time.monotonic
+        skew = [0.0]
 
-        class SlowRedactor(Redactor):
+        class ClockJumpingRedactor(Redactor):
             def find(self, text: str) -> list:
                 scanned.append(text)
-                time.sleep(0.6)
+                skew[0] = 3600.0
                 return []
 
         before = self.head()
-        result = self.commit(redactor=SlowRedactor(), timeout=0.5)
+        with mock.patch.object(time, "monotonic", lambda: real_monotonic() + skew[0]):
+            result = self.commit(redactor=ClockJumpingRedactor(), timeout=30.0)
         self.assertEqual(result, CommitResult(committed=False, reason="timeout", skipped_files=()))
         self.assertEqual(len(scanned), 1)
         self.assertEqual(git(self.repo, "diff", "--cached", "--name-only").strip(), "")
         self.assertEqual(self.head(), before)
+
+    def test_an_untracked_file_that_vanishes_before_its_lstat_is_left_out(self) -> None:
+        for name in ("a.md", "b.md", "c.md"):
+            write_atomic(self.sessions / name, "clean " + name)
+        victim = self.sessions / "b.md"
+
+        class RemovingRedactor(Redactor):
+            def find(self, text: str) -> list:
+                if victim.exists():
+                    victim.unlink()
+                return []
+
+        result = self.commit(redactor=RemovingRedactor())
+        self.assertEqual(result, CommitResult(committed=True, reason="committed", skipped_files=()))
+        self.assertEqual(committed_files(self.repo),
+                         ["projects/acme-api/sessions/a.md", "projects/acme-api/sessions/c.md"])
+
+    def test_temporary_files_of_write_atomic_are_left_out(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        leftover = self.sessions / (TEMP_FILE_PREFIX + "x1y2z3")
+        leftover.write_text("half written " + TOKEN, encoding="utf-8")
+        result = self.commit()
+        self.assertEqual(result, CommitResult(committed=True, reason="committed", skipped_files=()))
+        self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/a.md"])
+        self.assertIn("?? projects/acme-api/sessions/" + TEMP_FILE_PREFIX + "x1y2z3",
+                      git(self.repo, "status", "--porcelain", "--untracked-files=all"))
+
+    def test_inherited_pathspec_settings_do_not_break_git(self) -> None:
+        for index, name in enumerate(("GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS")):
+            with self.subTest(name=name):
+                page = self.sessions / ("page-" + str(index) + ".md")
+                write_atomic(page, "v1")
+                os.environ[name] = "1"
+                try:
+                    self.assertEqual(dirty_paths(self.repo, [self.sessions]), [page])
+                    self.assertTrue(self.commit().committed)
+                finally:
+                    del os.environ[name]
 
     def test_an_inherited_git_environment_does_not_redirect_git(self) -> None:
         other = make_git_repo(self.tmp / "other")

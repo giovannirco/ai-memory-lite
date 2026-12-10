@@ -10,6 +10,7 @@ from typing import Any, Dict
 
 DIR_MODE = 0o700
 FILE_MODE = 0o600
+TEMP_FILE_PREFIX = ".aiml-tmp."
 
 _GITIGNORE_LINE = "local/"
 
@@ -111,7 +112,7 @@ def _fsync_directory(directory: Path) -> None:
 def write_atomic(path: Path, text: str) -> None:
     parent = path.parent
     ensure_dir(parent)
-    fd, temporary = tempfile.mkstemp(dir=str(parent), prefix=".aiml-tmp.")
+    fd, temporary = tempfile.mkstemp(dir=str(parent), prefix=TEMP_FILE_PREFIX)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(text.encode("utf-8"))
