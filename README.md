@@ -166,8 +166,11 @@ cannot run them: its shell has no terminal, and the installed permission rules
 deny the commands. An approved rule, slot or pinned page appears in the brief
 of the next session.
 
-If the queue keeps growing, the agent is not acting on the request. Run the
-skill yourself with `/memory-distill`, and see `docs/acceptance/05-distill.md`.
+If `distill_queue` in `aiml status` keeps growing, the agent is not acting on
+the request. Run the skill yourself with `/memory-distill` in a session of any
+project; the queue covers all projects. A run that stops midway hands its
+sessions back after 30 minutes. The run's last lines name any session it could
+not process.
 
 ## The per-repository marker
 
