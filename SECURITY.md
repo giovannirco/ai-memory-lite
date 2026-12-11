@@ -310,7 +310,7 @@ Protected pages and the approval gate:
   example because escaping changed it) and tells the human to reject it.
 - Hidden characters never become part of a proposal. The redactor first removes, silently: C0 controls
   other than tab, newline and carriage return (BEL and ESC included, together with the terminal escape
-  sequences they start), DEL and the C1 controls, the soft hyphen U+00AD, U+061C, U+200B to U+200F
+  sequences they belong to), DEL and the C1 controls, the soft hyphen U+00AD, U+061C, U+200B to U+200F
   (zero-width characters and direction marks), U+202A to U+202E and U+2066 to U+2069 (bidirectional
   controls), U+2060 to U+2064 (word joiner and invisible operators), the byte order mark U+FEFF and lone
   surrogates. Line breaks are then normalised: CRLF, CR, U+2028 and U+2029 become a newline in the body
