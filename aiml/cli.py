@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from aiml import gitrepo, health
 from aiml.adapters.base import ForeignHooksError, InstallChange, InstallError, apply_changes, get_adapter
+from aiml.adapters.claude_code import is_memory_hook_command
 from aiml.brief import wrap_untrusted
 from aiml.config import Config, ConfigError, load_config
 from aiml.event import SESSION_ID_PATTERN, Event, utc_now
@@ -29,7 +30,8 @@ _DEFAULT_SESSION = "manual"
 _NEEDS_TERMINAL = "install and uninstall need a terminal"
 _CONFIRM_PROMPT = "Apply these changes? [y/N] "
 _LOCAL_SETTINGS_NAME = "settings.local.json"
-_MEMORY_HOOK_MARKERS = ("aiml.py", "ai-memory hook")
+_HANDOFF_MAX_BYTES = 65536
+_HANDOFF_SUFFIX = ".md"
 
 
 class _Deadline(BaseException):
@@ -150,7 +152,7 @@ def _memory_hook_count(data: Dict[str, Any]) -> int:
             inner = group.get("hooks") if isinstance(group, dict) else None
             for entry in inner if isinstance(inner, list) else []:
                 command = entry.get("command") if isinstance(entry, dict) else None
-                if isinstance(command, str) and any(marker in command for marker in _MEMORY_HOOK_MARKERS):
+                if isinstance(command, str) and is_memory_hook_command(command):
                     count += 1
     return count
 
@@ -249,26 +251,42 @@ def _commit_handoffs(config: Config, paths: MemoryPaths, key: str, action: str, 
 
 
 def _handoff_text(file: Optional[str]) -> str:
-    if file is None:
-        return sys.stdin.read()
+    source = "standard input" if file is None else file
     try:
-        return Path(file).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as error:
-        raise _UserError(f"cannot read {file}: {error}") from error
+        data = sys.stdin.buffer.read() if file is None else Path(file).read_bytes()
+    except OSError as error:
+        raise _UserError(f"cannot read {source}: {error}") from error
+    if len(data) > _HANDOFF_MAX_BYTES:
+        raise _UserError(f"handoff text from {source} is over {_HANDOFF_MAX_BYTES} bytes")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise _UserError(f"handoff text from {source} is not UTF-8") from error
+
+
+def _refuse_existing(paths: MemoryPaths, key: str, handoff_id: str) -> None:
+    name = handoff_id + _HANDOFF_SUFFIX
+    for folder in (paths.handoffs_open_dir(key), paths.handoffs_claimed_dir(key)):
+        if os.path.lexists(folder / name):
+            raise _UserError(f"a handoff named {handoff_id} already exists; try again in a second")
 
 
 def _run_handoff(config: Config, parsed: argparse.Namespace) -> int:
     paths = MemoryPaths(config.memory_root)
     key = _project_key(parsed.project)
     if parsed.action == "list":
+        lines = []
         for handoff in list_open(paths, key):
             first = handoff.summary.splitlines()[0] if handoff.summary else ""
-            sys.stdout.write(f"{handoff.id}\t{handoff.kind}\t{handoff.updated}\t{first}\n")
+            lines.append(f"{handoff.id}\t{handoff.kind}\t{handoff.updated}\t{first}")
+        if lines:
+            sys.stdout.write(wrap_untrusted("\n".join(lines)) + "\n")
         return 0
     if parsed.action == "create":
         session_id = _session_id(parsed.session)
         redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
         handoff = build_manual_handoff(_handoff_text(parsed.file), key, session_id, _AGENT, utc_now(), redactor)
+        _refuse_existing(paths, key, handoff.id)
         ensure_memory_root(paths)
         write_open(paths, handoff)
         _commit_handoffs(config, paths, key, "create", handoff.id)
@@ -290,7 +308,7 @@ def _run_handoff(config: Config, parsed: argparse.Namespace) -> int:
 
 def _print_changes(changes: Sequence[InstallChange]) -> None:
     for change in changes:
-        sys.stdout.write(f"{change.description} ({change.path})\n")
+        sys.stdout.write(change.description + "\n")
         if change.path.name != "settings.json":
             continue
         diff = difflib.unified_diff((change.old_text or "").splitlines(), (change.new_text or "").splitlines(),
