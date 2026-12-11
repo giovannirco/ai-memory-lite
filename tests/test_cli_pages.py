@@ -561,6 +561,31 @@ class PendingCommandTests(unittest.TestCase):
                 self.assertTrue(err.startswith("aiml: "))
         self.assertTrue(self.pending.exists())
 
+    def test_a_terminal_on_stdin_alone_is_refused(self) -> None:
+        for action in ("approve", "reject"):
+            with self.subTest(action=action):
+                code, out, err = run_main("pending", action, "--all", "--project", "shop-api", stdin="y\n", tty=True)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("interactive terminal", err)
+                self.assertFalse(self.target.exists())
+                self.assertTrue(self.pending.exists())
+
+    def test_approve_of_a_write_and_a_delete_commits_one_batch(self) -> None:
+        pinned = self.fx.put("decisions/core.md", PINNED_TEXT)
+        self.fx.commit("decisions/core.md")
+        self.assertEqual(run_main("page", "delete", "decisions/core.md", "--project", "shop-api")[0], 2)
+        before = len(support.git_log(self.fx.root))
+        code, out, _ = self._as_terminal("pending", "approve", "--all", "--project", "shop-api", answer="y\n")
+        self.assertEqual(code, 0)
+        self.assertIn("Approve 2 proposal(s)? [y/N] ", out)
+        self.assertTrue(out.endswith("approved 2\n"))
+        self.assertFalse(pinned.exists())
+        self.assertEqual(self.target.read_text(encoding="utf-8"), RULE_TEXT)
+        self.assertEqual(list((self.fx.project_dir() / "_pending").glob("*.md")), [])
+        self.assertEqual(self.fx.dirty(), [])
+        self.assertEqual(self.fx.last_subject(), "pending(shop-api): approve 2")
+        self.assertEqual(len(support.git_log(self.fx.root)), before + 1)
+
     def test_a_proposal_changed_at_the_prompt_is_refused_without_echoing_it(self) -> None:
         def swap(prompt: str) -> str:
             self.pending.write_text("---\nquokka: 1\nquokka: 2\n---\n\nhidden\n", encoding="utf-8")
