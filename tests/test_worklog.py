@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -462,3 +462,96 @@ class WriteTaskTests(WorklogCase):
         self.assertEqual(self.write(), self.day_folder / "fix-login.md")
         self.assertEqual(outside.read_text(encoding="utf-8"), "---\nproject: api\nsessions: [s1]\n---\n\n# Elsewhere\n")
         self.assertTrue((self.day_folder / "aaa.md").is_symlink())
+
+
+EXPECTED = (
+    "ai-memory-lite: this session has 8 new events and its work log task file is out of date. "
+    'Run the memory-worklog skill now in the background with arguments "--project api --session s1", '
+    "then continue or finish as you were."
+)
+
+
+def tools(count: int, **fields: object) -> list:
+    return [make_event(EventKind.TOOL_RESULT, "2026-03-10T14:00:00Z", tool="Bash", tool_ok=True, text="ok", **fields)
+            for _ in range(count)]
+
+
+def reply(**fields: object) -> list:
+    return [make_event(EventKind.ASSISTANT_TEXT, "2026-03-10T14:07:00Z", text="Done.", **fields)]
+
+
+class StopCheckTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = make_worklog_config(Path("/nonexistent"))
+        self.now = datetime(2026, 3, 10, 14, 7, 0, tzinfo=timezone.utc)
+
+    def check(self, events: list, state: object = None, now: object = None, config: object = None) -> object:
+        return worklog.stop_check(state or {}, events, config or self.config, now or self.now, "api", "s1")
+
+    def test_fires_at_threshold_with_exact_text(self) -> None:
+        self.assertEqual(self.check(tools(7) + reply()), EXPECTED)
+
+    def test_does_not_fire_below_threshold(self) -> None:
+        self.assertIsNone(self.check(tools(6) + reply()))
+
+    def test_subagent_and_housekeeping_events_do_not_count(self) -> None:
+        noise = tools(5, subagent_id="a1") + reply(stop_hook_active=True)
+        self.assertIsNone(self.check(tools(6) + noise + reply()))
+        self.assertEqual(self.check(tools(7) + noise + reply()), EXPECTED)
+
+    def test_session_markers_do_not_count(self) -> None:
+        markers = [make_event(EventKind.SESSION_START, "2026-03-10T13:59:00Z", source="startup"),
+                   make_event(EventKind.PRE_COMPACT, "2026-03-10T14:01:00Z", source="auto")]
+        self.assertIsNone(self.check(markers + tools(6) + reply()))
+
+    def test_does_not_fire_when_stop_hook_active(self) -> None:
+        self.assertIsNone(self.check(tools(20) + reply(stop_hook_active=True)))
+
+    def test_does_not_fire_twice_inside_interval(self) -> None:
+        state = {"last_stop_block_ts": "2026-03-10T14:00:00Z"}
+        inside = datetime(2026, 3, 10, 14, 19, 59, tzinfo=timezone.utc)
+        after = datetime(2026, 3, 10, 14, 20, 0, tzinfo=timezone.utc)
+        self.assertIsNone(self.check(tools(7) + reply(), state=state, now=inside))
+        self.assertEqual(self.check(tools(7) + reply(), state=state, now=after), EXPECTED)
+
+    def test_counts_only_events_after_stored_count(self) -> None:
+        state = {"worklog_events_seen": 10}
+        self.assertIsNone(self.check(tools(10) + tools(6) + reply(), state=state))
+        self.assertEqual(self.check(tools(10) + tools(7) + reply(), state=state), EXPECTED)
+
+    def test_thresholds_come_from_config(self) -> None:
+        config = make_worklog_config(Path("/nonexistent"), worklog_min_new_events=2, worklog_interval_minutes=1)
+        state = {"last_stop_block_ts": "2026-03-10T14:06:00Z"}
+        self.assertEqual(self.check(tools(1) + reply(), state=state, config=config),
+                         EXPECTED.replace("has 8 new", "has 2 new"))
+
+    def test_unconfigured_never_fires(self) -> None:
+        config = make_worklog_config(Path("/nonexistent"), worklog_root=None)
+        self.assertIsNone(self.check(tools(20) + reply(), config=config))
+
+    def test_malformed_last_block_ts_counts_as_absent(self) -> None:
+        for value in ("yesterday", "2026-03-10 14:00:00", 1700000000, ["2026-03-10T14:00:00Z"]):
+            with self.subTest(value=value):
+                self.assertEqual(self.check(tools(7) + reply(), state={"last_stop_block_ts": value}), EXPECTED)
+
+    def test_invalid_events_seen_counts_as_zero(self) -> None:
+        for value in ("10", -1, 9, True, 2.0):
+            with self.subTest(value=value):
+                self.assertEqual(self.check(tools(7) + reply(), state={"worklog_events_seen": value}), EXPECTED)
+
+
+class SubagentEditTests(WorklogCase):
+    def test_subagent_edits_reach_the_day_file_but_are_not_activity(self) -> None:
+        edits = [make_event(EventKind.TOOL_RESULT, "2026-03-10T14:05:00Z", tool="Edit", tool_ok=True,
+                            file_path="/w/api/src/sub_%d.py" % index, text="ok", subagent_id="a1")
+                 for index in range(20)]
+        events = ([make_event(EventKind.USER_PROMPT, "2026-03-10T14:03:22Z", text="Fix the login timeout")]
+                  + edits + reply())
+        add_events(self.paths, "api", events)
+        written = worklog.write_day_file(self.paths, self.config, date(2026, 3, 10))
+        text = written.read_text(encoding="utf-8")
+        self.assertIn("  - src/sub_0.py\n", text)
+        self.assertIn("  - src/sub_19.py\n", text)
+        now = datetime(2026, 3, 10, 14, 7, 0, tzinfo=timezone.utc)
+        self.assertIsNone(worklog.stop_check({}, events, self.config, now, "api", "s1"))
+        self.assertEqual(worklog.stop_check({}, events + tools(5) + reply(), self.config, now, "api", "s1"), EXPECTED)

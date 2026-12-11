@@ -7,7 +7,7 @@ import re
 import stat
 import unicodedata
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path, PurePath
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
@@ -177,6 +177,31 @@ def write_task(paths: MemoryPaths, config: Config, project_key: str, session_id:
     update_json(state_file, {"worklog_task": f"{day_link}/{name}", "worklog_events_seen": seen,
                              "worklog_context_events": None})
     return day_dir(config.worklog_root, target_day) / name
+
+
+def stop_check(state: Dict[str, Any], events: Sequence[Event], config: Config, now: datetime, project_key: str,
+               session_id: str) -> Optional[str]:
+    if config.worklog_root is None or not events or events[-1].stop_hook_active:
+        return None
+    last_block = _last_block(state.get("last_stop_block_ts"))
+    if last_block is not None and now - last_block < timedelta(minutes=config.worklog_interval_minutes):
+        return None
+    seen = _seen_count(state.get("worklog_events_seen"), len(events))
+    count = sum(1 for event in events[seen:] if _is_activity(event))
+    if count < config.worklog_min_new_events:
+        return None
+    return (
+        f"ai-memory-lite: this session has {count} new events and its work log task file is out of date. "
+        f'Run the memory-worklog skill now in the background with arguments "--project {project_key} '
+        f'--session {session_id}", then continue or finish as you were.'
+    )
+
+
+def _last_block(value: Any) -> Optional[datetime]:
+    try:
+        return parse_ts(value)
+    except ValueError:
+        return None
 
 
 def _validate_ids(project_key: str, session_id: str) -> None:
