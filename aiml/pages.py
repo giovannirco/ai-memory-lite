@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import os
 import re
+import stat
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from aiml.event import SESSION_ID_PATTERN, parse_ts
 from aiml.frontmatter import FrontmatterError, parse_frontmatter, render_frontmatter
@@ -48,6 +50,10 @@ _ALLOWED_CONTROLS = ("\t", "\n")
 _HIDDEN_CATEGORIES = ("Cc", "Cf", "Zl", "Zp")
 _LINE_BREAKS = ("\r\n", "\r", "\u2028", "\u2029")
 _RESERVED_PROJECT_KEYS = PROTECTED_FOLDERS + (_PENDING_FOLDER,)
+_REGULAR_FILE_MODES = ("100644", "100755")
+_SHA1_HEX_LENGTH = 40
+_SHA256_HEX_LENGTH = 64
+_READ_CHUNK_BYTES = 65536
 
 
 class PageError(Exception):
@@ -161,7 +167,7 @@ class WriteOutcome:
 
 
 def _readable_project(paths: MemoryPaths, project_key: str) -> Optional[Path]:
-    if project_key in _RESERVED_PROJECT_KEYS:
+    if project_key.casefold() in _RESERVED_PROJECT_KEYS:
         raise PageError(f"invalid project key: {project_key}")
     try:
         if (paths.projects_dir() / project_key).is_symlink():
@@ -301,14 +307,7 @@ def list_pages(paths: MemoryPaths, project_key: str, include_sessions: bool = Tr
     for folder in KIND_BY_FOLDER:
         if folder == "sessions" and not include_sessions:
             continue
-        directory = project / folder
-        if directory.is_symlink() or not directory.is_dir():
-            continue
-        try:
-            names = sorted(entry.name for entry in directory.iterdir())
-        except OSError:
-            continue
-        for name in names:
+        for name in _folder_names(project, folder):
             page = _listed_page(project, folder, name)
             if page is not None:
                 found.append(page)
@@ -327,111 +326,167 @@ def _listed_page(project: Path, folder: str, name: str) -> Optional[Page]:
         return None
 
 
-def _resolved_set(dirty: Sequence[Path]) -> Set[Path]:
-    return {Path(entry).resolve() for entry in dirty}
-
-
-def _is_dirty(target: Path, dirty: Set[Path]) -> bool:
-    return target.resolve() in dirty
-
-
-def brief_pages(paths: MemoryPaths, project_key: str, now: datetime, dirty: Sequence[Path] = ()) -> List[Page]:
-    project = _readable_project(paths, project_key)
-    if project is None:
+def _folder_names(project: Path, folder: str) -> List[str]:
+    directory = project / folder
+    if directory.is_symlink() or not directory.is_dir():
         return []
-    dirty_set = _resolved_set(dirty)
-    kept = [page for page in list_pages(paths, project_key, include_sessions=False)
-            if not is_expired(page, now) and not _is_dirty(project / page.path, dirty_set)]
+    try:
+        return sorted(entry.name for entry in directory.iterdir())
+    except OSError:
+        return []
+
+
+def _read_regular(target: Path) -> bytes:
+    descriptor = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(f"not a regular file: {target.name}")
+        chunks: List[bytes] = []
+        while True:
+            chunk = os.read(descriptor, _READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+    return b"".join(chunks)
+
+
+def _read_listed(project: Path, path: str) -> Optional[bytes]:
+    folder, name = path.split("/", 1)
+    try:
+        return _read_regular(_guarded_file(project, folder, name))
+    except (PageError, OSError):
+        return None
+
+
+def _git_blob_id(data: bytes, id_length: int) -> Optional[str]:
+    content = b"blob %d\0" % len(data) + data
+    if id_length == _SHA1_HEX_LENGTH:
+        return hashlib.sha1(content).hexdigest()
+    if id_length == _SHA256_HEX_LENGTH:
+        return hashlib.sha256(content).hexdigest()
+    return None
+
+
+def _matches_head(path: str, data: Optional[bytes], committed: Mapping[str, Tuple[str, str]]) -> bool:
+    entry = committed.get(path)
+    if entry is None or data is None or entry[0] not in _REGULAR_FILE_MODES:
+        return False
+    return _git_blob_id(data, len(entry[1])) == entry[1]
+
+
+def _parsed_bytes(path: str, data: bytes) -> Optional[Page]:
+    try:
+        meta, body = parse_frontmatter(data.decode("utf-8"))
+    except (UnicodeDecodeError, FrontmatterError):
+        return None
+    return Page(path, meta, body)
+
+
+def _committed_page(project: Path, path: str, committed: Mapping[str, Tuple[str, str]]) -> Optional[Page]:
+    if path not in committed:
+        return None
+    data = _read_listed(project, path)
+    if data is None or not _matches_head(path, data, committed):
+        return None
+    return _parsed_bytes(path, data)
+
+
+def brief_pages(paths: MemoryPaths, project_key: str, now: datetime,
+                committed: Optional[Mapping[str, Tuple[str, str]]]) -> List[Page]:
+    project = _readable_project(paths, project_key)
+    if project is None or committed is None:
+        return []
+    kept: List[Page] = []
+    for folder in KIND_BY_FOLDER:
+        if folder == "sessions":
+            continue
+        for name in _folder_names(project, folder):
+            if _FILE_NAME_PATTERN.fullmatch(name) is None:
+                continue
+            page = _committed_page(project, f"{folder}/{name}", committed)
+            if page is not None and not is_expired(page, now):
+                kept.append(page)
+    kept.sort(key=lambda page: page.path)
     pinned = [page for page in kept if page.pinned()]
     rules = [page for page in kept if not page.pinned() and _top_folder(page.path) == "_rules"]
     slots = [page for page in kept if not page.pinned() and _top_folder(page.path) == "_slots"]
     return (pinned + rules + slots)[:BRIEF_MAX_PAGES]
 
 
-def _recent_candidates(project: Path) -> List[Tuple[int, str, Path]]:
-    found: List[Tuple[int, str, Path]] = []
+def _recent_candidates(project: Path) -> List[Tuple[int, str]]:
+    found: List[Tuple[int, str]] = []
     for folder in KIND_BY_FOLDER:
-        directory = project / folder
-        if directory.is_symlink() or not directory.is_dir():
-            continue
-        try:
-            names = sorted(entry.name for entry in directory.iterdir())
-        except OSError:
-            continue
-        for name in names:
+        for name in _folder_names(project, folder):
             if _FILE_NAME_PATTERN.fullmatch(name) is None:
                 continue
             try:
                 target = _guarded_file(project, folder, name)
                 if not target.is_file():
                     continue
-                found.append((target.stat().st_mtime_ns, f"{folder}/{name}", target))
+                found.append((target.stat().st_mtime_ns, f"{folder}/{name}"))
             except (PageError, OSError):
                 continue
     return sorted(found, key=lambda item: (-item[0], item[1]))
 
 
-def recent_pages(paths: MemoryPaths, project_key: str, limit: int = 10, dirty: Sequence[Path] = (),
-                 now: Optional[datetime] = None) -> List[Page]:
+def recent_pages(paths: MemoryPaths, project_key: str, committed: Optional[Mapping[str, Tuple[str, str]]],
+                 limit: int = 10, now: Optional[datetime] = None) -> List[Page]:
     project = _readable_project(paths, project_key)
-    if project is None:
+    if project is None or committed is None:
         return []
-    dirty_set = _resolved_set(dirty)
     kept: List[Page] = []
-    for _mtime, path, target in _recent_candidates(project):
+    for _mtime, path in _recent_candidates(project):
         if len(kept) >= limit:
             break
-        if _is_dirty(target, dirty_set):
-            continue
-        try:
-            page = _parse_file(path, target)
-        except (PageError, OSError):
-            continue
-        if now is not None and is_expired(page, now):
+        page = _committed_page(project, path, committed)
+        if page is None or (now is not None and is_expired(page, now)):
             continue
         kept.append(page)
     return kept
 
 
-def recent_titles(paths: MemoryPaths, project_key: str, limit: int = 10, dirty: Sequence[Path] = (),
-                  now: Optional[datetime] = None) -> List[str]:
-    return [page.title() for page in recent_pages(paths, project_key, limit, dirty, now)]
+def recent_titles(paths: MemoryPaths, project_key: str, committed: Optional[Mapping[str, Tuple[str, str]]],
+                  limit: int = 10, now: Optional[datetime] = None) -> List[str]:
+    return [page.title() for page in recent_pages(paths, project_key, committed, limit, now)]
 
 
-def _unapproved_entry(project: Path, parts: Tuple[str, ...]) -> bool:
-    if len(parts) == 1:
-        return parts[0] in PROTECTED_FOLDERS
-    if len(parts) != 2:
-        return False
-    folder, name = parts
-    if folder in PROTECTED_FOLDERS:
-        return name.endswith(".md")
-    if folder not in KIND_BY_FOLDER or folder == "sessions":
-        return False
-    page = _listed_page(project, folder, name)
-    return page is not None and page.pinned()
-
-
-def count_unapproved(paths: MemoryPaths, project_key: str, dirty: Sequence[Path]) -> int:
+def count_unapproved(paths: MemoryPaths, project_key: str,
+                     committed: Optional[Mapping[str, Tuple[str, str]]]) -> int:
     project = _readable_project(paths, project_key)
-    if project is None:
+    if project is None or committed is None:
         return 0
-    resolved_project = project.resolve()
-    entries: Set[Tuple[str, ...]] = set()
-    for entry in dirty:
-        try:
-            relative = Path(entry).relative_to(resolved_project)
-        except ValueError:
-            continue
-        entries.add(relative.parts)
-    return sum(1 for parts in entries if _unapproved_entry(project, parts))
+    unapproved: Set[str] = set()
+    for folder in PROTECTED_FOLDERS:
+        directory = project / folder
+        if directory.is_symlink() or (os.path.lexists(directory) and not directory.is_dir()):
+            unapproved.add(folder)
+        for name in _folder_names(project, folder):
+            path = f"{folder}/{name}"
+            if name.lower().endswith(".md") and not _matches_head(path, _read_listed(project, path), committed):
+                unapproved.add(path)
+    for folder in AGENT_WRITABLE_FOLDERS:
+        for name in _folder_names(project, folder):
+            path = f"{folder}/{name}"
+            if _FILE_NAME_PATTERN.fullmatch(name) is None:
+                continue
+            data = _read_listed(project, path)
+            page = _parsed_bytes(path, data) if data is not None else None
+            if page is not None and page.pinned() and not _matches_head(path, data, committed):
+                unapproved.add(path)
+    for path in committed:
+        if _top_folder(path) in PROTECTED_FOLDERS and "/" in path and path not in unapproved:
+            if not _matches_head(path, _read_listed(project, path), committed):
+                unapproved.add(path)
+    return len(unapproved)
 
 
 def write_page(paths: MemoryPaths, project_key: str, page: Page, redactor: Redactor, now: str) -> WriteOutcome:
     path = validate_page_path(page.path)
     target = _page_file(paths, project_key, path)
     on_disk = _existing_page(path, target)
-    scrubbed = _scrub_page(page, redactor)
+    scrubbed = _normalised_line_endings(_scrub_page(page, redactor))
     text, written_meta = _render_checked(path, scrubbed.meta, scrubbed.body)
     if is_protected(path, written_meta) or (on_disk is not None and on_disk.pinned()):
         proposal = propose(paths, project_key, path, "write", page, _PROTECTED_WRITE_REASON, None, redactor, now)
@@ -461,6 +516,10 @@ def delete_page(paths: MemoryPaths, project_key: str, path: str, redactor: Redac
 def propose(paths: MemoryPaths, project_key: str, target: str, action: str, page: Optional[Page],
             reason: str, session_id: Optional[str], redactor: Redactor, now: str) -> Proposal:
     validate_page_path(target)
+    try:
+        parse_ts(now)
+    except ValueError as error:
+        raise PageError(f"invalid timestamp: {now!r}") from error
     if action not in _PROPOSAL_ACTIONS:
         raise PageError(f"invalid proposal action: {action}")
     if action == "write" and (page is None or page.path != target):

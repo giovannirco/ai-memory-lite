@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Tuple
 
 from aiml import gitrepo
 from aiml.config import RedactPattern
@@ -50,6 +50,14 @@ class MemoryFixture:
 
     def dirty(self) -> List[Path]:
         return gitrepo.dirty_paths(self.root, [self.project_dir()])
+
+    def git(self, *args: str) -> str:
+        return support._git(self.root, *args)
+
+    def committed(self) -> Dict[str, Tuple[str, str]]:
+        prefix = self.project_dir().relative_to(self.root).as_posix() + "/"
+        blobs = gitrepo.committed_blobs(self.root, prefix, 10.0)
+        return {path[len(prefix):]: entry for path, entry in blobs.items()}
 
     def last_subject(self) -> str:
         return support.git_log(self.root)[0]
