@@ -4,7 +4,7 @@ import json
 import os
 import re
 import zoneinfo
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -26,6 +26,13 @@ class RedactPattern:
 
 
 @dataclass(frozen=True)
+class ProjectSettings:
+    project: Optional[str]
+    capture: Optional[bool]
+    ignore_paths: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Config:
     memory_root: Path
     worklog_root: Optional[Path]
@@ -44,6 +51,7 @@ class Config:
     distill_max_sessions_per_run: int
     native_memory_dir: Optional[Path]
     git_sign_commits: bool
+    projects: Dict[Path, ProjectSettings] = field(default_factory=dict)
 
 
 DEFAULT_CONFIG_PATH = Path("~/.config/ai-memory-lite/config.json")
@@ -54,6 +62,7 @@ _PATTERN_KEYS = frozenset(("name", "regex"))
 _MODEL_KEYS = ("worklog", "distill")
 _MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}")
 _ALLOWLIST_MIN_LENGTH = 8
+_PROJECT_KEYS = frozenset(("project", "capture", "ignore_paths"))
 _INT_RANGES: Dict[str, Tuple[int, Optional[int], int]] = {
     "brief_max_chars": (1500, 9500, 4000),
     "commit_interval_minutes": (0, None, 10),
@@ -75,6 +84,7 @@ _KNOWN_KEYS = frozenset(
         "models",
         "native_memory_dir",
         "git_sign_commits",
+        "projects",
         *_INT_RANGES,
     )
 )
@@ -109,6 +119,7 @@ def load_config(path: Optional[Path] = None) -> Config:
         models=_models(data.get("models", {})),
         native_memory_dir=_optional_path(data, "native_memory_dir"),
         git_sign_commits=_bool_value(data, "git_sign_commits"),
+        projects=_projects(data.get("projects", {})),
         **ints,
     )
 
@@ -227,3 +238,35 @@ def _models(value: Any) -> Models:
             raise ConfigError(f"models.{key}: must be 1 to 100 letters, digits or . _ : [ ] -, "
                               "starting with a letter or digit")
     return Models(**value)
+
+
+def _projects(value: Any) -> Dict[Path, ProjectSettings]:
+    if not isinstance(value, dict):
+        raise ConfigError("projects: must be an object")
+    projects: Dict[Path, ProjectSettings] = {}
+    for raw_root, entry in value.items():
+        key = f"projects.{raw_root}"
+        root = _absolute_path(key, raw_root).resolve()
+        if root in projects:
+            raise ConfigError(f"{key}: names the same repository as another entry")
+        projects[root] = _project_settings(key, entry)
+    return projects
+
+
+def _project_settings(key: str, entry: Any) -> ProjectSettings:
+    if not isinstance(entry, dict):
+        raise ConfigError(f"{key}: must be an object")
+    for name in entry:
+        if name not in _PROJECT_KEYS:
+            raise ConfigError(f"{key}.{name}: unknown key")
+    project = entry.get("project")
+    if "project" in entry and (not isinstance(project, str) or not project.strip()):
+        raise ConfigError(f"{key}.project: must be a non-empty string")
+    capture = entry.get("capture")
+    if "capture" in entry and not isinstance(capture, bool):
+        raise ConfigError(f"{key}.capture: must be true or false")
+    ignore_paths = entry.get("ignore_paths", [])
+    if not isinstance(ignore_paths, list) or not all(isinstance(item, str) and item for item in ignore_paths):
+        raise ConfigError(f"{key}.ignore_paths: must be a list of non-empty strings")
+    return ProjectSettings(project=project.strip() if project is not None else None, capture=capture,
+                           ignore_paths=tuple(ignore_paths))

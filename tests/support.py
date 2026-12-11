@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 from unittest import mock
 
-from aiml.config import Config, Models
+from aiml.config import Config, Models, ProjectSettings
 from aiml.storage import MemoryPaths, ensure_memory_root
 
 _ENTRY_POINT = Path(__file__).resolve().parent.parent / "aiml.py"
@@ -102,9 +102,19 @@ def write_config_file(path: Path, config: Config) -> Path:
         data[name] = None if data[name] is None else str(data[name])
     data["capture_roots"] = [str(root) for root in config.capture_roots]
     data["redact_allowlist"] = list(config.redact_allowlist)
+    data["projects"] = {str(root): _project_entry(settings) for root, settings in config.projects.items()}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
     return path
+
+
+def _project_entry(settings: ProjectSettings) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {"ignore_paths": list(settings.ignore_paths)}
+    if settings.project is not None:
+        entry["project"] = settings.project
+    if settings.capture is not None:
+        entry["capture"] = settings.capture
+    return entry
 
 
 def make_memory_root(base: Path, git: bool = True) -> MemoryPaths:

@@ -12,6 +12,7 @@ from aiml.config import (
     Config,
     ConfigError,
     Models,
+    ProjectSettings,
     RedactPattern,
     config_path,
     load_config,
@@ -180,6 +181,48 @@ class LoadConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(ConfigError, key):
                     load_config(self.write(data))
 
+    def test_projects_map_a_repository_root_to_its_settings(self) -> None:
+        (self.tmp / "work" / "api").mkdir(parents=True)
+        config = load_config(self.write(self.base(projects={
+            "~/work/api": {"project": "acme/api", "capture": True, "ignore_paths": ["secrets/**"]},
+            str(self.tmp / "work" / "private"): {"capture": False},
+            "/srv/repos/empty": {},
+        })))
+        self.assertEqual(config.projects, {
+            self.tmp / "work" / "api": ProjectSettings(project="acme/api", capture=True,
+                                                       ignore_paths=("secrets/**",)),
+            self.tmp / "work" / "private": ProjectSettings(project=None, capture=False, ignore_paths=()),
+            Path("/srv/repos/empty").resolve(): ProjectSettings(project=None, capture=None, ignore_paths=()),
+        })
+
+    def test_project_roots_are_resolved_through_symlinks(self) -> None:
+        (self.tmp / "real").mkdir()
+        (self.tmp / "link").symlink_to(self.tmp / "real")
+        config = load_config(self.write(self.base(projects={"~/link/../link": {"capture": False}})))
+        self.assertEqual(list(config.projects), [self.tmp / "real"])
+
+    def test_invalid_projects_raise_naming_the_key(self) -> None:
+        root = "/srv/repos/api"
+        cases = (
+            (self.base(projects=["/srv/repos/api"]), "^projects: "),
+            (self.base(projects={"repos/api": {}}), r"^projects\.repos/api: "),
+            (self.base(projects={"~nosuchuser_zz/api": {}}), r"^projects\.~nosuchuser_zz/api: "),
+            (self.base(projects={root: "acme"}), r"^projects\./srv/repos/api: "),
+            (self.base(projects={root: {"colour": "blue"}}), r"^projects\./srv/repos/api\.colour: "),
+            (self.base(projects={root: {"project": 5}}), r"^projects\./srv/repos/api\.project: "),
+            (self.base(projects={root: {"project": "  "}}), r"^projects\./srv/repos/api\.project: "),
+            (self.base(projects={root: {"project": None}}), r"^projects\./srv/repos/api\.project: "),
+            (self.base(projects={root: {"capture": "no"}}), r"^projects\./srv/repos/api\.capture: "),
+            (self.base(projects={root: {"ignore_paths": "x"}}), r"^projects\./srv/repos/api\.ignore_paths: "),
+            (self.base(projects={root: {"ignore_paths": [""]}}), r"^projects\./srv/repos/api\.ignore_paths: "),
+            (self.base(projects={root: {"ignore_paths": [3]}}), r"^projects\./srv/repos/api\.ignore_paths: "),
+            (self.base(projects={root: {}, root + "/": {}}), r"^projects\./srv/repos/api/: "),
+        )
+        for data, pattern in cases:
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(ConfigError, pattern):
+                    load_config(self.write(data))
+
     def test_unreadable_or_malformed_file_raises(self) -> None:
         with self.assertRaisesRegex(ConfigError, "missing.json"):
             load_config(self.tmp / "missing.json")
@@ -239,6 +282,11 @@ class BuilderTests(unittest.TestCase):
             redact_allowlist=("PROJECT_TOKEN_PUBLIC",),
             models=Models(worklog="sonnet", distill="opus"),
             git_sign_commits=True,
+            projects={
+                self.tmp / "work" / "api": ProjectSettings(project="acme/api", capture=None,
+                                                           ignore_paths=("secrets/**",)),
+                self.tmp / "work" / "private": ProjectSettings(project=None, capture=False, ignore_paths=()),
+            },
         )
         target = self.tmp / "nested" / "config.json"
         self.assertEqual(write_config_file(target, config), target)
