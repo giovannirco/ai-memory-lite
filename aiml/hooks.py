@@ -477,6 +477,11 @@ def _commit_worklog(event: Event, config: Config, paths: MemoryPaths, deadline: 
         ran = False
         for day in (today - timedelta(days=1), today):
             folder = worklog.day_dir(root, day)
+            try:
+                worklog.refuse_symlinked_day(root, day)
+            except worklog.WorklogError as error:
+                health.log_error(paths, "worklog", error)
+                continue
             if not folder.is_dir():
                 continue
             reason = _commit_worklog_folder(repo, folder, day.isoformat(), lock_file, config, paths, deadline)

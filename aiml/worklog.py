@@ -55,7 +55,11 @@ def local_day(ts: str, timezone: str) -> date:
 
 
 def day_dir(worklog_root: Path, day: date) -> Path:
-    return worklog_root / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
+    return worklog_root / _day_link(day)
+
+
+def _day_link(day: date) -> str:
+    return f"{day.year:04d}/{day.month:02d}/{day.day:02d}"
 
 
 def collect_day_sessions(paths: MemoryPaths, config: Config, day: date) -> List[DaySession]:
@@ -93,6 +97,7 @@ def write_day_file(paths: MemoryPaths, config: Config, day: date) -> Optional[Pa
     if not sessions:
         return None
     folder = confine(config.worklog_root, day_dir(config.worklog_root, day))
+    refuse_symlinked_day(config.worklog_root, day)
     ensure_dir(folder)
     write_atomic(folder / _DAY_FILE_NAME, render_day_file(day, sessions))
     return day_dir(config.worklog_root, day) / _DAY_FILE_NAME
@@ -154,8 +159,8 @@ def write_task(paths: MemoryPaths, config: Config, project_key: str, session_id:
         raise WorklogError(_no_events_message(project_key, session_id))
     target_day = day if day is not None else local_day(now, config.timezone)
     folder = confine(config.worklog_root, day_dir(config.worklog_root, target_day))
-    day_link = target_day.strftime("%Y/%m/%d")
-    _refuse_symlinked_folders(config.worklog_root, day_link)
+    day_link = _day_link(target_day)
+    refuse_symlinked_day(config.worklog_root, target_day)
     state_file = paths.session_state_file(session_id)
     name, meta = _choose_task_file(config.worklog_root, folder, day_link, read_json(state_file, {}), project_key,
                                    session_id, slug)
@@ -287,9 +292,9 @@ def _choose_task_file(worklog_root: Path, folder: Path, day_link: str, state: Di
     raise WorklogError(f"task files {slug}.md and its session variant already belong to other sessions")
 
 
-def _refuse_symlinked_folders(worklog_root: Path, day_link: str) -> None:
+def refuse_symlinked_day(worklog_root: Path, day: date) -> None:
     current = worklog_root
-    for part in day_link.split("/"):
+    for part in _day_link(day).split("/"):
         current = current / part
         try:
             mode = os.lstat(str(current)).st_mode

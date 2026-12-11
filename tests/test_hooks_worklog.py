@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import unittest
 from pathlib import Path
@@ -171,6 +172,25 @@ class CommitHookTests(WorklogHookCase):
                          ["log/2026/03/10/_day.md"])
         self.assertEqual(git_out(self.repo, "diff", "--cached", "--name-only").split(), ["todo.txt"])
         self.assertEqual(self.state()["worklog_last_commit_ts"], "2026-03-10T14:20:00Z")
+
+    def linked_folder_is_not_committed(self, link: Path, owner_folder: Path) -> None:
+        owner_folder.mkdir(parents=True)
+        (owner_folder / "secret-plan.txt").write_text("mine\n", encoding="utf-8")
+        (owner_folder / "_day.md").write_text("# mine\n", encoding="utf-8")
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(str(self.repo / "src"), str(link))
+        self.send(EventKind.USER_PROMPT, "2026-03-10T14:03:22Z", text="Fix the login timeout")
+        self.send(EventKind.SESSION_END, "2026-03-10T14:20:00Z", finish=True, source="other")
+        self.assertEqual(self.worklog_subjects(), [])
+        self.assertEqual(git_out(self.repo, "ls-files", "--", "src"), "")
+        log = self.paths.errors_log().read_text(encoding="utf-8")
+        self.assertIn("is a symlink", log)
+
+    def test_symlinked_day_folder_is_not_committed(self) -> None:
+        self.linked_folder_is_not_committed(self.repo / "log" / "2026" / "03" / "10", self.repo / "src")
+
+    def test_symlinked_month_folder_is_not_committed(self) -> None:
+        self.linked_folder_is_not_committed(self.repo / "log" / "2026" / "03", self.repo / "src" / "10")
 
     def test_yesterdays_folder_is_committed_too(self) -> None:
         self.send(EventKind.USER_PROMPT, "2026-03-09T23:50:00Z", text="Late fix")

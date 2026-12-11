@@ -218,6 +218,15 @@ class WriteDayFileTests(WorklogCase):
         self.assertEqual((folder / "_day.md").read_text(encoding="utf-8"), "keep\n")
         self.assertFalse((self.base / "worklog" / "2026" / "03" / "08").exists())
 
+    def test_symlinked_folder_inside_the_root_is_refused(self) -> None:
+        add_events(self.paths, "api", api_session())
+        month = self.base / "worklog" / "2026" / "03"
+        (month / "09").mkdir(parents=True)
+        os.symlink(str(month / "09"), str(month / "10"))
+        with self.assertRaises(worklog.WorklogError):
+            worklog.write_day_file(self.paths, self.config, date(2026, 3, 10))
+        self.assertEqual(list((month / "09").iterdir()), [])
+
 
 BODY = "# Fix login timeout\nStatus: in-progress\n\n## Summary\nRaise the timeout.\n"
 NOW = "2026-03-10T15:00:00Z"
