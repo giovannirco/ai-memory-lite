@@ -248,7 +248,7 @@ def _uncaptured_now(paths: MemoryPaths, config: Config) -> int:
     return count_uncaptured_transcripts(paths, config, claude_projects_dir(), datetime.now(timezone.utc))
 
 
-def _health_counts(paths: MemoryPaths, config: Config) -> Tuple[int, int, bool]:
+def _health_counts(paths: MemoryPaths, config: Config, root_exists: bool = True) -> Tuple[int, int, bool]:
     damaged = False
     try:
         new_errors = read_new_errors(paths)
@@ -256,7 +256,7 @@ def _health_counts(paths: MemoryPaths, config: Config) -> Tuple[int, int, bool]:
         damaged = True
         new_errors = 0
     try:
-        uncaptured = _uncaptured_now(paths, config)
+        uncaptured = _uncaptured_now(paths, config) if root_exists else 0
     except (OSError, ValueError):
         damaged = True
         uncaptured = 0
@@ -343,9 +343,11 @@ def _errors_log_if_safe(paths: MemoryPaths) -> Optional[Path]:
 def status_report(paths: MemoryPaths, config: Config) -> Dict[str, Any]:
     memory_git_root = gitrepo.find_git_root(paths.root)
     worklog_git_root = None if config.worklog_root is None else gitrepo.find_git_root(config.worklog_root)
-    new_errors, uncaptured, damaged = _health_counts(paths, config)
+    root_exists = paths.root.is_dir()
+    new_errors, uncaptured, damaged = _health_counts(paths, config, root_exists)
     report: Dict[str, Any] = {
         "memory_root": str(paths.root),
+        "memory_root_exists": root_exists,
         "memory_git_repo": memory_git_root is not None,
         "memory_has_remote": _repo_has_remote(memory_git_root),
         "worklog_root": None if config.worklog_root is None else str(config.worklog_root),

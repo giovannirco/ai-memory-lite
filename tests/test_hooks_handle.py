@@ -187,6 +187,30 @@ class HandleEventTests(MemoryCase):
         self.assertIn("Session focused on: fix the login timeout", result.inject)
         self.assertIn("ai-memory-lite: 2 hook error(s) since the last brief.", result.inject)
 
+    def test_the_claim_comes_after_errors_are_marked_seen_and_the_brief_is_recorded(self) -> None:
+        ensure_memory_root(self.paths)
+        health.log_error(self.paths, "hook:stop", ValueError("boom"))
+        write_open(self.paths, waiting())
+        seen: List[Any] = []
+
+        def record(paths: Any, handoff: Handoff) -> bool:
+            state = json.loads(self.paths.session_state_file(SID).read_text(encoding="utf-8"))
+            seen.append((health.read_new_errors(self.paths), state.get("brief_shown")))
+            return True
+
+        with mock.patch("aiml.hooks.claim", side_effect=record):
+            result = self.send(EventKind.SESSION_START, source="startup")
+        self.assertEqual(seen, [(0, True)])
+        self.assertIn("Session focused on: fix the login timeout", result.inject)
+
+    def test_a_failed_claim_is_logged_and_the_brief_goes_out_without_the_handoff(self) -> None:
+        write_open(self.paths, waiting())
+        with mock.patch("aiml.hooks.claim", side_effect=PermissionError("claimed/ is read-only")):
+            result = self.send(EventKind.SESSION_START, source="startup")
+        self.assertIsNone(result.inject)
+        self.assertIn("claimed/ is read-only", self.paths.errors_log().read_text(encoding="utf-8"))
+        self.assertEqual(len(list_open(self.paths, "api")), 1)
+
     def test_lost_claim_injects_no_handoff(self) -> None:
         write_open(self.paths, waiting())
         with mock.patch("aiml.hooks.claim", return_value=False):
@@ -211,6 +235,18 @@ class HandleEventTests(MemoryCase):
         self.assertNotIn("Reload Context", result.inject)
         for other in ("can you reload context later?", "reload contexts"):
             self.assertIsNone(self.send(EventKind.USER_PROMPT, "2026-12-10T14:04:00Z", text=other).inject)
+
+    def test_ordinary_prompts_never_read_the_raw_file(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="hello there")
+        with mock.patch("aiml.hooks.capture.read_events", side_effect=AssertionError("read")):
+            self.assertIsNone(self.send(EventKind.USER_PROMPT, "2026-12-10T14:02:00Z", text="carry on").inject)
+        self.assertEqual([event.text for event in self.events()], ["hello there", "carry on"])
+
+    def test_the_recap_leaves_out_the_reload_prompt_itself(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="hello there")
+        result = self.send(EventKind.USER_PROMPT, "2026-12-10T14:03:00Z", text="reload context")
+        self.assertIn("hello there", result.inject)
+        self.assertNotIn("reload context", result.inject.lower().replace("ai-memory-lite: recap", ""))
 
     def test_hook_error_shows_in_the_next_brief_once(self) -> None:
         ensure_memory_root(self.paths)

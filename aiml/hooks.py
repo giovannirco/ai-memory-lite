@@ -187,11 +187,11 @@ def _route(event: Event, ignored: bool, identity: ProjectIdentity, state: Dict[s
             return HookResult(inject=_compact_text(paths, key, event, now))
         return HookResult(inject=_brief(paths, key, event, state, state_file, config, now))
     if event.kind is EventKind.USER_PROMPT:
-        earlier = capture.read_events(paths, key, event.session_id)
         capture.append_event(paths, key, event)
         if _RELOAD_CONTEXT.match(event.text or "") is None:
             return HookResult()
-        return HookResult(inject=compose_recap(earlier, RECAP_MAX_CHARS))
+        return HookResult(inject=compose_recap(_without(capture.read_events(paths, key, event.session_id), event),
+                                               RECAP_MAX_CHARS))
     if event.kind is EventKind.TOOL_RESULT:
         if not ignored:
             capture.append_event(paths, key, event)
@@ -206,6 +206,13 @@ def _route(event: Event, ignored: bool, identity: ProjectIdentity, state: Dict[s
         events = _rewrite(paths, identity, event)
         _after_session_end(event, state, events, config, paths)
     return HookResult()
+
+
+def _without(events: List[Event], event: Event) -> List[Event]:
+    for index in range(len(events) - 1, -1, -1):
+        if events[index] == event:
+            return events[:index] + events[index + 1:]
+    return events
 
 
 def _prune(paths: MemoryPaths, config: Config, now: datetime) -> None:
@@ -241,11 +248,19 @@ def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], st
     lines = tuple(health.health_lines(paths, config, _has_remote(config.memory_root),
                                       _has_remote(config.worklog_root)))
     text = compose_brief(_brief_inputs(paths, key, state, lines, candidate, now), config.brief_max_chars)
-    if candidate is not None and brief_includes_handoff(text) and not claim(paths, candidate):
-        text = compose_brief(_brief_inputs(paths, key, state, lines, None, now), config.brief_max_chars)
     health.mark_errors_seen(paths)
     update_json(state_file, {"brief_shown": True})
+    if candidate is not None and brief_includes_handoff(text) and not _claim(paths, candidate):
+        text = compose_brief(_brief_inputs(paths, key, state, lines, None, now), config.brief_max_chars)
     return text
+
+
+def _claim(paths: MemoryPaths, handoff: Handoff) -> bool:
+    try:
+        return claim(paths, handoff)
+    except (OSError, ValueError, HandoffError) as error:
+        health.log_error(paths, "hook:handoff", error)
+        return False
 
 
 def _brief_inputs(paths: MemoryPaths, key: str, state: Dict[str, Any], lines: Tuple[str, ...],

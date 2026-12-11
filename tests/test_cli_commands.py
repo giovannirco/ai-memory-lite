@@ -119,6 +119,17 @@ class StatusTests(CommandCase):
         self.assertIn("memory_folder_open_to_others: no\n", out)
         self.assertNotIn("warning:", out)
 
+    def test_a_missing_memory_root_is_reported_and_not_created(self) -> None:
+        self.assertIn("memory_root_exists: yes\n", self.run_cli(["status"])[1])
+        for path in sorted(self.root.rglob("*"), reverse=True):
+            path.rmdir() if path.is_dir() else path.unlink()
+        self.root.rmdir()
+        code, out, _ = self.run_cli(["status"])
+        self.assertEqual(code, 0)
+        self.assertIn("memory_root_exists: no\n", out)
+        self.assertEqual(json.loads(self.run_cli(["status", "--json"])[1])["memory_root_exists"], False)
+        self.assertFalse(self.root.exists())
+
     def test_unreadable_managed_policy_is_listed(self) -> None:
         self.assertIn("claude_code.managed_policy.unreadable: none\n", self.run_cli(["status"])[1])
         policy = self.tmp / "managed-settings.json"
@@ -272,6 +283,14 @@ class HandoffCommandTests(CommandCase):
         self.assertTrue(out.endswith(UNTRUSTED_CLOSE + "\n"))
         self.assertEqual(out.count(UNTRUSTED_CLOSE), 1)
         self.assertEqual(len(out.splitlines()), 4)
+
+    def test_a_busy_commit_lock_is_neither_logged_nor_warned_about(self) -> None:
+        with mock.patch("aiml.cli.gitrepo.commit_paths", return_value=CommitResult(False, "locked")):
+            code, out, err = self.run_cli(["handoff", "create", "--project", "api", "--session", "sess-0001"],
+                                          "Busy lock.")
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(out.startswith("manual-"))
+        self.assertEqual(health.read_new_errors(self.paths), 0)
 
     def test_list_without_handoffs_prints_nothing(self) -> None:
         self.assertEqual(self.run_cli(["handoff", "list", "--project", "api"])[:2], (0, ""))

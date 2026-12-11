@@ -85,7 +85,8 @@ Deletes and renames under the memory root: when `raw_retention_days` is above 0,
 deletes raw event files in `local/raw/` older than that many days; `handoff cancel` deletes an open
 handoff; delivering a handoff (in the brief or with `handoff claim`) renames it from `handoffs/open/` to
 `handoffs/claimed/`. `aiml status` also writes `local/state/health.json` on its first run, to set the
-coverage baseline.
+coverage baseline. When the memory root does not exist, `aiml status` reports `memory_root_exists: no`
+and creates nothing.
 
 On standard output: one line of JSON per hook call (`{}` when there is nothing to inject), and the
 output of the commands. On standard error: command errors, and hook errors when there is no valid

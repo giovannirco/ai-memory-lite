@@ -246,6 +246,8 @@ def _commit_handoffs(config: Config, paths: MemoryPaths, key: str, action: str, 
     except gitrepo.GitError as error:
         problem = str(error)
     else:
+        if result.reason == "locked":
+            return
         if result.reason not in ("committed", "partial", "nothing"):
             problem = f"commit {result.reason}"
         elif result.skipped_files or result.unstaged_files:
