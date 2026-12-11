@@ -12,6 +12,7 @@ from unittest import mock
 
 from aiml import cli, gitrepo, pages
 from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN, wrap_untrusted
+from aiml.config import ProjectSettings
 from aiml.gitrepo import CommitResult, GitError
 from aiml.redact import Redactor
 from aiml.search.engine import SearchHit
@@ -1001,6 +1002,17 @@ class NativeScopeTests(unittest.TestCase):
         code, out, _ = run_main("search", "pnpm", "--project", "other-project", "--json")
         self.assertEqual(json.loads(out), [])
 
+
+    def test_a_config_project_name_names_the_cwd_project(self) -> None:
+        settings = ProjectSettings(project="Payments", capture=None, ignore_paths=())
+        support.write_config_file(self.fx.config_path, dataclasses.replace(
+            self.fx.config, native_memory_dir=self.fx.home / "native", projects={self.fx.work: settings}))
+        page = self.fx.paths.project_dir("payments") / "notes" / "tooling.md"
+        page.parent.mkdir(parents=True)
+        page.write_text("---\ntitle: Tooling\n---\n\nWe build with pnpm.\n", encoding="utf-8")
+        code, out, _ = run_main("search", "pnpm", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(hit["source"] for hit in wrapped_json(self, out)), ["native", "page"])
 
     def test_native_memory_hit_is_redacted(self) -> None:
         (self.fx.home / "native" / "MEMORY.md").write_text("# Project memory\n\npnpm token hunter2-ABCD\n",

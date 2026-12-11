@@ -708,7 +708,7 @@ def _worklog_part(paths: MemoryPaths, config: Config, item: QueueItem, main: Seq
     return part
 
 
-def _session_repo_root(paths: MemoryPaths, item: QueueItem) -> Optional[Path]:
+def _session_repo_root(paths: MemoryPaths, config: Config, item: QueueItem) -> Optional[Path]:
     try:
         state = read_json(paths.session_state_file(item.session_id), {})
     except ValueError:
@@ -717,13 +717,13 @@ def _session_repo_root(paths: MemoryPaths, item: QueueItem) -> Optional[Path]:
     if state.get("project_key") != item.project_key or not isinstance(repo_root, str):
         return None
     root = Path(repo_root)
-    if not root.is_absolute() or resolve_project(root).key != item.project_key:
+    if not root.is_absolute() or resolve_project(root, config.projects).key != item.project_key:
         return None
     return root
 
 
 def _native_part(paths: MemoryPaths, config: Config, item: QueueItem, redactor: Redactor) -> List[Dict[str, str]]:
-    repo_root = _session_repo_root(paths, item)
+    repo_root = _session_repo_root(paths, config, item)
     if repo_root is None:
         return []
     memory_dir = find_native_memory_dir(repo_root, config)

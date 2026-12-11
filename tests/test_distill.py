@@ -13,7 +13,7 @@ from unittest import mock
 from aiml import distill, pages
 from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN, wrap_untrusted
 from aiml.capture import append_event
-from aiml.config import RedactPattern
+from aiml.config import ProjectSettings, RedactPattern
 from aiml.distill import QueueItem
 from aiml.event import Event, EventKind, parse_ts
 from aiml.pages import Page
@@ -974,6 +974,12 @@ class ContextTest(DistillTestCase):
         self.paths.session_state_file("s1").write_text(
             json.dumps({"project_key": KEY, "repo_root": str(other)}), encoding="utf-8")
         self.assertEqual(self.native_with_one_entry(), [])
+
+    def test_native_memory_is_read_when_the_config_names_the_repo_root(self) -> None:
+        renamed = bind_session(self.paths, self.base, "renamed")
+        settings = ProjectSettings(project="acme/api", capture=None, ignore_paths=())
+        self.config = make_config(self.paths.root, native_memory_dir=self.native, projects={renamed: settings})
+        self.assertEqual([entry["title"] for entry in self.native_with_one_entry()], ["Prefs"])
 
     def test_native_memory_follows_the_state_repo_root_not_the_event_cwd(self) -> None:
         store_session(self.paths, KEY, [Event(kind=EventKind.USER_PROMPT, agent="claude-code", session_id="s1",

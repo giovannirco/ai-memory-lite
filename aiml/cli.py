@@ -263,10 +263,10 @@ def _run_status(config: Config, as_json: bool) -> int:
     return 0
 
 
-def _project_key(value: Optional[str]) -> str:
+def _project_key(config: Config, value: Optional[str]) -> str:
     if value is None:
         try:
-            return resolve_project(Path.cwd()).key
+            return resolve_project(Path.cwd(), config.projects).key
         except (MarkerError, OSError) as error:
             raise _UserError(f"cannot name the project here: {error}") from error
     if slugify_key(value) != value:
@@ -331,17 +331,17 @@ def _refuse_existing(paths: MemoryPaths, key: str, handoff_id: str) -> None:
             raise _UserError(f"a handoff named {handoff_id} already exists; try again in a second")
 
 
-def _is_current_project(value: str) -> bool:
+def _is_current_project(config: Config, value: str) -> bool:
     try:
-        return resolve_project(Path.cwd()).key == value
+        return resolve_project(Path.cwd(), config.projects).key == value
     except (MarkerError, OSError):
         return False
 
 
 def _run_handoff(config: Config, parsed: argparse.Namespace) -> int:
-    key = _project_key(parsed.project)
+    key = _project_key(config, parsed.project)
     from_file = parsed.action == "create" and parsed.file is not None
-    other_project = parsed.project is not None and not _is_current_project(key)
+    other_project = parsed.project is not None and not _is_current_project(config, key)
     if (from_file or other_project) and not sys.stdin.isatty():
         sys.stderr.write("aiml: " + _HANDOFF_NEEDS_TERMINAL + "\n")
         return 2
@@ -793,7 +793,7 @@ def _run_pending(config: Config, parsed: argparse.Namespace) -> int:
 
 
 def _run_pending_action(config: Config, parsed: argparse.Namespace) -> int:
-    key = _project_key(parsed.project)
+    key = _project_key(config, parsed.project)
     paths = MemoryPaths(config.memory_root)
     if parsed.action == "list":
         listed = pages.list_pending(paths, key)
@@ -827,11 +827,11 @@ def _proposes_for_queued_session(paths: MemoryPaths, key: str, parsed: argparse.
 
 
 def _run_page_action(config: Config, parsed: argparse.Namespace) -> int:
-    key = _project_key(parsed.project)
+    key = _project_key(config, parsed.project)
     paths = MemoryPaths(config.memory_root)
     if parsed.action != "read" and not sys.stdin.isatty():
         from_file = getattr(parsed, "file", None) is not None
-        other_project = (parsed.project is not None and not _is_current_project(key)
+        other_project = (parsed.project is not None and not _is_current_project(config, key)
                          and not _proposes_for_queued_session(paths, key, parsed))
         if from_file or other_project:
             sys.stderr.write("aiml: " + _PAGE_NEEDS_TERMINAL + "\n")
@@ -853,9 +853,9 @@ def _limit(value: int) -> int:
     return value
 
 
-def _native_repo_root(key: str) -> Optional[Path]:
+def _native_repo_root(config: Config, key: str) -> Optional[Path]:
     try:
-        project = resolve_project(Path.cwd())
+        project = resolve_project(Path.cwd(), config.projects)
     except (MarkerError, OSError):
         return None
     return project.repo_root if project.key == key else None
@@ -878,10 +878,11 @@ def _hit_lines(number: int, hit: Mapping[str, Any]) -> str:
 
 
 def _run_search(config: Config, parsed: argparse.Namespace) -> int:
-    key = _project_key(parsed.project)
+    key = _project_key(config, parsed.project)
     limit = _limit(parsed.limit)
     paths = MemoryPaths(config.memory_root)
-    hits = search(paths, config, key, parsed.query, limit=limit, kinds=parsed.kind, repo_root=_native_repo_root(key))
+    hits = search(paths, config, key, parsed.query, limit=limit, kinds=parsed.kind,
+                  repo_root=_native_repo_root(config, key))
     if not hits:
         sys.stdout.write("[]\n" if parsed.json else "no results\n")
         return 0
@@ -905,7 +906,7 @@ def _committed_in_project(paths: MemoryPaths, key: str) -> Optional[Dict[str, Tu
 
 
 def _run_recent(config: Config, parsed: argparse.Namespace) -> int:
-    key = _project_key(parsed.project)
+    key = _project_key(config, parsed.project)
     limit = _limit(parsed.limit)
     paths = MemoryPaths(config.memory_root)
     try:
@@ -972,7 +973,7 @@ def _clean_context_value(value: Any, redactor: Redactor) -> Any:
 
 
 def _worklog_context(args: argparse.Namespace, config: Config) -> int:
-    key = _project_key(args.project)
+    key = _project_key(config, args.project)
     session_id = _session_id(args.session)
     paths = MemoryPaths(config.memory_root)
     context = worklog.task_context(paths, config, key, session_id)
@@ -994,7 +995,7 @@ def _worklog_write(args: argparse.Namespace, config: Config) -> int:
     root = config.worklog_root
     if root is None:
         raise _UserError(_WORKLOG_NOT_CONFIGURED)
-    key = _project_key(args.project)
+    key = _project_key(config, args.project)
     session_id = _session_id(args.session)
     day = _worklog_date(args.date) if args.date is not None else None
     text = _read_text(args.file, "task text")
