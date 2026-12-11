@@ -733,6 +733,12 @@ def _snapshot_text(path: str, snapshot: Optional[bytes]) -> Optional[str]:
     return text
 
 
+def approved_text(proposal: Proposal) -> Optional[str]:
+    if proposal.page is None:
+        return None
+    return _render_checked(proposal.target, proposal.page.meta, proposal.page.body)[0]
+
+
 def approve(paths: MemoryPaths, project_key: str, ids: Sequence[str], expected: Dict[str, str],
             redactor: Redactor, now: str) -> List[str]:
     planned: List[Tuple[Proposal, Optional[str]]] = []
@@ -742,9 +748,7 @@ def approve(paths: MemoryPaths, project_key: str, ids: Sequence[str], expected: 
             raise PageError(f"proposal {proposal_id} changed after it was shown")
         _checked_target(paths, project_key, proposal)
         _snapshot_text(proposal.target, proposal.target_snapshot)
-        page = proposal.page
-        text = _render_checked(proposal.target, page.meta, page.body)[0] if page is not None else None
-        planned.append((proposal, text))
+        planned.append((proposal, approved_text(proposal)))
     if not planned:
         return []
     log_file = _log_file(paths, project_key, now)

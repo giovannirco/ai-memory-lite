@@ -439,6 +439,17 @@ class PendingTests(unittest.TestCase):
             "## [2026-12-10T17:00:00Z] create | Always UTC\n",
         )
 
+    def test_approved_text_is_what_approve_writes(self) -> None:
+        self._propose("_rules/crlf.md", "Crlf", "zeta\r\nomega\n")
+        self.fx.put("decisions/core.md", "---\ntitle: Core\npinned: true\n---\n\nKeep.\n")
+        pages.delete_page(self.fx.paths, self.fx.key, "decisions/core.md", self.fx.redactor, NOW)
+        listed = {proposal.id: proposal for proposal in pages.list_pending(self.fx.paths, self.fx.key)}
+        self.assertIsNone(pages.approved_text(listed["decisions--core"]))
+        text = pages.approved_text(listed["_rules--crlf"])
+        pages.approve(self.fx.paths, self.fx.key, ["_rules--crlf"], {"_rules--crlf": listed["_rules--crlf"].digest},
+                      self.fx.redactor, NOW)
+        self.assertEqual((self.fx.project_dir() / "_rules" / "crlf.md").read_bytes(), text.encode("utf-8"))
+
     def test_approve_delete_proposal_even_when_target_is_already_gone(self) -> None:
         target = self.fx.put("decisions/core.md", "---\ntitle: Core\npinned: true\n---\n\nKeep.\n")
         pages.delete_page(self.fx.paths, self.fx.key, "decisions/core.md", self.fx.redactor, NOW)
