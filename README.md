@@ -65,8 +65,9 @@ Built so far (plans 01 to 05), for Claude Code:
    `distill_min_minutes` (default 2) for queueing a session, `distill_max_sessions_per_run` (default 3),
    `raw_retention_days` (default 0, keep forever), `redact_extra_patterns` (a list of
    `{"name": ..., "regex": ...}`), `redact_allowlist` (strings of 8 characters or more that are never
-   redacted), `git_sign_commits` (default `false`) and `native_memory_dir` (where search finds Claude
-   Code's built-in memory, when not in the default place).
+   redacted), `git_sign_commits` (default `false`) and `native_memory_dir` (where search and
+   `distill context` find Claude Code's built-in memory, when not in the default place; when set,
+   `distill context` reads that one folder for the queued sessions of every project).
 
 3. Create the memory folder and make it a git repository:
 
@@ -107,9 +108,9 @@ Built so far (plans 01 to 05), for Claude Code:
    python3 aiml.py install --agent claude-code
    ```
 
-   It prints every change to `~/.claude/settings.json`, the five skills it writes under
-   `~/.claude/skills/` and the two subagents, `memory-worklog` and `memory-distill`, it writes under
-   `~/.claude/agents/`, and asks before applying anything. The hook commands use the absolute path of the Python that ran `install`.
+   It prints every change to `~/.claude/settings.json`, the five skills it writes under `~/.claude/skills/`
+   and the two subagents, `memory-worklog` and `memory-distill`, it writes under `~/.claude/agents/`, and
+   asks before applying anything. The hook commands use the absolute path of the Python that ran `install`.
 
 6. Check the result:
 

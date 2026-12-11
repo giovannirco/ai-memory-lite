@@ -41,7 +41,7 @@ turns queued sessions into proposals through `page propose` and fills in missing
 | Its own files under the memory root | Every hook call and every command | Raw events, session state, handoffs, health state, the error log, and the distill state files (section 3). |
 | Raw event files `local/raw/<key>/*.jsonl` of every project modified in the last 7 days (`SWEEP_WINDOW_DAYS`) | Every session start, also the one after a compaction (the distill sweep) | To queue sessions that have been idle for 30 minutes. Files are visited newest first; a project folder or raw file that is a symbolic link or not a regular file is skipped. A file is first read to count its lines, and is parsed only when it has at least `distill_min_events` more lines than were already distilled. The sweep checks a 0.3 second cap (`SWEEP_MAX_SECONDS`) between files, every 256 folder entries and every 1 MiB while counting; one file being parsed is not interrupted. When the cap is reached the sweep stops and logs one error, which the brief of that same session start counts (after a compaction, the next brief). |
 | The queued session's raw event file and state file, `distilled.jsonl`, `distill-queue.jsonl` and `distill-claims.json`, the project's page files, the session's task file under `worklog_root`, the `.git` entry above the `cwd` of the session's first event (read as files, to find its repository), and Claude Code's built-in memory for that repository (or `native_memory_dir`, when set, for every session) | `aiml distill context` | To print the session's events not yet distilled, the project's page titles and paths (not `sessions/` or `_pending/`), the task file and up to 5 built-in memory entries. The session may belong to any project: the command does not check the current folder. Built-in memory is read with the same limits as for search (below). The task file is read only when the work log is on and there are new events. |
-| `distill-queue.jsonl`, `distilled.jsonl` and `distill-claims.json` | Session start (the brief), session end, the Stop hook of the main agent (until the session's distill reminder was sent), `aiml status` and the `distill` commands | Which sessions are waiting, handed out or done. A damaged line is skipped; a claims file that is not a JSON object counts as empty. |
+| `distill-queue.jsonl`, `distilled.jsonl` and `distill-claims.json` | Session start (the brief), session end, the Stop hook of the main agent (until the session's distill reminder was sent), `aiml status`, the `distill` commands, and `page propose --session` (the queue and processed files, for the cross-project check in section 6) | Which sessions are waiting, handed out or done. A damaged line is skipped; a claims file that is not a JSON object counts as empty. |
 | Pages and proposals under `projects/<key>/` (`_rules/`, `_slots/`, `decisions/`, `gotchas/`, `procedures/`, `concepts/`, `notes/`, `sessions/`, `_pending/`) | Session start and after a compaction (the brief), the `page`, `pending`, `search`, `recent` and `distill context` commands, and `aiml status` (the `_pending/` folder of every project) | Pages to inject, show, search or change. A page folder, `_pending/` folder, project folder or page file that is a symbolic link is skipped by readers and refused by writers; a file that cannot be read or parsed is skipped by the brief, search and the lists. |
 | The memory repository's `HEAD` tree, through `git ls-tree` and `git cat-file` | Session start and after a compaction, `recent`, `page write` and `page delete`, `pending approve` before it asks, and after each commit made by the `page` and `pending` commands | Which pages are committed and with which content, whether a target about to be approved differs from its committed copy, and whether a commit recorded the bytes written (section 4). |
 | Raw event files `local/raw/<key>/*.jsonl` | `aiml search` (besides the hook reads above) | Full-text search over captured events. Search reads files newest first (by modification time, then name) until 16 MiB have been read; the file that crosses that budget is still read whole. A raw file or folder that is a symbolic link is skipped. |
@@ -74,7 +74,7 @@ The memory root (`memory_root` in the config) has this layout:
 | `local/raw/<key>/<session-id>.jsonl` | One redacted JSON line per event | Ignored (`local/`), never committed |
 | `local/state/sessions/<session-id>.json` and `.json.lock` | Per-session state: project key, repository root, last commit time, whether the brief was shown; with a work log also `worklog_task` (the task file's path under `worklog_root`), `worklog_events_seen`, `worklog_context_events`, `last_stop_block_ts`, `worklog_last_commit_ts` and `worklog_day` (the local day whose day file was last rebuilt for the session); `distill_requested` once the Stop hook has asked for distillation in the session. `aiml distill context` writes `worklog_context_events` in the state of the session it prints, with the work log on and new events to show, as `worklog context` does | Ignored |
 | `local/state/distill-queue.jsonl`, `local/state/distilled.jsonl` | Append-only. Queue: one line per queued session (time queued, project key, session id), written by the session end and session start hooks. Processed: one line per `distill done` (time, session id, number of events marked as seen) | Ignored |
-| `local/state/distill-claims.json`, `local/state/distill.lock` | Per waiting session: when `distill next` handed it out (a 30 minute lease) and how many events `distill context` showed; rewritten whole. The lock serialises every change to the three distill files | Ignored |
+| `local/state/distill-claims.json`, `local/state/distill.lock` | Per waiting session: when `distill next` handed it out (a 30 minute lease) and how many events `distill context` covered (all events up to the end of the context, including any left out to fit its size cap); rewritten whole. The lock serialises every change to the three distill files | Ignored |
 | `local/state/errors.log` | One line per error: UTC time, where, error type, message capped at 300 characters and redacted with the built-in patterns only (the config's `redact_extra_patterns` and `redact_allowlist` are not applied here) | Ignored |
 | `local/state/health.json` and `.json.lock`, `skipped-sessions.txt` | Errors already shown, coverage baseline, capture commits and work log commits missed in a row (two counters), sessions excluded by a marker | Ignored |
 | `local/state/commit.lock`, `commit-pending.json`, `commit-contents-pending.json`, `commit-batch.json` | Commit lock; records of a git write left running after a timeout or an interrupt; the number of files the next commit may take after one timed out | Ignored |
@@ -122,22 +122,24 @@ repository:
 | `YYYY/MM/DD/_day.md` | The local day's captured sessions by project: title, session id (8 characters), first and last activity time, files touched (subagents' included) and next steps. Built only from the redacted raw events, by code; never written by a model. Not written when the day has no session, so an existing file is kept | Committed |
 | `YYYY/MM/DD/<slug>.md` | One task file per session and day: frontmatter set by the tool (`project`, `sessions`, `created`, `updated`; frontmatter in the text sent is discarded) and the body sent to `aiml worklog write`, which must start with a `# ` title line, redacted with the config's patterns and capped at 65,536 bytes. The slug must match `[a-z0-9][a-z0-9-]{0,59}`. A file that belongs to another session is never overwritten: the name then gets a suffix made from the session id's first 8 characters, and `worklog write` fails when that name is taken too | Committed |
 
-Both are written atomically (a temporary file renamed over the target) with mode 0600, in folders
-created with mode 0700. The day folder path passes through `storage.confine` against `worklog_root`, so
-a year, month or day folder that links out of `worklog_root` is refused. Writing a day file or a task
-file also refuses a year, month or day folder that is a symbolic link at all, also one that points
-inside `worklog_root`, or that exists and is not a folder, and so does the hooks' work log commit: it
-checks the year, month and day folder with `lstat` before it commits from a day folder, and skips that
-day folder and logs the error when one of them is a symbolic link or is not a folder. The day file is not passed through a second redaction when it is written;
-like every file the tool commits, it is scanned again before the commit (section 4).
+Both are written atomically (a temporary file renamed over the target) with mode 0600, in folders created
+with mode 0700. The day folder path passes through `storage.confine` against `worklog_root`, so a year,
+month or day folder that links out of `worklog_root` is refused. Writing a day file or a task file also
+refuses a year, month or day folder that is a symbolic link at all, also one that points inside
+`worklog_root`, or that exists and is not a folder, and so does the hooks' work log commit: it checks the
+year, month and day folder with `lstat` before it commits from a day folder, and skips that day folder and
+logs the error when one of them is a symbolic link or is not a folder. The day file is not passed through a
+second redaction when it is written; like every file the tool commits, it is scanned again before the commit
+(section 4).
 
 On `install` and `uninstall` only, after the changes are printed and confirmed: `~/.claude/settings.json`,
 `~/.claude/ai-memory-lite/install.json`, `~/.claude/ai-memory-lite/settings.backup.json`, and
-`~/.claude/skills/<name>/SKILL.md` and `~/.claude/agents/<name>.md` for each template in the checkout
-(the skills `memory-search`, `memory-save`, `memory-handoff`, `memory-worklog` and `memory-distill`, and
-the agents `memory-worklog` and `memory-distill`). A file is deleted only on `uninstall` or when a newer install no longer ships it; an
-empty parent folder left by a deletion is removed. `uninstall` also removes `~/.claude/skills` and
-`~/.claude/agents` themselves when its deletions leave them empty and they are not symbolic links.
+`~/.claude/skills/<name>/SKILL.md` and `~/.claude/agents/<name>.md` for each template in the checkout (the
+skills `memory-search`, `memory-save`, `memory-handoff`, `memory-worklog` and `memory-distill`, and the
+agents `memory-worklog` and `memory-distill`). A file is deleted only on `uninstall` or when a newer install
+no longer ships it; an empty parent folder left by a deletion is removed. `uninstall` also removes
+`~/.claude/skills` and `~/.claude/agents` themselves when its deletions leave them empty and they are not
+symbolic links.
 
 Deletes and renames under the memory root: when `raw_retention_days` is above 0, a session start
 deletes raw event files in `local/raw/` older than that many days; `handoff cancel` deletes an open
@@ -346,17 +348,17 @@ reminder.
   path appears in them. The two distill lines are in the session-start brief only (not after a
   compaction), when at least one queued session of any project is not handed out to a run.
 - The Stop reason is the one other text from the tool, printed as `{"decision": "block", "reason": ...}`.
-  The work log reminder's wording is fixed: `ai-memory-lite: this session has <n> new events and its work log task file is
-  out of date. Run the memory-worklog skill now in the background with arguments "--project <key>
-  --session <session-id>", then continue or finish as you were.` Besides the number, it carries the
+  The work log reminder's wording is fixed: `ai-memory-lite: this session has <n> new events and its work
+  log task file is out of date. Run the memory-worklog skill now in the background with arguments "--project
+  <key> --session <session-id>", then continue or finish as you were.` Besides the number, it carries the
   project key, as stored in the session state by `slugify_key` (lowercase letters, digits, `.`, `_` and
   `-`), and the session id, which the adapter accepts only as 1 to 128 letters, digits, `_` and `-`; no
-  stored text appears in it. It is sent only when `worklog_root` is set, the reply ends a turn of the main agent (not a reply
-  with `stop_hook_active`, which Claude Code sets on the stop that follows a block, and not a subagent's),
-  at least `worklog_min_new_events` (default 8) prompts, tool results and replies of the main agent
-  arrived since the task file was last written, and no reason was sent in the last
-  `worklog_interval_minutes` (default 20). Events of the tool's own subagents (`agent_type`
-  `memory-worklog` or `memory-distill`) are dropped by the adapter and never counted.
+  stored text appears in it. It is sent only when `worklog_root` is set, the reply ends a turn of the main
+  agent (not a reply with `stop_hook_active`, which Claude Code sets on the stop that follows a block, and
+  not a subagent's), at least `worklog_min_new_events` (default 8) prompts, tool results and replies of the
+  main agent arrived since the task file was last written, and no reason was sent in the last
+  `worklog_interval_minutes` (default 20). Events of the tool's own subagents (`agent_type` `memory-worklog`
+  or `memory-distill`) are dropped by the adapter and never counted.
 - The other Stop reason is the distill reminder, also fixed text with only a number:
   `ai-memory-lite: <n> finished sessions are waiting to be distilled. Run the memory-distill skill now in
   the background, then continue or finish as you were.` It does not need a work log. It is sent at the
@@ -376,16 +378,21 @@ reminder.
   JSON document between the same markers: the session's main-agent events not yet distilled (without
   their `agent`, `cwd` and `session_id`), the paths, titles and kinds of up to 150 of the project's pages
   (no session pages, no proposals), the session's task file and up to 5 entries of Claude Code's built-in
-  memory (section 2). Every text value of an event (`text`, `file_path`, `tool`, `source`), of a page entry,
-  of the task file and of a memory entry is cleaned in this order: control and invisible characters
-  stripped (as for the commands below), marker look-alikes escaped, the config's redaction applied to the
-  whole text, any line that is `AIML_PAGE` or `AIML_TASK` once surrounding white space is removed turned
-  into `[AIML_PAGE]` or `[AIML_TASK]`, and only then cut: prompts to 2,000 characters, replies to 1,000,
-  tool result text to 200, paths, tool names, sources, titles and kinds to 200, the task file to 3,000 and
-  a memory entry to 800. The project key and session id come from the validated queue line. When the whole would not
-  fit, page entries and then events are left out, keeping the first prompt (cut to fit if needed) and the
-  newest events, so the printed text, markers and final newline included, is at most 28,000 characters
-  (`CONTEXT_MAX_CHARS`). The whole document is escaped again when it is wrapped.
+  memory (section 2). Every text value of an event (`text`, `file_path`, `tool`, `source`), of a page
+  entry, of the task file and of a memory entry is cleaned in this order: control and invisible
+  characters stripped (as for the commands below), marker look-alikes escaped, the config's redaction
+  applied to the whole text, any line that is `AIML_PAGE` or `AIML_TASK` once surrounding white space is
+  removed turned into `[AIML_PAGE]` or `[AIML_TASK]`, and only then cut. A cut keeps the first N
+  characters and adds `…`, so a cut value is N + 1 characters long. N is 2,000 for the text of a prompt,
+  1,000 for the text of a reply and 200 for the text of a tool result (the text of other events, such as
+  session start, compaction and session end, is not cut here); 200 for paths, tool names, sources,
+  titles and kinds; 3,000 for the task file; and 800 for a memory entry. The project key and session id
+  come from the validated queue line. When the whole would not fit, page entries and then events are
+  left out, keeping the first prompt (cut to fit if needed) and the newest events, so the printed text,
+  markers and final newline included, is at most 28,000 characters (`CONTEXT_MAX_CHARS`). Events left
+  out this way are still counted as handed out: `distill done` marks every event up to the end of the
+  context as distilled, including middle events dropped to fit, and those are never shown to a job
+  (section 9). The whole document is escaped again when it is wrapped.
 - `aiml distill next --json` prints, outside the markers, a JSON array of the project key, session id
   and queue time of each session it hands out, all read from queue lines that are skipped unless the key
   is a slug, the id matches the session id pattern and the time is a valid timestamp; without `--json`
@@ -447,14 +454,14 @@ reminder.
   `recent` and `pending list` and `show` are not gated, for any project (section 9).
 - The commands print stored text only inside the same markers: `handoff list` and `claim`, `page read`,
   `pending list` and `show` and the blocks `pending approve` and `reject` show, `search` (also with
-  `--json`), `recent`, `worklog context` and `distill context`. Outside the markers the commands print only fixed text with validated paths, ids and numbers filled in
-  (for example `[]`, `no results`, `no pages`, `written <path>`, `proposed <path> as <id>: ...`,
-  `approved <n>`, the `<id>: +N -M lines` counts and the `y/N` question).
-  Every one of these commands first strips control and invisible characters from the stored text (C0
-  controls other than tab and newline, C1 controls, DEL, ESC, the Unicode categories `Cf`, `Co`, `Cn`,
-  `Zl` and `Zp`, and default-ignorable code points); `search` cuts each snippet to 400
-  characters before marker look-alikes are escaped, so an escaped snippet can come out slightly longer,
-  and `--json` escapes each field before encoding, so the output stays valid JSON.
+  `--json`), `recent`, `worklog context` and `distill context`. Outside the markers the commands print only
+  fixed text with validated paths, ids and numbers filled in (for example `[]`, `no results`, `no pages`,
+  `written <path>`, `proposed <path> as <id>: ...`, `approved <n>`, the `<id>: +N -M lines` counts and the
+  `y/N` question). Every one of these commands first strips control and invisible characters from the stored
+  text (C0 controls other than tab and newline, C1 controls, DEL, ESC, the Unicode categories `Cf`, `Co`,
+  `Cn`, `Zl` and `Zp`, and default-ignorable code points); `search` cuts each snippet to 400 characters
+  before marker look-alikes are escaped, so an escaped snippet can come out slightly longer, and `--json`
+  escapes each field before encoding, so the output stays valid JSON.
 
 Protected pages and the approval gate:
 
@@ -533,15 +540,15 @@ Protected pages and the approval gate:
 | Work log commits use their own lock unless both roots share one repository | `tests/test_cli_worklog.py::WorklogCommitLockTests::test_separate_repositories_use_a_worklog_lock`, `tests/test_cli_worklog.py::WorklogCommitLockTests::test_shared_repository_uses_the_memory_lock`, `tests/test_cli_worklog.py::WorklogCommandTests::test_commit_uses_the_worklog_lock_folder`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_commit_uses_the_work_log_lock` |
 | Work log git runs inside the hook deadline, after the capture commit; misses are counted and shown; a work log failure never stops capture | `tests/test_hooks_worklog.py::CommitHookTests::test_commits_get_the_remaining_budget`, `tests/test_hooks_worklog.py::CommitHookTests::test_no_commit_is_attempted_without_budget`, `tests/test_hooks_worklog.py::CommitHookTests::test_worklog_commit_is_skipped_when_capture_used_the_budget`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_budget_misses_are_reported_once_at_three`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_timeouts_count_and_locked_neither_counts_nor_resets`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_refresh_skipped_for_budget_counts_a_miss`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_git_error_is_logged_and_the_hook_returns`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_skipped_and_unstaged_files_are_logged`, `tests/test_hooks_worklog.py::DayFileHookTests::test_worklog_failure_does_not_stop_capture`, `tests/test_hooks_latency.py::BusyWorklogDayLatencyTests::test_stop_and_brief_stay_inside_their_bounds` |
 | Git writes interrupted by the hook alarm are recorded and recovered; a timed-out commit halves the next batch, which then doubles back | `tests/test_gitrepo.py::CommitPathsTests::test_an_add_interrupted_by_the_hook_deadline_is_recorded_and_unstaged_by_the_next_call`, `tests/test_gitrepo.py::CommitPathsTests::test_a_commit_interrupted_by_the_hook_deadline_is_recorded_and_unstaged_by_the_next_call`, `tests/test_gitrepo.py::CommitContentsRecoveryTests::test_an_update_ref_interrupted_by_the_hook_deadline_is_recorded_and_reconciled`, `tests/test_gitrepo.py::CommitPathsTests::test_a_timeout_halves_the_next_batch`, `tests/test_gitrepo.py::CommitPathsTests::test_a_limited_commit_doubles_the_batch_size`, `tests/test_gitrepo.py::CommitPathsTests::test_an_active_session_drains_a_limited_backlog` |
-| The day file is written by code, skips raw files last modified before the day and keeps an existing file | `tests/test_hooks_worklog.py::LocalDayHookTests::test_turn_crossing_midnight_rebuilds_both_days`, `tests/test_worklog.py::CollectTests::test_skips_raw_files_last_modified_before_the_day`, `tests/test_worklog.py::WriteDayFileTests::test_day_without_sessions_keeps_existing_file`, `tests/test_hooks_worklog.py::DayFileHookTests::test_reply_rewrites_day_file_with_both_projects`, `tests/test_hooks_worklog.py::CommitHookTests::test_failed_yesterday_rebuild_is_tried_once_per_local_day` |
+| The day file is written by code, skips raw files last modified before the day and keeps an existing file; a failed rebuild of the day before is not retried in the same local day (the retry after the alarm cuts it, section 2, has no test) | `tests/test_hooks_worklog.py::LocalDayHookTests::test_turn_crossing_midnight_rebuilds_both_days`, `tests/test_worklog.py::CollectTests::test_skips_raw_files_last_modified_before_the_day`, `tests/test_worklog.py::WriteDayFileTests::test_day_without_sessions_keeps_existing_file`, `tests/test_hooks_worklog.py::DayFileHookTests::test_reply_rewrites_day_file_with_both_projects`, `tests/test_hooks_worklog.py::CommitHookTests::test_failed_yesterday_rebuild_is_tried_once_per_local_day` |
 | Task files are redacted, their frontmatter is the tool's, and another session's file is never overwritten | `tests/test_worklog.py::WriteTaskTests::test_secret_is_scrubbed`, `tests/test_worklog.py::WriteTaskTests::test_frontmatter_from_the_caller_is_discarded`, `tests/test_worklog.py::WriteTaskTests::test_other_session_never_overwrites`, `tests/test_worklog.py::WriteTaskTests::test_bad_input_is_rejected`, `tests/test_worklog.py::WriteTaskTests::test_slug_escaping_the_day_folder_is_rejected` |
-| Work log reads, writes and hook commits do not follow symbolic links below `worklog_root`, and a year, month or day path that is not a folder does not stop today's commit | `tests/test_worklog.py::WriteTaskTests::test_symlinked_day_folder_is_rejected`, `tests/test_worklog.py::WriteTaskTests::test_symlinked_day_folder_inside_the_root_is_refused`, `tests/test_worklog.py::WriteDayFileTests::test_symlinked_folder_inside_the_root_is_refused`, `tests/test_hooks_worklog.py::CommitHookTests::test_symlinked_day_folder_is_not_committed`, `tests/test_hooks_worklog.py::CommitHookTests::test_symlinked_month_folder_is_not_committed`, `tests/test_worklog.py::WriteTaskTests::test_scan_skips_entries_that_are_not_regular_files`, `tests/test_worklog.py::TaskContextTests::test_linked_task_file_is_not_read_through_a_symlink`, `tests/test_search_worklog.py::WorklogSearchTests::test_symlinked_day_folder_is_skipped`, `tests/test_search_worklog.py::WorklogSearchTests::test_symlinked_and_non_regular_task_files_are_skipped`, `tests/test_hooks_worklog.py::CommitHookTests::test_file_where_yesterdays_month_folder_should_be_does_not_stop_todays_commit` |
+| Work log reads, writes and hook commits do not follow symbolic links below `worklog_root`, and a file where yesterday's month folder should be does not stop today's commit | `tests/test_worklog.py::WriteTaskTests::test_symlinked_day_folder_is_rejected`, `tests/test_worklog.py::WriteTaskTests::test_symlinked_day_folder_inside_the_root_is_refused`, `tests/test_worklog.py::WriteDayFileTests::test_symlinked_folder_inside_the_root_is_refused`, `tests/test_hooks_worklog.py::CommitHookTests::test_symlinked_day_folder_is_not_committed`, `tests/test_hooks_worklog.py::CommitHookTests::test_symlinked_month_folder_is_not_committed`, `tests/test_worklog.py::WriteTaskTests::test_scan_skips_entries_that_are_not_regular_files`, `tests/test_worklog.py::TaskContextTests::test_linked_task_file_is_not_read_through_a_symlink`, `tests/test_search_worklog.py::WorklogSearchTests::test_symlinked_day_folder_is_skipped`, `tests/test_search_worklog.py::WorklogSearchTests::test_symlinked_and_non_regular_task_files_are_skipped`, `tests/test_hooks_worklog.py::CommitHookTests::test_file_where_yesterdays_month_folder_should_be_does_not_stop_todays_commit` |
 | Search finds only the searched project's task files | `tests/test_search_worklog.py::WorklogSearchTests::test_entries_are_this_projects_task_files_only` |
 | The work log Stop reason is fixed text, sent at most once per interval, never on a stop that follows a block, and counts only the main agent's activity | `tests/test_worklog.py::StopCheckTests::test_fires_at_threshold_with_exact_text`, `tests/test_worklog.py::StopCheckTests::test_does_not_fire_twice_inside_interval`, `tests/test_worklog.py::StopCheckTests::test_does_not_fire_when_stop_hook_active`, `tests/test_worklog.py::StopCheckTests::test_subagent_and_housekeeping_events_do_not_count`, `tests/test_hooks_worklog.py::StopHookTests::test_blocks_once_then_waits_for_the_interval`, `tests/test_hooks_worklog.py::StopHookTests::test_stop_hook_active_never_blocks`, `tests/test_adapter_claude_code.py::RenderTests::test_block_envelope` |
 | `worklog context` output is fenced, stripped, escaped, free of heredoc delimiter lines and bounded | `tests/test_cli_worklog.py::WorklogCommandTests::test_context_escapes_markers_and_hidden_characters`, `tests/test_cli_worklog.py::WorklogCommandTests::test_context_rewrites_heredoc_delimiter_lines`, `tests/test_worklog.py::TaskContextTests::test_context_is_bounded` |
 | The `memory-worklog` templates run only the two `worklog` commands and guard the heredoc and the retry | `tests/test_worklog_templates.py::TemplateTests::test_template_commands_are_only_the_tool`, `tests/test_worklog_templates.py::TemplateTests::test_agent_template_guards_the_heredoc_and_the_retry` |
 | A session is queued once while it waits, again only with enough new main-agent events; damaged queue lines are skipped and a damaged claims file counts as no leases; concurrent writers queue it once | `tests/test_distill.py::QueueTest::test_enqueue_once`, `tests/test_distill.py::QueueTest::test_processed_session_can_be_queued_again`, `tests/test_distill.py::QueueTest::test_damaged_lines_are_skipped`, `tests/test_distill.py::ShouldEnqueueTest::test_subagent_events_do_not_count`, `tests/test_distill.py::ConcurrentEnqueueTest::test_same_session_from_many_processes_is_queued_once`, `tests/test_distill.py::ClaimTest::test_damaged_claims_file_counts_as_no_leases`, `tests/test_hooks_distill.py::DistillWiringTest::test_own_subagent_payloads_are_never_queued` |
-| A handed-out session is leased for 30 minutes, never to two runs at once, and `distill done` marks only the events the run was shown | `tests/test_distill.py::ClaimTest::test_claim_expires_after_lease`, `tests/test_distill.py::ClaimTest::test_parallel_claims_do_not_overlap`, `tests/test_distill.py::ContextTest::test_slow_first_run_cannot_mark_events_it_was_not_shown`, `tests/test_cli_distill.py::DistillCommandTest::test_done_records_the_count_handed_out_not_the_current_count` |
+| A handed-out session is leased for 30 minutes, never to two runs at once, and `distill done` marks only the events `distill context` covered, so events that arrive later stay queued (events dropped to fit the size cap are covered, see section 6) | `tests/test_distill.py::ClaimTest::test_claim_expires_after_lease`, `tests/test_distill.py::ClaimTest::test_parallel_claims_do_not_overlap`, `tests/test_distill.py::ContextTest::test_slow_first_run_cannot_mark_events_it_was_not_shown`, `tests/test_cli_distill.py::DistillCommandTest::test_done_records_the_count_handed_out_not_the_current_count` |
 | The session-start sweep reads only the last 7 days, stops at its cap and logs it, skips linked raw files, parses only files with enough new lines, and leaves active and resumed sessions alone | `tests/test_distill.py::SweepTest::test_sessions_outside_the_window_are_not_read`, `tests/test_distill.py::SweepTest::test_stop_at_already_past_queues_nothing_and_logs_once`, `tests/test_distill.py::SweepTest::test_raw_file_linked_outside_the_root_is_skipped`, `tests/test_distill.py::SweepTest::test_processed_session_with_few_new_lines_is_not_parsed`, `tests/test_distill.py::SweepTest::test_active_session_is_left_alone`, `tests/test_hooks_distill.py::DistillWiringTest::test_resumed_session_is_not_swept`, `tests/test_distill.py::SweepLatencyTest::test_sweep_of_ten_thousand_raw_files_stays_within_its_cap`, `tests/test_hooks_latency.py::SweepLatencyTests::test_session_start_with_a_large_raw_store_stays_inside_its_bound` |
 | `distill context` output is fenced, stripped, escaped, redacted, free of heredoc delimiter lines, without proposals, and at most 28,000 characters | `tests/test_cli_distill.py::DistillCommandTest::test_context_prints_json_for_a_queued_session`, `tests/test_distill.py::ContextTest::test_nothing_unredacted_leaves_the_tool`, `tests/test_distill.py::ContextTest::test_events_are_redacted_and_trimmed_to_main_session`, `tests/test_distill.py::ContextTest::test_existing_pages_are_titles_and_paths_without_pending`, `tests/test_distill.py::ContextTest::test_stored_text_is_cleaned_of_markers_and_hidden_characters`, `tests/test_distill.py::ContextTest::test_heredoc_delimiter_lines_are_rewritten_in_every_string`, `tests/test_distill.py::ContextTest::test_context_is_bounded_and_keeps_first_prompt_and_newest`, `tests/test_distill.py::ContextTest::test_wrapped_context_fits_the_output_limit`, `tests/test_distill.py::ContextTest::test_maximal_context_fits_the_output_limit_and_keeps_newest_events`, `tests/test_distill.py::ContextTest::test_missing_raw_file_gives_empty_events` |
 | In `distill context`, `worklog context`, `page read` and `search`, redaction runs on the cleaned text before any cut, so a secret split by a hidden character or by the cut is still found | `tests/test_distill.py::ContextTest::test_secret_split_by_a_hidden_character_is_redacted`, `tests/test_cli_worklog.py::WorklogCommandTests::test_context_redacts_a_secret_joined_by_cleaning`, `tests/test_cli_worklog.py::WorklogCommandTests::test_context_redacts_a_tool_result_before_cutting_it`, `tests/test_cli_pages.py::PageCommandTests::test_read_redacts_a_secret_joined_by_cleaning`, `tests/test_cli_pages.py::SearchOutputSafetyTests::test_secret_joined_by_cleaning_is_redacted_in_both_forms`, `tests/test_cli_pages.py::SearchOutputSafetyTests::test_snippet_window_dropping_the_bearer_keyword_is_redacted` |
@@ -594,10 +601,10 @@ paths chosen at install time, it adds one hook group per event:
 
 The allow rule exists so that the `memory-worklog` subagent, which runs in the background, can run
 `worklog context` and `worklog write` without a prompt (a prompt from it would interrupt the owner's
-session, section 6), that the `memory-distill` subagent, also in the background, can run `distill`,
-`page read`, `search`, `page propose`, `worklog write` and `pending list` without a prompt, and that the installed skills can run `search`, `page`, `recent` and `handoff`
-commands without a prompt. The `pending` deny rules are a second layer in front of the terminal check of
-`pending approve` and `pending reject`.
+session, section 6), that the `memory-distill` subagent, also in the background, can run `distill`, `page read`, `search`,
+`page propose`, `worklog write` and `pending list` without a prompt, and that the installed skills can run
+`search`, `page`, `recent` and `handoff` commands without a prompt. The `pending` deny rules are a second
+layer in front of the terminal check of `pending approve` and `pending reject`.
 
 Templates. Each `SKILL.md.tmpl` and `.md.tmpl` in the checkout is filled in by plain text replacement:
 `{{AIML}}` becomes the command prefix `<python> <tool_dir>/aiml.py`, and `{{MODEL_WORKLOG}}` and
@@ -786,6 +793,19 @@ root), so any other writer of it, such as an agent shell command outside the all
 permission prompt, can do the same. Proposals stay inert until a person approves them at a terminal;
 the owner sees them in `pending_by_project` in `aiml status` and in the brief of that project.
 
+**Events dropped to fit the context are marked as distilled.** When a session's new events do not fit
+the 28,000 character context, `distill context` leaves out middle events (it keeps the first prompt and
+the newest events), but it records every new event as handed out, and `distill done` then marks them all
+as distilled. The events left out are never shown to a distill job; they stay in the raw file, the
+session page and search. This is accepted: a later context for the same session holds only newer
+events.
+
+**The distill queue files only grow.** `distill-queue.jsonl` and `distilled.jsonl` are append-only and
+never compacted, and they are read whole at every session start (sweep and brief), at every main-agent
+Stop until the session's distill reminder was sent, at session end, by `aiml status`, by the `distill`
+commands and by every `page propose --session`. Each queued or distilled session adds one short line,
+so growth is slow, but nothing removes old lines.
+
 **The distill job costs model time, and may start twice.** The `memory-distill` subagent runs on
 `models.distill` (default `opus`) in the background, in the owner's Claude Code session and account; each
 run reads up to `distill_max_sessions_per_run` (default 3) sessions of up to 28,000 characters each, plus
@@ -805,11 +825,12 @@ session end.
 
 **The Stop reminder can be lost.** The Stop hook stores the time of a reminder in the session state
 (`last_stop_block_ts`) before the hook prints it. If the 2 second alarm fires in that narrow window
-before the hook prints, or writing to standard output fails, the hook prints `{}` and the next reminder
-waits `worklog_interval_minutes`. The distill reminder is marked the same way (`distill_requested`) and
-is sent at most once per session, so a lost one is not sent again in that session; the brief of the next
-session start still carries the distill instruction while sessions are waiting. Claude Code may also not act on a reminder it receives; the day file
-is still written by code, and the task file then stays out of date until a later reminder is followed.
+before the hook prints, or writing to standard output fails, the hook prints `{}` and the next reminder waits
+`worklog_interval_minutes`. The distill reminder is marked the same way (`distill_requested`) and is sent at
+most once per session, so a lost one is not sent again in that session; the brief of the next session start
+still carries the distill instruction while sessions are waiting. Claude Code may also not act on a reminder
+it receives; the day file is still written by code, and the task file then stays out of date until a later
+reminder is followed.
 
 **A pseudo-terminal defeats the terminal check.** An agent can run `install --yes`, `uninstall --yes`,
 a `handoff` or `page` command with `--file` or another project, `worklog write --file`, or
@@ -914,19 +935,19 @@ below it are refused. The manifest lives under `~/.claude`, which the agent can 
 to list one of your own skills together with the correct hash of its current content can make
 `uninstall` delete that skill.
 
-**Broad exception handlers.** Only these places catch `Exception`: in `aiml/cli.py`, the hook runner
-(so that a failure prints `{}` and exits 0), the commit step after the hook output (so that a commit
-failure is logged), and the stderr fallback for hook errors without a config; in `aiml/hooks.py`, the
-three work log steps of a hook (the day file rewrite, the Stop check and the work log commit), each of
-which logs the error so that a work log failure never stops capture, the session page or the handoff,
-and `_guard`, which wraps each distill step of a hook (the idle sweep, the count for the brief, the
-queueing at session end and the distill Stop check) and logs the error, so that a distill failure never
-costs the brief or capture;
-in `aiml/health.py`, `log_error`, which is the error handler and must never raise, and the conversion of
-an error to text. `aiml/storage.py` catches `BaseException` in `write_atomic` only to remove its
-temporary file, and re-raises; `aiml/distill.py` catches it once, when taking the distill lock fails or
-is interrupted, only to close the lock file, and re-raises. `aiml/gitrepo.py` catches `BaseException` in four places only to record a
-git write left running when the hook's alarm interrupts the wait for it, and re-raises.
+**Broad exception handlers.** Only these places catch `Exception`: in `aiml/cli.py`, the hook runner (so
+that a failure prints `{}` and exits 0), the commit step after the hook output (so that a commit failure is
+logged), and the stderr fallback for hook errors without a config; in `aiml/hooks.py`, the three work log
+steps of a hook (the day file rewrite, the Stop check and the work log commit), each of which logs the error
+so that a work log failure never stops capture, the session page or the handoff, and `_guard`, which wraps
+each distill step of a hook (the idle sweep, the count for the brief, the queueing at session end and the
+distill Stop check) and logs the error, so that a distill failure never costs the brief or capture; in
+`aiml/health.py`, `log_error`, which is the error handler and must never raise, and the conversion of an
+error to text. `aiml/storage.py` catches `BaseException` in `write_atomic` only to remove its temporary
+file, and re-raises; `aiml/distill.py` catches it once, when taking the distill lock fails or is
+interrupted, only to close the lock file, and re-raises. `aiml/gitrepo.py` catches `BaseException` in four
+places only to record a git write left running when the hook's alarm interrupts the wait for it, and
+re-raises.
 
 ## 10. How to check these claims
 
