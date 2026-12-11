@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import fcntl
 import io
 import os
@@ -8,8 +9,8 @@ import unittest
 from typing import Any, List, Tuple
 from unittest import mock
 
-from aiml import cli, gitrepo
-from aiml.brief import wrap_untrusted
+from aiml import cli, gitrepo, pages
+from aiml.brief import UNTRUSTED_OPEN, wrap_untrusted
 from aiml.gitrepo import CommitResult, GitError
 from aiml.redact import Redactor
 from tests import support
@@ -480,6 +481,108 @@ class NoRepositoryTests(unittest.TestCase):
         self.assertEqual((code, out), (0, "written notes/x.md\n"))
         self.assertEqual(err, "aiml: not committed (memory root is not in a git repository)\n")
         self.assertTrue((self.fx.project_dir() / "notes" / "x.md").exists())
+
+
+class PendingCommandTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self, with_git=True)
+        enter_work(self, self.fx)
+        run_main("page", "write", "_rules/always-utc.md", "--project", "shop-api", stdin=RULE_TEXT)
+        self.target = self.fx.project_dir() / "_rules" / "always-utc.md"
+        self.pending = self.fx.project_dir() / "_pending" / "_rules--always-utc.md"
+
+    def _as_terminal(self, *argv: str, answer: str) -> Tuple[int, str, str]:
+        with mock.patch.object(cli, "_is_interactive", return_value=True):
+            return run_main(*argv, stdin=answer)
+
+    def test_list_and_show(self) -> None:
+        code, out, _ = run_main("pending", "list", "--project", "shop-api")
+        self.assertEqual(
+            (code, out),
+            (0, wrap_untrusted("_rules--always-utc\twrite\t_rules/always-utc.md\tdirect write to a protected page")
+             + "\n"),
+        )
+        code, out, _ = run_main("pending", "show", "_rules--always-utc", "--project", "shop-api")
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith(
+            UNTRUSTED_OPEN + "\nid: _rules--always-utc\ntarget: _rules/always-utc.md\naction: write\n"))
+        self.assertIn("\n--- /dev/null\n+++ b/_rules/always-utc.md\n", out)
+        self.assertIn("\n+Use UTC.", out)
+        self.assertEqual(run_main("pending", "show", "nope", "--project", "shop-api")[0], 1)
+
+    def test_approve_and_reject_refuse_without_a_terminal(self) -> None:
+        for action in ("approve", "reject"):
+            with self.subTest(action=action):
+                code, out, err = run_main("pending", action, "--all", "--project", "shop-api", stdin="y\n")
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("interactive terminal", err)
+                self.assertFalse(self.target.exists())
+                self.assertTrue(self.pending.exists())
+
+    def test_approve_in_a_terminal_with_yes(self) -> None:
+        code, out, _ = self._as_terminal("pending", "approve", "_rules--always-utc", "--project", "shop-api",
+                                         answer="y\n")
+        self.assertEqual(code, 0)
+        self.assertIn("+Use UTC.", out)
+        self.assertIn("Approve 1 proposal(s)? [y/N] ", out)
+        self.assertTrue(out.endswith("approved 1\n"))
+        self.assertEqual(self.target.read_text(encoding="utf-8"), RULE_TEXT)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.fx.dirty(), [])
+        self.assertEqual(self.fx.last_subject(), "pending(shop-api): approve 1")
+
+    def test_any_other_answer_exits_2_and_changes_nothing(self) -> None:
+        for answer in ("n\n", "\n", "", "maybe\n"):
+            with self.subTest(answer=answer):
+                code, _, err = self._as_terminal("pending", "approve", "--all", "--project", "shop-api",
+                                                 answer=answer)
+                self.assertEqual(code, 2)
+                self.assertIn("refused", err)
+                self.assertFalse(self.target.exists())
+                self.assertTrue(self.pending.exists())
+
+    def test_reject_in_a_terminal_with_yes(self) -> None:
+        code, out, _ = self._as_terminal("pending", "reject", "--all", "--project", "shop-api", answer="YES\n")
+        self.assertEqual(code, 0)
+        self.assertTrue(out.endswith("rejected 1\n"))
+        self.assertFalse(self.target.exists())
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.fx.dirty(), [])
+        self.assertEqual(self.fx.last_subject(), "pending(shop-api): reject 1")
+
+    def test_bad_selection_exits_1(self) -> None:
+        for argv in (("pending", "approve", "--project", "shop-api"),
+                     ("pending", "approve", "nope", "--project", "shop-api"),
+                     ("pending", "approve", "../../x", "--project", "shop-api"),
+                     ("pending", "reject", "--all", "--project", "empty-project")):
+            with self.subTest(argv=argv):
+                code, _, err = self._as_terminal(*argv, answer="y\n")
+                self.assertEqual(code, 1)
+                self.assertTrue(err.startswith("aiml: "))
+        self.assertTrue(self.pending.exists())
+
+    def test_a_proposal_changed_at_the_prompt_is_refused_without_echoing_it(self) -> None:
+        def swap(prompt: str) -> str:
+            self.pending.write_text("---\nquokka: 1\nquokka: 2\n---\n\nhidden\n", encoding="utf-8")
+            return "y"
+
+        with mock.patch("builtins.input", side_effect=swap):
+            code, _, err = self._as_terminal("pending", "approve", "--all", "--project", "shop-api", answer="")
+        self.assertEqual(code, 1)
+        self.assertEqual(err.count("\n"), 1)
+        self.assertTrue(err.startswith("aiml: "))
+        self.assertNotIn("quokka", err)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.fx.last_subject(), "pending(shop-api): propose _rules/always-utc.md")
+
+    def test_control_characters_are_stripped_before_printing(self) -> None:
+        listed = pages.list_pending(self.fx.paths, self.fx.key)
+        forged = dataclasses.replace(listed[0], reason="a\x1b[2Kb\x07c\x7fd\r\te")
+        with mock.patch.object(cli.pages, "list_pending", return_value=[forged]):
+            code, out, _ = run_main("pending", "list", "--project", "shop-api")
+        self.assertEqual(
+            (code, out), (0, wrap_untrusted("_rules--always-utc\twrite\t_rules/always-utc.md\ta[2Kbcd\te") + "\n")
+        )
 
 
 if __name__ == "__main__":

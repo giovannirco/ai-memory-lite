@@ -47,6 +47,11 @@ COMMIT_TIMEOUT_SECONDS = 10.0
 LOCK_RETRY_SECONDS = 5.0
 LOCK_RETRY_INTERVAL_SECONDS = 0.1
 HEAD_CHECK_TIMEOUT_SECONDS = 10.0
+_PENDING_NEEDS_TERMINAL = "pending {} needs an interactive terminal on stdin and stdout; run it yourself in a terminal"
+_PENDING_REFUSED = "refused, nothing changed"
+_PENDING_PROMPTS = {"approve": "Approve", "reject": "Reject"}
+_PENDING_DONE = {"approve": "approved", "reject": "rejected"}
+_HIDDEN_CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f]")
 
 
 class _Deadline(BaseException):
@@ -548,6 +553,109 @@ def _page_propose(config: Config, paths: MemoryPaths, key: str, parsed: argparse
     return 0
 
 
+def _is_interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _printable(text: str) -> str:
+    return _HIDDEN_CONTROLS.sub("", text)
+
+
+def _print_untrusted(text: str) -> None:
+    sys.stdout.write(wrap_untrusted(_printable(text)) + "\n")
+
+
+def _proposal_block(paths: MemoryPaths, key: str, proposal: pages.Proposal) -> str:
+    lines = [f"id: {proposal.id}", f"target: {proposal.target}", f"action: {proposal.action}",
+             f"reason: {proposal.reason}"]
+    if proposal.session_id is not None:
+        lines.append(f"session: {proposal.session_id}")
+    lines.append(f"created: {proposal.created}")
+    return "\n".join(lines) + "\n\n" + pages.proposal_diff(paths, key, proposal)
+
+
+def _no_proposal(key: str, proposal_id: str) -> _UserError:
+    return _UserError(f"no pending proposal {proposal_id!r} in project {key}")
+
+
+def _selected(key: str, listed: Sequence[pages.Proposal], ids: Sequence[str],
+              select_all: bool) -> List[pages.Proposal]:
+    if select_all == bool(ids):
+        raise _UserError("give the proposal ids or --all")
+    if not listed:
+        raise _UserError(f"nothing is pending in project {key}")
+    if select_all:
+        return list(listed)
+    by_id = {proposal.id: proposal for proposal in listed}
+    for proposal_id in ids:
+        if proposal_id not in by_id:
+            raise _no_proposal(key, proposal_id)
+    return [by_id[proposal_id] for proposal_id in dict.fromkeys(ids)]
+
+
+def _approved_contents(paths: MemoryPaths, key: str, changed: Sequence[str], written: Mapping[str, Optional[str]],
+                       now: str) -> Dict[Path, Optional[bytes]]:
+    project = paths.project_dir(key)
+    log_contents = _log_contents(paths, key, now)
+    log_names = {file.name for file in log_contents}
+    contents: Dict[Path, Optional[bytes]] = {}
+    for name in changed:
+        if name in log_names:
+            continue
+        text = written.get(name)
+        contents[project / name] = text.encode("utf-8") if text is not None else None
+    contents.update(log_contents)
+    return contents
+
+
+def _decide(config: Config, paths: MemoryPaths, key: str, action: str,
+            chosen: Sequence[pages.Proposal]) -> int:
+    _print_untrusted("\n\n".join(_proposal_block(paths, key, proposal) for proposal in chosen))
+    count = len(chosen)
+    if not _answered_yes(f"{_PENDING_PROMPTS[action]} {count} proposal(s)? [y/N] "):
+        sys.stderr.write("aiml: " + _PENDING_REFUSED + "\n")
+        return 2
+    ids = [proposal.id for proposal in chosen]
+    if action == "approve":
+        written = {proposal.target: pages.approved_text(proposal) for proposal in chosen}
+        now = utc_now()
+        redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+        changed = pages.approve(paths, key, ids, {proposal.id: proposal.digest for proposal in chosen}, redactor, now)
+        contents = _approved_contents(paths, key, changed, written, now)
+    else:
+        changed = pages.reject(paths, key, ids)
+        contents = {paths.project_dir(key) / name: None for name in changed}
+    _commit_files(config, paths, contents, f"pending({key}): {action} {count}")
+    sys.stdout.write(f"{_PENDING_DONE[action]} {count}\n")
+    return 0
+
+
+def _run_pending(config: Config, parsed: argparse.Namespace) -> int:
+    try:
+        return _run_pending_action(config, parsed)
+    except (PageError, FrontmatterError) as error:
+        raise _UserError(f"pending {parsed.action}: a proposal or its target cannot be used; "
+                         "see aiml pending list") from error
+
+
+def _run_pending_action(config: Config, parsed: argparse.Namespace) -> int:
+    key = _project_key(parsed.project)
+    paths = MemoryPaths(config.memory_root)
+    listed = pages.list_pending(paths, key)
+    if parsed.action == "list":
+        if listed:
+            _print_untrusted("\n".join(f"{proposal.id}\t{proposal.action}\t{proposal.target}\t{proposal.reason}"
+                                       for proposal in listed))
+        return 0
+    if parsed.action == "show":
+        found = [proposal for proposal in listed if proposal.id == parsed.id]
+        if not found:
+            raise _no_proposal(key, parsed.id)
+        _print_untrusted(_proposal_block(paths, key, found[0]))
+        return 0
+    return _decide(config, paths, key, parsed.action, _selected(key, listed, parsed.ids, parsed.all))
+
+
 def _run_page(config: Config, parsed: argparse.Namespace) -> int:
     try:
         return _run_page_action(config, parsed)
@@ -584,14 +692,18 @@ def _print_changes(changes: Sequence[InstallChange]) -> None:
         sys.stdout.write("".join(line + "\n" for line in diff))
 
 
-def _confirmed(skip_question: bool) -> bool:
-    if skip_question:
-        return True
+def _answered_yes(prompt: str) -> bool:
     try:
-        answer = input(_CONFIRM_PROMPT)
+        answer = input(prompt)
     except EOFError:
         return False
     return answer.strip().lower() in ("y", "yes")
+
+
+def _confirmed(skip_question: bool) -> bool:
+    if skip_question:
+        return True
+    return _answered_yes(_CONFIRM_PROMPT)
 
 
 def _run_install(config: Config, uninstall: bool, skip_question: bool) -> int:
@@ -646,6 +758,18 @@ def _build_parser() -> argparse.ArgumentParser:
             page_action.add_argument("--reason", required=True)
             page_action.add_argument("--session")
             page_action.add_argument("--delete", action="store_true")
+    pending = commands.add_parser("pending")
+    pending_actions = pending.add_subparsers(dest="action", required=True)
+    pending_list = pending_actions.add_parser("list")
+    pending_list.add_argument("--project")
+    pending_show = pending_actions.add_parser("show")
+    pending_show.add_argument("id")
+    pending_show.add_argument("--project")
+    for name in ("approve", "reject"):
+        decision = pending_actions.add_parser(name)
+        decision.add_argument("ids", nargs="*")
+        decision.add_argument("--all", action="store_true")
+        decision.add_argument("--project")
     for name in ("install", "uninstall"):
         command = commands.add_parser(name)
         command.add_argument("--agent", required=True, choices=[_AGENT])
@@ -656,6 +780,9 @@ def _build_parser() -> argparse.ArgumentParser:
 def _run_command(parsed: argparse.Namespace) -> int:
     if parsed.command in ("install", "uninstall") and not sys.stdin.isatty():
         _fail(_NEEDS_TERMINAL)
+        return 2
+    if parsed.command == "pending" and parsed.action in ("approve", "reject") and not _is_interactive():
+        _fail(_PENDING_NEEDS_TERMINAL.format(parsed.action))
         return 2
     try:
         config = load_config()
@@ -668,6 +795,8 @@ def _run_command(parsed: argparse.Namespace) -> int:
             return _run_handoff(config, parsed)
         if parsed.command == "page":
             return _run_page(config, parsed)
+        if parsed.command == "pending":
+            return _run_pending(config, parsed)
         return _run_install(config, parsed.command == "uninstall", parsed.yes)
     except (_UserError, HandoffError, InstallError, ConfinementError, PageError, FrontmatterError, OSError) as error:
         return _fail(str(error))
