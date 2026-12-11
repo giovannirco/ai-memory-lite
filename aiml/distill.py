@@ -289,7 +289,10 @@ def _waiting_item(paths: MemoryPaths, session_id: str) -> Optional[QueueItem]:
 def _append_done(paths: MemoryPaths, item: QueueItem, events_seen: int) -> None:
     line = {"done": max(utc_now(), item.enqueued), "events_seen": events_seen, "session_id": item.session_id}
     append_line(_done_file(paths), json.dumps(line, sort_keys=True))
-    _compact(paths)
+    try:
+        _compact(paths)
+    except (OSError, ValueError) as error:
+        health.log_error(paths, "distill.compact", error)
 
 
 def _raw_session_ids(paths: MemoryPaths) -> Optional[Set[str]]:
@@ -297,11 +300,14 @@ def _raw_session_ids(paths: MemoryPaths) -> Optional[Set[str]]:
     try:
         with os.scandir(paths.raw_root()) as roots:
             project_keys = [entry.name for entry in roots if entry.is_dir(follow_symlinks=False)]
+    except FileNotFoundError:
+        return found
+    except (OSError, ValueError):
+        return None
+    try:
         for project_key in project_keys:
             with os.scandir(paths.raw_dir(project_key)) as entries:
                 found.update(session_id for session_id in map(_session_id_of, entries) if session_id is not None)
-    except FileNotFoundError:
-        return found
     except (OSError, ValueError):
         return None
     return found

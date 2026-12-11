@@ -238,6 +238,35 @@ class QueueTest(DistillTestCase):
         self.assertTrue(self.done_file.read_text().startswith(before))
         self.assertEqual(distill.events_seen(self.paths, "s1"), 8)
 
+    def test_compaction_is_skipped_when_a_raw_folder_vanishes_while_listing(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s1"))
+        with mock.patch.object(distill, "COMPACT_MIN_LINES", 2):
+            distill.enqueue(self.paths, KEY, "s1", stamp(0))
+            self.assertTrue(distill.mark_done(self.paths, "s1", 8))
+            before = self.done_file.read_text()
+            distill.enqueue(self.paths, KEY, "s2", stamp(10))
+            real_scandir = os.scandir
+
+            def vanishing_scandir(path: Any) -> Any:
+                if Path(path) == self.paths.raw_dir(KEY):
+                    raise FileNotFoundError("gone")
+                return real_scandir(path)
+
+            with mock.patch("aiml.distill.os.scandir", side_effect=vanishing_scandir):
+                self.assertTrue(distill.mark_done(self.paths, "s2", 3))
+        self.assertTrue(self.done_file.read_text().startswith(before))
+        self.assertEqual(distill.events_seen(self.paths, "s1"), 8)
+
+    def test_a_failed_compaction_write_still_marks_the_session_and_is_logged(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s1"))
+        with mock.patch.object(distill, "COMPACT_MIN_LINES", 1):
+            distill.enqueue(self.paths, KEY, "s1", stamp(0))
+            with mock.patch("aiml.distill._rewrite_lines", side_effect=OSError("disk full")):
+                self.assertTrue(distill.mark_done(self.paths, "s1", 8))
+        self.assertEqual(distill.events_seen(self.paths, "s1"), 8)
+        self.assertEqual(self.queued_ids(), [])
+        self.assertIn("disk full", self.paths.errors_log().read_text(encoding="utf-8"))
+
     def test_queue_file_linked_outside_the_root_is_refused(self) -> None:
         outside = self.base / "outside.jsonl"
         self.queue_file.symlink_to(outside)

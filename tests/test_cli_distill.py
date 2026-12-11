@@ -136,6 +136,18 @@ class DistillCommandTest(CliCase):
         self.assertEqual(context_of(out)["events_total"], 9)
         self.assertEqual(context_of(out)["events"][0]["text"], "during the run 0")
 
+    def test_done_exits_0_when_the_compaction_write_fails(self) -> None:
+        store_session(self.paths, "acme-api", make_events(3, 20))
+        lease = self.leases()["s1"]
+        self.run_cli("distill", "context", "--session", "s1", "--lease", lease)
+        with mock.patch.object(distill, "COMPACT_MIN_LINES", 1), \
+                mock.patch("aiml.distill._rewrite_lines", side_effect=OSError("disk full")):
+            code, out, err = self.run_cli("distill", "done", "--session", "s1", "--lease", lease)
+        self.assertEqual((code, out, err), (0, "done s1\n", ""))
+        self.assertEqual([item.session_id for item in distill.read_queue(self.paths)], ["s2"])
+        self.assertNotIn("s1", distill._read_claims(self.paths))
+        self.assertIn("disk full", self.paths.errors_log().read_text(encoding="utf-8"))
+
     def test_invalid_session_id_is_refused(self) -> None:
         for action in ("context", "done"):
             with self.subTest(action=action):
