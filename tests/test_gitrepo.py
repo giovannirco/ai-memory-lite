@@ -27,7 +27,7 @@ from aiml.gitrepo import (
     read_blob,
 )
 from aiml.redact import Redactor
-from aiml.storage import TEMP_FILE_PREFIX, ConfinementError, MemoryPaths, ensure_memory_root, write_atomic
+from aiml.storage import TEMP_FILE_PREFIX, MemoryPaths, ensure_memory_root, write_atomic
 from tests.support import git_log, isolate_environment, make_git_repo, make_memory_root
 
 TOKEN = "ghp_FAKEfakeFAKEfakeFAKEfake012345678"
@@ -1031,7 +1031,7 @@ class CommitPathsTests(unittest.TestCase):
         outside = self.tmp / "outside.json"
         outside.write_text('{"head_before": null, "paths": [], "clean_before": []}', encoding="utf-8")
         os.symlink(outside, self.pending_record())
-        with self.assertRaises(ConfinementError):
+        with self.assertRaises(GitError):
             self.commit()
         self.assertTrue(outside.is_file())
         self.assertNotIn("projects/acme-api/sessions/a.md", committed_files(self.repo))
@@ -1508,6 +1508,51 @@ class CommitContentsRecoveryTests(unittest.TestCase):
         self.assertEqual(self.commit({self.page: b"v2\n"}), CommitResult(False, "locked"))
         self.assertTrue(self.record().exists())
         self.branch_lock().unlink()
+
+    def _leave_update_ref_running(self, lands: bool) -> None:
+        self.page.write_bytes(b"v1\n")
+        self.commit({self.page: b"v1\n"})
+        real_run = gitrepo._run_git
+
+        def left_running(repo_root: Path, args: Sequence[str], *rest: object, **kwargs: object) -> str:
+            if args[0] == "update-ref":
+                if lands:
+                    real_run(repo_root, args, *rest, **kwargs)
+                raise gitrepo._GitStillRunning("git update-ref is still running and is left to finish")
+            return real_run(repo_root, args, *rest, **kwargs)
+
+        self.page.write_bytes(b"v2\n")
+        with mock.patch("aiml.gitrepo._run_git", side_effect=left_running):
+            self.assertEqual(self.commit({self.page: b"v2\n"}), CommitResult(False, "timeout"))
+        self.assertTrue(self.record().exists())
+
+    def commit_paths(self, *files: Path) -> CommitResult:
+        return gitrepo.commit_paths(self.repo, list(files), MESSAGE, self.lock, Redactor(), timeout=10.0)
+
+    def test_commit_paths_reconciles_a_landed_update_ref(self) -> None:
+        self._leave_update_ref_running(lands=True)
+        other = self.page.parent / "y.md"
+        other.write_bytes(b"y\n")
+        self.assertEqual(self.commit_paths(other), CommitResult(True, "committed"))
+        self.assertFalse(self.record().exists())
+        self.assertEqual(self.cached_diff(), "")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_commit_paths_is_locked_while_the_ref_is_still_locked(self) -> None:
+        self._leave_update_ref_running(lands=False)
+        self.branch_lock().write_text("", encoding="utf-8")
+        self.addCleanup(self.branch_lock().unlink)
+        other = self.page.parent / "y.md"
+        other.write_bytes(b"y\n")
+        self.assertEqual(self.commit_paths(other), CommitResult(False, "locked"))
+        self.assertTrue(self.record().exists())
+
+    def test_commit_paths_turns_a_linked_contents_record_into_a_git_error(self) -> None:
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
+        self.record().symlink_to(self.tmp / "elsewhere.json")
+        self.page.write_bytes(b"v1\n")
+        with self.assertRaises(GitError):
+            self.commit_paths(self.page)
 
     def test_os_errors_become_git_errors(self) -> None:
         self.page.write_bytes(b"v1\n")

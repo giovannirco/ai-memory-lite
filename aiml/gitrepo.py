@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import IO, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from aiml.redact import Redactor
-from aiml.storage import FILE_MODE, TEMP_FILE_PREFIX, confine, ensure_dir, read_json, write_json_atomic
+from aiml.storage import (FILE_MODE, TEMP_FILE_PREFIX, ConfinementError, confine, ensure_dir, read_json,
+                          write_json_atomic)
 
 GIT_TIMEOUT_SECONDS = 1.5
 TERMINATE_GRACE_SECONDS = 0.5
@@ -487,8 +488,8 @@ def _commit_contents(root: Path, relative: Mapping[str, Optional[bytes]], messag
         _sweep_temp_indexes(git_dir)
         if os.path.lexists(git_dir / "index.lock"):
             return CommitResult(False, "locked")
-        record_file = confine(lock_file.parent, lock_file.parent / PENDING_RECORD_NAME)
-        contents_record = confine(lock_file.parent, lock_file.parent / CONTENTS_RECORD_NAME)
+        record_file = _record_file(lock_file, PENDING_RECORD_NAME)
+        contents_record = _record_file(lock_file, CONTENTS_RECORD_NAME)
         try:
             _landed, unstaged = _recover(root, record_file, deadline)
             if not _reconcile_contents(root, git_dir, contents_record, deadline) or _ref_locked(root, git_dir,
@@ -627,6 +628,13 @@ def _unstage(root: Path, paths: Sequence[str], head: Optional[str], deadline: fl
                        + str(err)) from err
 
 
+def _record_file(lock_file: Path, name: str) -> Path:
+    try:
+        return confine(lock_file.parent, lock_file.parent / name)
+    except ConfinementError as err:
+        raise GitError("refusing a linked commit record: " + str(err)) from err
+
+
 def _open_lock(lock_file: Path) -> int:
     try:
         ensure_dir(lock_file.parent)
@@ -656,9 +664,13 @@ def commit_paths(
             return CommitResult(False, "locked")
         except OSError as err:
             raise GitError("cannot take commit lock " + str(lock_file) + ": " + str(err)) from err
-        record_file = confine(lock_file.parent, lock_file.parent / PENDING_RECORD_NAME)
+        record_file = _record_file(lock_file, PENDING_RECORD_NAME)
+        contents_record = _record_file(lock_file, CONTENTS_RECORD_NAME)
         try:
             landed, unstaged = _recover(root, record_file, deadline)
+            git_dir = find_git_dir(root)
+            if git_dir is not None and not _reconcile_contents(root, git_dir, contents_record, deadline):
+                return CommitResult(False, "locked", (), unstaged)
         except _GitTimeout:
             return CommitResult(False, "timeout")
         try:
