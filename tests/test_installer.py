@@ -472,6 +472,20 @@ class InstallerTests(MemoryCase):
         self.uninstall()
         self.assertEqual(self.settings.read_bytes(), ORIGINAL.encode("utf-8"))
 
+    def test_a_status_line_entry_left_without_its_record_is_removed(self) -> None:
+        self.install()
+        manifest = self.manifest()
+        del manifest["statusline"]
+        self.write_manifest(manifest)
+        apply_changes(self.adapter.plan_install(self.tool, PYTHON, self.config, statusline=False))
+        self.assertNotIn("statusLine", self.data())
+        self.install()
+        manifest = self.manifest()
+        del manifest["statusline"]
+        self.write_manifest(manifest)
+        self.uninstall()
+        self.assertFalse(self.settings.exists())
+
     def test_a_manifest_from_before_the_status_line_is_read(self) -> None:
         self.write_settings(ORIGINAL)
         apply_changes(self.adapter.plan_install(self.tool, PYTHON, self.config, statusline=False))
@@ -745,6 +759,12 @@ class InstallOutdatedTests(MemoryCase):
         self.assertTrue(self.adapter.install_outdated(self.tool, self.config))
         apply_changes(self.adapter.plan_install(self.tool, PYTHON, self.config, statusline=False))
         self.assertFalse(self.adapter.install_outdated(self.tool, self.config))
+        self.install()
+        data = json.loads(self.settings().read_text(encoding="utf-8"))
+        data["statusLine"]["refreshInterval"] = 10
+        self.settings().write_text(json.dumps(data), encoding="utf-8")
+        self.assertFalse(self.adapter.install_outdated(self.tool, self.config))
+        apply_changes(self.adapter.plan_install(self.tool, PYTHON, self.config, statusline=False))
         data = json.loads(self.settings().read_text(encoding="utf-8"))
         data["statusLine"] = {"type": "command", "command": "/opt/tools/mine"}
         self.settings().write_text(json.dumps(data), encoding="utf-8")

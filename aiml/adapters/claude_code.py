@@ -313,8 +313,8 @@ def _is_status_line_record(value: Any) -> bool:
     return isinstance(value, dict) and set(value) <= {STATUSLINE_PREVIOUS_KEY}
 
 
-def _restore_status_line(data: Dict[str, Any], record: Dict[str, Any]) -> None:
-    if STATUSLINE_PREVIOUS_KEY in record:
+def _restore_status_line(data: Dict[str, Any], record: Optional[Dict[str, Any]]) -> None:
+    if record is not None and STATUSLINE_PREVIOUS_KEY in record:
         data["statusLine"] = record[STATUSLINE_PREVIOUS_KEY]
     else:
         data.pop("statusLine", None)
@@ -325,7 +325,7 @@ def _plan_status_line(data: Dict[str, Any], record: Optional[Dict[str, Any]], pr
     present = "statusLine" in data
     ours = _is_own_status_line(data.get("statusLine"), prefixes)
     if not wanted:
-        if record is not None and ours:
+        if ours:
             _restore_status_line(data, record)
         return None
     if record is not None and (ours or not present):
@@ -742,9 +742,8 @@ class ClaudeCodeAdapter:
         _remove_own_hooks(data, prefixes, self.settings_path)
         for prefix in prefixes:
             _remove_own_permissions(data, prefix)
-        record = manifest.get(MANIFEST_STATUSLINE_KEY)
-        if record is not None and _is_own_status_line(data.get("statusLine"), prefixes):
-            _restore_status_line(data, record)
+        if _is_own_status_line(data.get("statusLine"), prefixes):
+            _restore_status_line(data, manifest.get(MANIFEST_STATUSLINE_KEY))
         backup_text = _read_json_text(self.backup_path)
         backup = {} if backup_text is None else _parse_object(self.backup_path, backup_text)
         _remove_auto_mode_entry(data, backup)
@@ -795,7 +794,7 @@ class ClaudeCodeAdapter:
             current = permissions.get(key)
             if not isinstance(current, list) or any(rule not in current for rule in rules):
                 return True
-        if wants_status_line and data.get("statusLine") != own_status_line(prefix):
+        if wants_status_line and not _is_own_status_line(data.get("statusLine"), [prefix]):
             return True
         auto_mode = data.get("autoMode")
         auto_allow = auto_mode.get("allow") if isinstance(auto_mode, dict) else None

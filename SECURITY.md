@@ -691,7 +691,8 @@ on an install that set it, puts the previous value back
 `tests/test_installer.py::InstallerTests::test_reinstall_without_the_status_line_puts_the_previous_back`).
 `aiml statusline` is covered by the allow rule but not denied: it only reads, and Claude Code runs it
 from the `statusLine` entry, not through the Bash tool. An install that set the status line counts as
-outdated when `settings.json` no longer holds the exact entry; one installed with `--no-statusline`
+outdated when `statusLine` in `settings.json` no longer runs the tool's `statusline` command (other
+fields of the entry, such as `refreshInterval`, may be changed); one installed with `--no-statusline`
 never does
 (`tests/test_installer.py::InstallOutdatedTests::test_a_missing_status_line_is_outdated_only_when_the_install_added_one`).
 
@@ -742,9 +743,10 @@ Where things live:
   changes.
 
 `uninstall` removes its hook entries and the five permission rules for the current and every earlier
-prefix, and the `autoMode.allow` entry. When the install set the status line and `statusLine` is still
-the tool's (for the current or an earlier prefix), it puts the previous value back, or removes the key
-when there was none; a status line you set since is kept
+prefix, and the `autoMode.allow` entry. When `statusLine` still runs the tool's `statusline`
+command (for the current or an earlier prefix), it puts the previous value from the manifest back, or
+removes the key when there was none or the manifest has no record of it; a status line you set since is
+kept
 (`tests/test_installer.py::InstallerTests::test_a_status_line_set_after_install_is_left_alone`). It also removes `autoMode.allow` when only `"$defaults"` (or
 nothing) is left and the backup had no such list, and `autoMode` when it is then empty and the backup had
 none, so the keys the install created go with it
