@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import FrozenSet, List
+from typing import FrozenSet, List, Set
 
 STOPWORDS: FrozenSet[str] = frozenset(
     (
@@ -54,9 +54,11 @@ def query_terms(query: str) -> List[str]:
     if only_stopwords:
         kept = tokens
     terms: List[str] = []
+    seen: Set[str] = set()
     for token in kept:
         candidates = [token] + [part for part in _parts(token) if only_stopwords or part not in STOPWORDS]
         for candidate in candidates:
-            if candidate not in terms:
+            if candidate not in seen:
+                seen.add(candidate)
                 terms.append(candidate)
     return terms

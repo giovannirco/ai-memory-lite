@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import unittest
 
 from aiml.search.tokenize import STOPWORDS, index_tokens, query_terms, tokenize
@@ -48,3 +49,12 @@ class QueryTermsTests(unittest.TestCase):
     def test_empty_query(self) -> None:
         self.assertEqual(query_terms("   "), [])
         self.assertEqual(query_terms("?!"), [])
+
+    def test_large_query_is_deduplicated_in_linear_time_keeping_order(self) -> None:
+        words = ["w{}".format(i) for i in range(50000)]
+        query = " ".join(words + list(reversed(words)))
+        started = time.monotonic()
+        terms = query_terms(query)
+        elapsed = time.monotonic() - started
+        self.assertEqual(terms, words)
+        self.assertLess(elapsed, 2.0)
