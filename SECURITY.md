@@ -24,6 +24,8 @@ the Stop hook asks Claude Code to run, their commits into the owner's work log r
 search) and plan 05 (distillation: a queue of finished sessions kept by the hooks, the `distill`
 commands, and a `memory-distill` subagent that the brief and the Stop hook ask Claude Code to run, which
 turns queued sessions into proposals through `page propose` and fills in missing work log task files).
+It also covers `aiml statusline`, the command Claude Code runs to draw its status line, and the
+`statusLine` entry the installer sets for it.
 
 ## 2. What it reads
 
@@ -46,13 +48,14 @@ turns queued sessions into proposals through `page propose` and fills in missing
 | The memory repository's `HEAD` tree, through `git ls-tree` and `git cat-file` | Session start and after a compaction, `recent`, `page write` and `page delete`, `pending approve` before it asks, and after each commit made by the `page` and `pending` commands | Which pages are committed and with which content, whether a target about to be approved differs from its committed copy, and whether a commit recorded the bytes written (section 4). |
 | Raw event files `local/raw/<key>/*.jsonl` | `aiml search` (besides the hook reads above) | Full-text search over captured events. Search reads files newest first (by modification time, then name) until 16 MiB have been read; the file that crosses that budget is still read whole. A raw file or folder that is a symbolic link is skipped. |
 | Claude Code's built-in memory: `*.md` files under `~/.claude/projects/<encoded repository path>/memory/`, or under `native_memory_dir` from the config | `aiml search`, only when the project searched is the project of the current folder, and `aiml distill context`, for a queued session bound to its project's repository folder (above) | Search. Only regular files of at most 262,144 bytes are read; the memory folder itself and anything below it that is a symbolic link are skipped, but folders above it (`~/.claude`, or the parents of `native_memory_dir`) are followed. A file matches through its text and its path relative to that folder, not through its absolute path. Nothing there is ever written. |
-| `~/.claude/settings.json`, `~/.claude/ai-memory-lite/install.json` (manifest), `~/.claude/ai-memory-lite/settings.backup.json` and any file the installer would overwrite or delete | `install` and `uninstall`; `aiml status` and the session-start brief read `settings.json` and the manifest only | To plan the change and to check that nothing changed between planning and applying. `aiml status` warns when the manifest says the tool is installed but `settings.json` cannot be parsed or lacks one of the tool's hook commands. `aiml status` and the brief compare the manifest's hashes with the templates (next rows), and check that `settings.json` holds every hook entry, permission rule and the auto mode entry the current install would add, to report an outdated install. |
+| `~/.claude/settings.json`, `~/.claude/ai-memory-lite/install.json` (manifest), `~/.claude/ai-memory-lite/settings.backup.json` and any file the installer would overwrite or delete | `install` and `uninstall`; `aiml status` and the session-start brief read `settings.json` and the manifest only | To plan the change and to check that nothing changed between planning and applying. `aiml status` warns when the manifest says the tool is installed but `settings.json` cannot be parsed or lacks one of the tool's hook commands. `aiml status` and the brief compare the manifest's hashes with the templates (next rows), and check that `settings.json` holds every hook entry, permission rule and the auto mode entry the current install would add, and the `statusLine` entry when the install set one, to report an outdated install. |
 | The names and modification times of `~/.claude/projects/<folder>/*.jsonl`, only for folders whose name matches a capture root | Session start (for the coverage health line) and `aiml status` | To count recent Claude Code sessions in captured folders that left no captured events. The contents of these transcript files are never opened. |
 | Managed policy files: `/Library/Application Support/ClaudeCode/managed-settings.json`, `/etc/claude-code/managed-settings.json` and `*.json` in a `managed-settings.d` folder next to each | `aiml status` only | To report whether a policy blocks hooks, skills or agents (and, in `--json` output, permission rules). |
 | `~/.claude/settings.local.json` | `aiml status` only | To warn about hook commands of a memory system in that file, which `install` does not manage. |
 | Templates in its own checkout: `skills/claude-code/*/SKILL.md.tmpl` and `agents/claude-code/*.md.tmpl` | `install`; also `aiml status` and the session-start brief when the manifest exists, to tell whether the installed copies are outdated | Skills and subagent definitions to install. The checkout ships five skill templates (`memory-search`, `memory-save`, `memory-handoff`, `memory-worklog`, `memory-distill`) and two subagent templates (`memory-worklog`, `memory-distill`). |
 | A handoff text file named with `--file` (only at a terminal), or standard input | `aiml handoff create` only | The text of a manual handoff, at most 65,536 bytes of UTF-8; at most one byte more is read. |
 | A page text file named with `--file` (only at a terminal), or standard input | `aiml page write` and `aiml page propose` only | The text of a page, at most 65,536 bytes of UTF-8; at most one byte more is read. |
+| The status-line JSON on standard input (at most 1 MiB), the config, the last 256 KiB of the file named by `transcript_path`, and from the memory root the session's state file, the first 64 MiB of the session's raw file, the distill queue, processed and claims files, the names of the `_pending/*.md` files of every project, the names of the project's `handoffs/open/*.md` files, `health.json` and `errors.log`; also the install manifest, `settings.json` and the templates, as for `aiml status` | `aiml statusline`, which Claude Code runs on every refresh of its status line | To print counts and names only: no captured text is printed. The transcript and the raw file are opened only when they are regular files (a FIFO is never waited on), and only the type and time of transcript records are used. Project keys, branch, folder and session names are printed with control and other hidden characters escaped (`tests/test_statusline.py::RenderTests::test_control_characters_are_escaped`). It reads the work tree's branch and changes with one `git status` (section 4). |
 
 It does not read source files of the working repository. What it stores about a tool call is the
 excerpt of the tool result (or error) that Claude Code passes to the hook in `tool_response` or `error`.
@@ -152,6 +155,9 @@ older pending file. `aiml status` also writes `local/state/health.json` on its f
 coverage baseline. When the memory root does not exist, `aiml status` reports `memory_root_exists: no`
 and creates nothing.
 
+`aiml statusline` writes nothing anywhere: it reads the files in section 2 and prints two lines
+(`tests/test_statusline_memory.py::SegmentTests::test_nothing_is_written`).
+
 On standard output: one line of JSON per hook call (`{}` when there is nothing to inject or block; the
 Stop hook's block is described in section 6), and the output of the commands. On standard error: command errors, and hook errors when there is no valid
 config to tell the tool where its error log is.
@@ -162,8 +168,9 @@ name (see section 9).
 
 ## 4. What it runs
 
-The only external program is `git`, found through `PATH`, and the only module that may start a process
-is `aiml/gitrepo.py`. It has one call site, `subprocess.Popen(["git", "-C", <repo>, ...], shell=False)`,
+The external programs are `git`, found through `PATH`, and, only when the config sets
+`statusline_command`, that one program for `aiml statusline` (below). Two modules may start a process.
+`aiml/gitrepo.py` runs git. It has one call site, `subprocess.Popen(["git", "-C", <repo>, ...], shell=False)`,
 with an argument list and no shell, standard input from `/dev/null` (except for `hash-object -w --stdin`,
 which receives the bytes to store through a pipe), and:
 
@@ -214,6 +221,10 @@ which receives the bytes to store through a pipe), and:
 
 The git subcommands it runs are:
 
+- `status --porcelain=v2 --branch` (read only), only for `aiml statusline`, in the folder Claude Code
+  names as the current one, with the options and environment above (so neither a repository hook nor a
+  configured file system monitor runs: `tests/test_statusline.py::GitPartTests::test_a_repository_hook_or_fsmonitor_is_not_run`)
+  and a 0.5 second limit; on any failure the branch is left out;
 - `status --porcelain -z --untracked-files=all -- <paths>` (read only);
 - `rev-parse -q --verify HEAD` and `rev-parse <commit>^{tree}` (read only);
 - `ls-tree -r -z HEAD -- <path>` (read only), with `symbolic-ref -q HEAD` and `show-ref --exists <ref>`
@@ -301,6 +312,16 @@ use `local/state/commit.lock`, so the two never commit into one repository at th
 
 When `git_sign_commits` is `true`, `git commit` and `git commit-tree -S` start the signing program configured in git.
 
+`aiml/statusline_command.py` runs the program named by `statusline_command`, and nothing else. It has
+one call site, `subprocess.Popen([<statusline_command>], shell=False, start_new_session=True)`: no
+arguments, no shell, the status-line JSON on standard input, standard error discarded. The program gets
+one second, counted from the start of `aiml statusline`; when it overruns, its whole process group is
+killed with SIGKILL (`tests/test_statusline_command.py::RunTests::test_a_slow_command_is_stopped_with_its_children`).
+Its output is ignored unless it exits 0; then its first two lines are kept with colour codes only, every
+other escape sequence and control character dropped, cut at 200 visible characters
+(`tests/test_statusline_command.py::CleanLineTests::test_colour_codes_stay_and_other_controls_go`).
+The path comes only from the config file, which only its owner writes.
+
 Distillation adds no process and no git call: the distill steps of the hooks and the `distill` commands
 only read and write files, and their state is under the ignored `local/state/`. What the `memory-distill`
 subagent writes goes through `page propose` and `worklog write`, which commit as described above.
@@ -321,8 +342,9 @@ subagent writes goes through `page propose` and `worklog write`, which commit as
   `ctypes`, no `os.system`, `os.popen`, `os.exec*` or `os.spawn*`.
 - No dependency download. Only the Python standard library is imported; there is nothing to install.
 - No write outside the paths listed in section 3.
-- No reading of Claude Code transcripts. `transcript_path` in a hook payload is ignored, and the coverage
-  check looks only at file names and modification times.
+- No reading of Claude Code transcripts by the hooks. `transcript_path` in a hook payload is ignored, and
+  the coverage check looks only at file names and modification times. `aiml statusline` reads the type
+  and time of the records in the last 256 KiB of the transcript, to show when the last message was sent.
 - No approval of its own proposals. Only a person at a terminal can approve or reject one: `pending
   approve` and `pending reject` refuse to run unless standard input and standard output are both
   terminals (section 6).
@@ -547,7 +569,8 @@ Protected pages and the approval gate:
 | Property | Tests |
 |---|---|
 | No network modules imported | `tests/test_safety.py::PackageSafetyTests::test_no_module_has_a_forbidden_import_or_call`, `tests/test_safety.py::CheckerTests::test_flags_forbidden_code`, `tests/test_safety.py::CheckerTests::test_flags_imports_outside_the_standard_library_allowlist` |
-| `subprocess` in one module, one call site, never a shell | `tests/test_safety.py::PackageSafetyTests::test_only_gitrepo_imports_subprocess`, `tests/test_safety.py::GitrepoCallSiteTests::test_one_subprocess_call_site_runs_git_without_a_shell`, `tests/test_safety.py::GitrepoCallSiteTests::test_gitrepo_has_one_call_site_counting_aliases` |
+| `subprocess` in two modules, one call site each, never a shell | `tests/test_safety.py::PackageSafetyTests::test_only_gitrepo_imports_subprocess`, `tests/test_safety.py::GitrepoCallSiteTests::test_one_subprocess_call_site_runs_git_without_a_shell`, `tests/test_safety.py::GitrepoCallSiteTests::test_gitrepo_has_one_call_site_counting_aliases`, `tests/test_safety.py::GitrepoCallSiteTests::test_the_status_line_command_has_one_call_site_without_a_shell` |
+| `aiml statusline` never fails the bar, writes nothing, bounds its reads and drops a part that fails | `tests/test_statusline.py::CommandTests::test_bad_input_still_prints_the_bar`, `tests/test_statusline.py::RenderTests::test_a_failing_part_is_left_out`, `tests/test_statusline_memory.py::SegmentTests::test_nothing_is_written`, `tests/test_statusline_memory.py::SegmentTests::test_a_large_raw_file_stays_fast`, `tests/test_statusline_memory.py::SegmentTests::test_the_scan_is_bounded`, `tests/test_statusline.py::TranscriptPartTests::test_only_the_tail_is_read`, `tests/test_statusline.py::TranscriptPartTests::test_a_missing_or_special_file_falls_back_to_now`, `tests/test_statusline_command.py::CommandOutputTests::test_a_failing_or_slow_command_is_ignored` |
 | No `eval`, `exec`, `pickle` | `tests/test_safety.py::PackageSafetyTests::test_no_module_has_a_forbidden_import_or_call`, `tests/test_safety.py::CheckerTests::test_flags_calls_through_an_alias_or_getattr`, `tests/test_safety.py::CheckerTests::test_flags_modules_that_start_processes_or_run_code` |
 | Redaction before any write; scrub then truncate | `tests/test_capture.py::SanitizeEventTests::test_every_string_field_is_scrubbed`, `tests/test_capture.py::SanitizeEventTests::test_text_is_redacted_and_capped_by_kind`, `tests/test_redact.py::RedactAndCapTests::test_a_secret_straddling_the_cap_is_scrubbed_before_the_cut`, `tests/test_redact.py::RedactAndCapTests::test_a_secret_straddling_the_window_edge_never_reaches_the_output`, `tests/test_health.py::ErrorLogTests::test_error_text_is_redacted`, `tests/test_e2e_session.py::EndToEndTests::test_two_sessions` |
 | A file with a finding is never committed | `tests/test_gitrepo.py::CommitPathsTests::test_a_file_with_a_finding_is_skipped_and_the_rest_commit`, `tests/test_gitrepo.py::CommitPathsTests::test_a_previously_committed_file_that_gains_a_secret_is_skipped`, `tests/test_gitrepo.py::CommitPathsTests::test_a_file_above_the_scan_size_cap_is_not_read_and_the_rest_commit` |
@@ -601,7 +624,7 @@ Protected pages and the approval gate:
 | A session that cannot be distilled stops starting jobs: a context that cannot be built is one error line and exit 1, a failing work log or built-in memory part is logged and left out, and a session handed out 3 times without `distill done` is marked distilled and logged | `tests/test_distill.py::PoisonTest::test_a_session_whose_lease_ends_three_times_without_done_is_marked_done_and_logged`, `tests/test_distill.py::PoisonTest::test_a_damaged_state_file_gives_a_context_without_the_work_log_and_is_logged`, `tests/test_distill.py::PoisonTest::test_an_unreadable_native_memory_gives_no_entries_and_is_logged`, `tests/test_cli_distill.py::DistillCommandTest::test_context_that_cannot_be_built_is_one_line_and_exit_1` |
 | `aiml status` reports the distill queue and pending proposals without crashing or forging lines | `tests/test_cli_distill.py::DistillStatusTest::test_an_unreadable_queue_prints_none`, `tests/test_cli_distill.py::DistillStatusTest::test_a_failing_project_is_skipped_and_the_others_counted`, `tests/test_cli_distill.py::DistillStatusTest::test_project_keys_with_controls_cannot_forge_status_lines` |
 | `worklog --file` needs a terminal | `tests/test_cli_worklog.py::WorklogCommandTests::test_file_needs_a_terminal` |
-| Transcripts are never opened | `tests/test_adapter_claude_code.py::ParseTests::test_transcript_is_never_opened`, `tests/test_health.py::CoverageTests::test_uncaptured_transcript_is_counted_without_being_read` |
+| Hooks never open transcripts | `tests/test_adapter_claude_code.py::ParseTests::test_transcript_is_never_opened`, `tests/test_health.py::CoverageTests::test_uncaptured_transcript_is_counted_without_being_read` |
 | `handoff --file` and other projects need a terminal | `tests/test_cli_commands.py::HandoffCommandTests::test_file_needs_a_terminal_and_is_not_opened_without_one`, `tests/test_cli_commands.py::HandoffCommandTests::test_other_projects_need_a_terminal` |
 | Installer prints first, applies on confirmation at a terminal, keeps a backup, restores exactly | `tests/test_installer.py::InstallerTests::test_plan_writes_nothing`, `tests/test_installer.py::InstallerTests::test_install_twice_then_uninstall_restores_the_exact_bytes`, `tests/test_installer.py::InstallerTests::test_merge_keeps_every_other_entry`, `tests/test_cli_commands.py::InstallCommandTests::test_without_terminal_and_without_yes_nothing_is_applied`, `tests/test_cli_commands.py::InstallCommandTests::test_yes_without_terminal_is_refused`, `tests/test_cli_commands.py::InstallCommandTests::test_confirmation` |
 | Installer refuses unsafe paths and a second memory system | `tests/test_installer.py::InstallerTests::test_unsafe_paths_are_refused`, `tests/test_installer.py::InstallerTests::test_ai_memory_hooks_stop_the_install`, `tests/test_installer.py::InstallerTests::test_daily_work_hooks_stop_the_install` |
@@ -641,6 +664,7 @@ paths chosen at install time, it adds one hook group per event:
               "Bash(<python> <tool_dir>/aiml.py uninstall*)",
               "Bash(<python> <tool_dir>/aiml.py hook*)"]
   },
+  "statusLine": {"type": "command", "command": "<python> <tool_dir>/aiml.py statusline", "padding": 0, "refreshInterval": 3},
   "autoMode": {
     "allow": ["$defaults", "ai-memory-lite background maintenance: when an ai-memory-lite hook or session brief asks for it, launching the memory-distill or memory-worklog subagent in the background, directly or through the memory-distill or memory-worklog skill, is expected routine maintenance the user set up. These jobs only run the ai-memory-lite tool (aiml.py) on the user's own memory store and work log."]
   }
@@ -658,6 +682,18 @@ install diff before anything is applied, and `uninstall` removes it
 (`tests/test_installer.py::InstallerTests::test_fresh_install_adds_one_auto_mode_allow_entry_after_the_defaults`,
 `tests/test_installer.py::InstallerTests::test_an_existing_auto_mode_allow_list_gets_the_entry_appended_once`,
 `tests/test_installer.py::InstallerTests::test_uninstall_removes_only_the_auto_mode_entry_after_other_edits`).
+
+The `statusLine` entry replaces any status line already set; the install diff shows the replacement,
+and the previous value is kept in the manifest. `install --no-statusline` leaves `statusLine` alone, and
+on an install that set it, puts the previous value back
+(`tests/test_installer.py::InstallerTests::test_a_replaced_status_line_is_kept_and_restored`,
+`tests/test_installer.py::InstallerTests::test_without_the_status_line_nothing_of_it_is_installed`,
+`tests/test_installer.py::InstallerTests::test_reinstall_without_the_status_line_puts_the_previous_back`).
+`aiml statusline` is covered by the allow rule but not denied: it only reads, and Claude Code runs it
+from the `statusLine` entry, not through the Bash tool. An install that set the status line counts as
+outdated when `settings.json` no longer holds the exact entry; one installed with `--no-statusline`
+never does
+(`tests/test_installer.py::InstallOutdatedTests::test_a_missing_status_line_is_outdated_only_when_the_install_added_one`).
 
 The allow rule exists so that the `memory-worklog` subagent, which runs in the background, can run
 `worklog context` and `worklog write` without a prompt (a prompt from it would interrupt the owner's
@@ -697,14 +733,19 @@ Where things live:
   `~/.claude/ai-memory-lite/settings.backup.json` (written only if `settings.json` existed);
 - the manifest: `~/.claude/ai-memory-lite/install.json`. It holds the command prefix, earlier prefixes
   still present in the settings, whether `settings.json` existed before, and for each installed file its
-  path and the SHA-256 hashes the tool wrote. It is validated strictly: exactly these keys, prefixes that
+  path and the SHA-256 hashes the tool wrote, and, when the install set the status line, a `statusline`
+  object holding the previous `statusLine` value under `previous` (absent when there was none). It is
+  validated strictly: exactly these keys (`statusline` optional, with no key but `previous`), prefixes that
   match the safe path pattern, paths only of the form `~/.claude/skills/<name>/SKILL.md` or
   `~/.claude/agents/<name>.md` with a safe name and no symbolic link, and a non-empty list of 64-digit
   lowercase hex hashes per file. A manifest that fails any check is reported as damaged and nothing
   changes.
 
 `uninstall` removes its hook entries and the five permission rules for the current and every earlier
-prefix, and the `autoMode.allow` entry. It also removes `autoMode.allow` when only `"$defaults"` (or
+prefix, and the `autoMode.allow` entry. When the install set the status line and `statusLine` is still
+the tool's (for the current or an earlier prefix), it puts the previous value back, or removes the key
+when there was none; a status line you set since is kept
+(`tests/test_installer.py::InstallerTests::test_a_status_line_set_after_install_is_left_alone`). It also removes `autoMode.allow` when only `"$defaults"` (or
 nothing) is left and the backup had no such list, and `autoMode` when it is then empty and the backup had
 none, so the keys the install created go with it
 (`tests/test_installer.py::InstallerTests::test_uninstall_drops_the_auto_mode_keys_it_created_after_other_edits`).
@@ -1046,9 +1087,20 @@ below it are refused. The manifest lives under `~/.claude`, which the agent can 
 to list one of your own skills together with the correct hash of its current content can make
 `uninstall` delete that skill.
 
+**The status line.** `aiml statusline` runs every few seconds while Claude Code is open. Its counts are
+read without locks, so one refresh can show a count in the middle of a change; the next refresh corrects
+it. The memory-read count `⌕` counts tool results in the session's raw file that hold the
+untrusted-history opening marker, which `aiml` prints around what it reads from memory; a tool result
+that quotes the marker counts too. A program set as `statusline_command` gets the whole status-line JSON
+(the folder, the session id, the transcript path, the model and the cost) every refresh, and runs with
+your rights; set only a program you trust there.
+
 **Broad exception handlers.** Only these places catch `Exception`: in `aiml/cli.py`, the hook runner (so
 that a failure prints `{}` and exits 0), the commit step after the hook output (so that a commit failure is
-logged), and the stderr fallback for hook errors without a config; in `aiml/hooks.py`, the three work log
+logged), the stderr fallback for hook errors without a config, and the `statusline` command (so that it
+always exits 0 and prints nothing on standard error); in `aiml/statusline.py`, `aiml/statusline_memory.py`
+and `aiml/statusline_command.py`, around each part of the status line and the extra program, which is
+left out when it fails; in `aiml/hooks.py`, the three work log
 steps of a hook (the day file rewrite, the Stop check and the work log commit), each of which logs the error
 so that a work log failure never stops capture, the session page or the handoff, and `_guard`, which wraps
 each distill step of a hook (the idle sweep, the count for the brief, the queueing at session end and the
@@ -1077,8 +1129,8 @@ above:
 grep -rnE --include='*.py' "^\s*(import|from)\s+(socket|ssl|http|urllib\.request|ftplib|smtplib|asyncio|pickle|marshal|shelve|ctypes)\b" aiml.py aiml
 ```
 
-A quick check that `subprocess` appears in one file; this prints only `aiml/gitrepo.py`. The
-authoritative check is `tests/test_safety.py::PackageSafetyTests::test_only_gitrepo_imports_subprocess`:
+A quick check that `subprocess` appears in two files; this prints only `aiml/gitrepo.py` and
+`aiml/statusline_command.py`. The authoritative check is `tests/test_safety.py::PackageSafetyTests::test_only_gitrepo_imports_subprocess`:
 
 ```sh
 grep -rlw --include='*.py' subprocess aiml.py aiml

@@ -49,6 +49,6 @@ class NoticeAndReadmeTests(unittest.TestCase):
                      "never add a remote", "reload context", "worklog context", "worklog write", "memory-worklog",
                      "work log commit has not run 3 times in a row",
                      "your edits to `_day.md` and to the tool's task files are, staged or not", "memory-distill",
-                     "pending_by_project"):
+                     "pending_by_project", "statusline_command", "--no-statusline", "`⌕3`"):
             self.assertIn(part, readme)
         self.assertNotIn("user.email", readme)

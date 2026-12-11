@@ -28,8 +28,10 @@ Built so far (plans 01 to 05), for Claude Code:
   the background, which turns them into proposed pages that you approve at a terminal;
 - five skills for the agent: `memory-search`, `memory-save`, `memory-handoff`, `memory-worklog` and
   `memory-distill`, and two subagents: `memory-worklog` and `memory-distill`;
-- `aiml status`, `handoff`, `page`, `pending`, `search`, `recent`, `worklog`, `distill`, `install` and
-  `uninstall`.
+- a two-line Claude Code status line with the session's model, context, cost and limits and the tool's
+  own state (see [Status line](#status-line));
+- `aiml status`, `handoff`, `page`, `pending`, `search`, `recent`, `worklog`, `distill`, `statusline`,
+  `install` and `uninstall`.
 
 ## Requirements
 
@@ -69,7 +71,8 @@ Built so far (plans 01 to 05), for Claude Code:
    `distill_min_minutes` (default 2) for queueing a session, `distill_max_sessions_per_run` (default 3),
    `raw_retention_days` (default 0, keep forever), `redact_extra_patterns` (a list of
    `{"name": ..., "regex": ...}`), `redact_allowlist` (strings of 8 characters or more that are never
-   redacted), `git_sign_commits` (default `false`) and `native_memory_dir` (where search and
+   redacted), `git_sign_commits` (default `false`), `statusline_command` (see
+   [Status line](#status-line)) and `native_memory_dir` (where search and
    `distill context` find Claude Code's built-in memory, when not in the default place; when set,
    `distill context` reads that one folder for the queued sessions of every project). `distill context`
    reads built-in memory only when the session's state names the queued project and its recorded
@@ -119,6 +122,8 @@ Built so far (plans 01 to 05), for Claude Code:
    It prints every change to `~/.claude/settings.json`, the five skills it writes under `~/.claude/skills/`
    and the two subagents, `memory-worklog` and `memory-distill`, it writes under `~/.claude/agents/`, and
    asks before applying anything. The hook commands use the absolute path of the Python that ran `install`.
+   It also sets `statusLine` to `aiml statusline` (see [Status line](#status-line)); add `--no-statusline`
+   to leave `statusLine` alone.
 
    Two memory systems must not run side by side, so `install` stops when `~/.claude/settings.json`
    already has hooks of another memory system and lists their commands. Remove them first, with that
@@ -163,6 +168,47 @@ Built so far (plans 01 to 05), for Claude Code:
   `aiml worklog context` and then `aiml worklog write` with the whole task file in a heredoc. The
   tool redacts the text, sets the frontmatter and writes `YYYY/MM/DD/<slug>.md`, one file per session
   and day, and commits it.
+
+## Status line
+
+`install` sets Claude Code's `statusLine` to
+`{"type": "command", "command": "<python> <checkout>/aiml.py statusline", "padding": 0, "refreshInterval": 3}`.
+If another status line was set, the install diff shows the replacement, the previous value is kept in the
+install manifest, and `uninstall` puts it back. `install --no-statusline` leaves `statusLine` as it is;
+run on an install that set the status line, it puts the previous value back.
+
+Line 1: session name, model, effort and `✦` when thinking is on, output style, `▸` active subagent,
+folder, `⎇` branch with `*` for local changes and `↑n↓n` against its upstream, `⑂` worktree,
+`PR#n` with `✓` approved, `✗` changes requested, `✎` commented or `⊘` pending, then the ai-memory-lite
+segment. Line 2: a 10-cell context bar and percentage (green, yellow from 50%, orange from 75%, red from
+90%, `⚠` from 85%), tokens used of the window, cost and cost per hour, `⧗` session age, `⚡` share of
+time spent in the API, 5-hour and 7-day limits with the time to their reset, `⧉` session id and `⏱` the
+time of the last message.
+
+Legend of the ai-memory-lite segment, each part shown only when known: `◆key` this folder is captured as
+project `key`, `◇off` it is not; `●42 2m` events captured this session and how long ago the last one
+was written (hooks are firing); `✓` the brief was delivered; `⌕3` memory reads (results of `aiml`
+commands that print the untrusted-history markers) in this session; `✎` this session's work log task
+file is written, `✎5` with 5 events since; `⚗2` sessions waiting to be distilled, `⚗▸` a distill job
+holds a lease; `📥1` proposals waiting for approval in this project, `📥1/3` with 3 in all projects;
+`⇄2` open handoffs of this project; `⚠4` hook errors since the last brief; `⬆` the install is older
+than the tool.
+
+The command never fails the bar: a part that cannot be read is left out, it exits 0 and prints nothing
+on standard error. It writes nothing. It reads at most the last 256 KiB of the transcript and the first
+64 MiB of the session's raw file, and runs one `git status` with a 0.5 second limit.
+
+To add machine-specific parts without changing this repository, set `statusline_command` in the config
+to an absolute or `~` path of a program. It gets the same JSON on standard input and has one second;
+its first output line goes before line 1 and its second, if any, after line 2. Colour codes are kept,
+other control characters are dropped, and each line is cut at 200 visible characters. A failure, a
+non-zero exit or a timeout is ignored. For example:
+
+```sh
+#!/bin/sh
+cat > /dev/null
+printf '\033[33mon call\033[0m\n'
+```
 
 ## Reviewing what the agent proposes
 
@@ -280,7 +326,9 @@ All commands run as `python3 aiml.py <command>` from the checkout.
   that lease as distilled. Both commands exit 1 and change nothing when the token is not the session's
   live lease (a newer run has taken it), and `done` also when no context was read under it. Used by the
   `memory-distill` subagent.
-- `install --agent claude-code [--yes]` and `uninstall --agent claude-code [--yes]`: both need a
+- `statusline`: called by Claude Code with the status-line JSON on standard input; prints the two
+  lines described in [Status line](#status-line).
+- `install --agent claude-code [--yes] [--no-statusline]` and `uninstall --agent claude-code [--yes]`: both need a
   terminal; `--yes` only skips the question. `uninstall` restores `~/.claude/settings.json` to its bytes
   before the install when you have not changed it since, and otherwise removes only the tool's entries.
   It also removes the skills and the `memory-worklog` and `memory-distill` subagents it wrote, and then
