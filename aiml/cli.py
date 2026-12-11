@@ -398,7 +398,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _run_command(parsed: argparse.Namespace) -> int:
     if parsed.command in ("install", "uninstall") and not sys.stdin.isatty():
-        return _fail(_NEEDS_TERMINAL)
+        _fail(_NEEDS_TERMINAL)
+        return 2
     try:
         config = load_config()
     except ConfigError as error:

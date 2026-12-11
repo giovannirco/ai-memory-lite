@@ -376,19 +376,19 @@ class InstallCommandTests(CommandCase):
 
     def test_without_terminal_and_without_yes_nothing_is_applied(self) -> None:
         code, _, err = self.run_cli(["install", "--agent", "claude-code"], tty=False)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertIn("install and uninstall need a terminal", err)
         self.assertFalse(self.settings().exists())
 
     def test_yes_without_terminal_is_refused(self) -> None:
         code, out, err = self.run_cli(["install", "--agent", "claude-code", "--yes"], tty=False)
-        self.assertEqual((code, out), (1, ""))
+        self.assertEqual((code, out), (2, ""))
         self.assertEqual(err.strip().splitlines(), ["aiml: install and uninstall need a terminal"])
         self.assertFalse((self.home / ".claude").exists())
         self.run_cli(["install", "--agent", "claude-code", "--yes"], tty=True)
         installed = self.settings().read_text(encoding="utf-8")
         code, out, err = self.run_cli(["uninstall", "--agent", "claude-code", "--yes"], tty=False)
-        self.assertEqual((code, out), (1, ""))
+        self.assertEqual((code, out), (2, ""))
         self.assertIn("install and uninstall need a terminal", err)
         self.assertEqual(self.settings().read_text(encoding="utf-8"), installed)
         self.assertTrue(self.adapter.status()["installed"])
