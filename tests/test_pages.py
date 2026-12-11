@@ -23,11 +23,19 @@ MALFORMED = "---\ntitle: A\nno colon here\n---\nbody quokka\n"
 def shown(paths: MemoryPaths, key: str, ids: Sequence[str]) -> Dict[str, str]:
     digests: Dict[str, str] = {}
     for pending_id in ids:
-        pending_file = paths.projects_dir() / key / "_pending" / f"{pending_id}.md"
+        project = paths.projects_dir() / key
+        folder, _separator, name = pending_id.partition("--")
         try:
-            digests[pending_id] = hashlib.sha256(pending_file.read_bytes()).hexdigest()
+            pending = (project / "_pending" / f"{pending_id}.md").read_bytes()
         except OSError:
             continue
+        try:
+            current = b"\x00present\x00" + (project / folder / f"{name}.md").read_bytes()
+        except FileNotFoundError:
+            current = b"\x00absent"
+        except OSError:
+            continue
+        digests[pending_id] = hashlib.sha256(pending + current).hexdigest()
     return digests
 
 
@@ -528,6 +536,7 @@ class PendingRulingTests(unittest.TestCase):
 
     def test_approve_into_a_symlinked_target_folder_is_refused(self) -> None:
         self._propose("_rules/a.md", "A", "a\n")
+        listed = pages.list_pending(self.fx.paths, self.fx.key)[0]
         outside = self.fx.home / "outside"
         outside.mkdir()
         (self.fx.project_dir() / "notes").mkdir()
@@ -539,8 +548,8 @@ class PendingRulingTests(unittest.TestCase):
                     pages.approve(self.fx.paths, self.fx.key, ["_rules--a"],
                                   shown(self.fx.paths, self.fx.key, ["_rules--a"]), self.fx.redactor, NOW)
                 with self.assertRaises(PageError):
-                    pages.proposal_diff(self.fx.paths, self.fx.key,
-                                        pages.list_pending(self.fx.paths, self.fx.key)[0])
+                    pages.proposal_diff(self.fx.paths, self.fx.key, listed)
+                self.assertEqual(pages.list_pending(self.fx.paths, self.fx.key), [])
                 link.unlink()
         self.assertEqual((os.listdir(outside), os.listdir(self.fx.project_dir() / "notes")), ([], []))
         self.assertTrue((self.fx.project_dir() / "_pending" / "_rules--a.md").exists())
@@ -1094,7 +1103,7 @@ class ApprovalBindingTests(unittest.TestCase):
         self._propose("notes/a.md", {"title": "A"}, "a\n")
         self._propose("notes/b.md", {"title": "B"}, "b\n")
         pending_a = self.fx.project_dir() / "_pending" / "notes--a.md"
-        digest_a = hashlib.sha256(pending_a.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+        digest_a = hashlib.sha256(pending_a.read_text(encoding="utf-8").encode("utf-8") + b"\x00absent").hexdigest()
         expected = shown(self.fx.paths, self.fx.key, ["notes--a", "notes--b"])
         self.assertEqual(expected["notes--a"], digest_a)
         self.assertEqual([proposal.digest for proposal in pages.list_pending(self.fx.paths, self.fx.key)],
@@ -1159,3 +1168,74 @@ class ApprovalBindingTests(unittest.TestCase):
         with self.assertRaises(PageError):
             self._approve(["notes--y"], shown(self.fx.paths, self.fx.key, ["notes--y"]))
         self.assertFalse((self.fx.project_dir() / "notes").exists())
+
+
+EMPTY_BLOCK_PINNED = "---\n---\n---\npinned: true\ntitle: Real\n---\n\ns\n"
+EMPTY_BLOCK_PENDING = "---\n---\n---\npending_target: _rules/z.md\npending_action: write\n---\n\ny\n"
+
+
+class NestedFrontmatterAndTargetBindingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self)
+
+    def _approve(self, ids: Sequence[str], expected: Dict[str, str]) -> list:
+        return pages.approve(self.fx.paths, self.fx.key, ids, expected, self.fx.redactor, NOW)
+
+    def _hand_write(self, pending_id: str, target: str, body: str) -> None:
+        self.fx.put(f"_pending/{pending_id}.md",
+                    "---\npending_action: write\npending_created: 2026-12-10T14:03:22Z\n"
+                    f"pending_reason: r\npending_target: {target}\n---\n\n" + body)
+
+    def test_empty_block_before_real_frontmatter_is_refused_in_proposals(self) -> None:
+        for name, body in (("pinned", EMPTY_BLOCK_PINNED), ("pending", EMPTY_BLOCK_PENDING)):
+            with self.subTest(name=name):
+                target = f"notes/{name}.md"
+                with self.assertRaises(PageError):
+                    pages.propose(self.fx.paths, self.fx.key, target, "write", Page(target, {}, body),
+                                  "from session", None, self.fx.redactor, NOW)
+                self.assertFalse((self.fx.project_dir() / "_pending" / f"notes--{name}.md").exists())
+                self._hand_write(f"notes--{name}", target, body)
+                self.assertEqual(pages.list_pending(self.fx.paths, self.fx.key), [])
+                with self.assertRaises(PageError):
+                    self._approve([f"notes--{name}"], shown(self.fx.paths, self.fx.key, [f"notes--{name}"]))
+        self.assertFalse((self.fx.project_dir() / "notes").exists())
+        self.assertFalse((self.fx.project_dir() / "log-2026-12.md").exists())
+
+    def test_write_page_refuses_an_empty_block_before_real_frontmatter(self) -> None:
+        for meta in ({}, {"title": "T"}):
+            with self.subTest(meta=meta):
+                with self.assertRaises(PageError):
+                    pages.write_page(self.fx.paths, self.fx.key, Page("notes/w.md", dict(meta), EMPTY_BLOCK_PINNED),
+                                     self.fx.redactor, NOW)
+        self.assertFalse((self.fx.project_dir() / "notes").exists())
+        self.assertFalse((self.fx.project_dir() / "_pending").exists())
+
+    def test_approve_is_refused_after_the_target_changed(self) -> None:
+        note = self.fx.put("notes/a.md", "---\ntitle: A\n---\n\nold\n")
+        pages.propose(self.fx.paths, self.fx.key, "notes/a.md", "write", Page("notes/a.md", {"title": "A"}, "new\n"),
+                      "from session", None, self.fx.redactor, NOW)
+        rule = self.fx.put("_rules/r.md", "---\ntitle: R\n---\n\nkeep\n")
+        pages.delete_page(self.fx.paths, self.fx.key, "_rules/r.md", self.fx.redactor, NOW)
+        expected = shown(self.fx.paths, self.fx.key, ["notes--a", "_rules--r"])
+        self.assertEqual({proposal.id: proposal.digest for proposal in pages.list_pending(self.fx.paths, self.fx.key)},
+                         expected)
+        note.write_text("---\ntitle: A\n---\n\nchanged by hand\n", encoding="utf-8")
+        rule.write_text("---\ntitle: R\n---\n\nchanged by hand\n", encoding="utf-8")
+        for pending_id in ("notes--a", "_rules--r"):
+            with self.subTest(pending_id=pending_id):
+                with self.assertRaises(PageError):
+                    self._approve([pending_id], expected)
+        self.assertEqual(note.read_text(encoding="utf-8"), "---\ntitle: A\n---\n\nchanged by hand\n")
+        self.assertEqual(rule.read_text(encoding="utf-8"), "---\ntitle: R\n---\n\nchanged by hand\n")
+        self.assertFalse((self.fx.project_dir() / "log-2026-12.md").exists())
+
+    def test_approve_is_refused_after_an_absent_target_appeared(self) -> None:
+        pages.propose(self.fx.paths, self.fx.key, "notes/n.md", "write", Page("notes/n.md", {"title": "N"}, "n\n"),
+                      "from session", None, self.fx.redactor, NOW)
+        expected = shown(self.fx.paths, self.fx.key, ["notes--n"])
+        appeared = self.fx.put("notes/n.md", "---\ntitle: N\n---\n\nmade by hand\n")
+        with self.assertRaises(PageError):
+            self._approve(["notes--n"], expected)
+        self.assertEqual(appeared.read_text(encoding="utf-8"), "---\ntitle: N\n---\n\nmade by hand\n")
+        self.assertTrue((self.fx.project_dir() / "_pending" / "notes--n.md").exists())
+

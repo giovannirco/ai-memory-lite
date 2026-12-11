@@ -48,6 +48,8 @@ _DATE_ONLY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _PENDING_ID_PATTERN = re.compile(r"^[a-z0-9_][a-z0-9._-]*$")
 _ALLOWED_CONTROLS = ("\t", "\n")
 _HIDDEN_CATEGORIES = ("Cc", "Cf", "Zl", "Zp")
+_TARGET_PRESENT = b"\x00present\x00"
+_TARGET_ABSENT = b"\x00absent"
 _LINE_BREAKS = ("\r\n", "\r", "\u2028", "\u2029")
 _RESERVED_PROJECT_KEYS = PROTECTED_FOLDERS + (_PENDING_FOLDER,)
 _REGULAR_FILE_MODES = ("100644", "100755")
@@ -231,13 +233,20 @@ def _render(path: str, meta: Dict[str, Any], body: str) -> str:
         raise PageError(f"{path}: {error}") from error
 
 
-def _render_checked(path: str, meta: Dict[str, Any], body: str) -> Tuple[str, Dict[str, Any]]:
+def _opens_with_delimiter(body: str) -> bool:
+    normalized = body[1:] if body.startswith("\ufeff") else body
+    return normalized.replace("\r\n", "\n").split("\n", 1)[0] == "---"
+
+
+def _render_checked(path: str, meta: Dict[str, Any], body: str) -> Tuple[str, Page]:
     text = _render(path, meta, body)
     try:
-        written_meta, _body = parse_frontmatter(text)
+        written_meta, written_body = parse_frontmatter(text)
     except FrontmatterError as error:
         raise PageError(f"{path}: the text to write does not read back: {error}") from error
-    return text, written_meta
+    if _opens_with_delimiter(written_body):
+        raise PageError(f"{path}: the body would start with another frontmatter block")
+    return text, Page(path, written_meta, written_body)
 
 
 def _scrub_value(value: Any, redactor: Redactor) -> Any:
@@ -487,8 +496,8 @@ def write_page(paths: MemoryPaths, project_key: str, page: Page, redactor: Redac
     target = _page_file(paths, project_key, path)
     on_disk = _existing_page(path, target)
     scrubbed = _normalised_line_endings(_scrub_page(page, redactor))
-    text, written_meta = _render_checked(path, scrubbed.meta, scrubbed.body)
-    if is_protected(path, written_meta) or (on_disk is not None and on_disk.pinned()):
+    text, written = _render_checked(path, scrubbed.meta, scrubbed.body)
+    if is_protected(path, written.meta) or (on_disk is not None and on_disk.pinned()):
         proposal = propose(paths, project_key, path, "write", page, _PROTECTED_WRITE_REASON, None, redactor, now)
         return WriteOutcome("proposed", f"{_PENDING_FOLDER}/{proposal.id}.md")
     _log_file(paths, project_key, now)
@@ -543,8 +552,9 @@ def propose(paths: MemoryPaths, project_key: str, target: str, action: str, page
     text = _render(target, meta, scrubbed.body if scrubbed is not None else "")
     proposal_id = _proposal_id(target)
     pending_file = _guarded_file(_project(paths, project_key), _PENDING_FOLDER, f"{proposal_id}.md")
+    current = _target_bytes(target, _page_file(paths, project_key, target))
     write_atomic(pending_file, text)
-    return Proposal(proposal_id, target, action, clean_reason, session_id, now, written, _digest(text))
+    return Proposal(proposal_id, target, action, clean_reason, session_id, now, written, _digest(text, current))
 
 
 def _replace_line_breaks(text: str, replacement: str) -> str:
@@ -567,19 +577,27 @@ def _normalised_line_endings(page: Page) -> Page:
 
 
 def _page_as_written(path: str, meta: Dict[str, Any], body: str) -> Tuple[str, Page]:
-    text = _render(path, meta, body)
-    try:
-        written_meta, written_body = parse_frontmatter(text)
-    except FrontmatterError as error:
-        raise PageError(f"{path}: the text to write does not read back: {error}") from error
-    for key in written_meta:
+    text, written = _render_checked(path, meta, body)
+    for key in written.meta:
         if key.startswith(_PENDING_PREFIX):
             raise PageError(f"{path}: key {key!r} is reserved")
-    return text, Page(path, written_meta, written_body)
+    return text, written
 
 
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def _target_bytes(path: str, target: Path) -> Optional[bytes]:
+    if not target.exists():
+        return None
+    if not target.is_file():
+        raise PageError(f"{path} is not a regular file")
+    try:
+        return target.read_bytes()
+    except OSError as error:
+        raise PageError(f"{path}: cannot be read") from error
+
+
+def _digest(pending_text: str, current: Optional[bytes]) -> str:
+    suffix = _TARGET_ABSENT if current is None else _TARGET_PRESENT + current
+    return hashlib.sha256(pending_text.encode("utf-8") + suffix).hexdigest()
 
 
 def append_log(paths: MemoryPaths, project_key: str, ts: str, action: str, title: str, redactor: Redactor) -> None:
@@ -642,7 +660,8 @@ def _load_proposal(paths: MemoryPaths, project_key: str, proposal_id: str, refus
         raise PageError(f"proposal {proposal_id}: pending_session is not text")
     page_meta = {key: value for key, value in meta.items() if not key.startswith(_PENDING_PREFIX)}
     page = _page_as_written(target, page_meta, body)[1] if action == "write" else None
-    return Proposal(proposal_id, target, action, reason, session, created, page, _digest(text))
+    current = _target_bytes(target, _page_file(paths, project_key, target))
+    return Proposal(proposal_id, target, action, reason, session, created, page, _digest(text, current))
 
 
 def list_pending(paths: MemoryPaths, project_key: str) -> List[Proposal]:
