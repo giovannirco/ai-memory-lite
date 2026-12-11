@@ -77,7 +77,7 @@ The memory root (`memory_root` in the config) has this layout:
 | `local/state/distill-sweep.json` | Session ids of raw files the sweep found not to qualify, with their size and modification time in nanoseconds, so an unchanged file is not read again; rewritten whole, only when it changes, and limited to the files of the sweep window | Ignored |
 | `local/state/distill-claims.json`, `local/state/distill.lock` | Per waiting session: when `distill next` handed it out (a 30 minute lease), the lease token (24 random hexadecimal digits, new for every hand-out), how many times it was handed out since it was last marked done (at the hand-out after the third, it is marked distilled with its current main-agent event count, or its last count when its raw file cannot be read, and a `distill.poison` error is logged, so a session whose context always fails stops starting jobs) and how many events `distill context` covered under that lease (all events up to the end of the context, including any left out to fit its size cap); rewritten whole. The lock serialises every change to the three distill files | Ignored |
 | `local/state/errors.log` | One line per error: UTC time, where, error type, message capped at 300 characters and redacted with the built-in patterns only (the config's `redact_extra_patterns` and `redact_allowlist` are not applied here) | Ignored |
-| `local/state/health.json` and `.json.lock`, `skipped-sessions.txt` | Errors already shown, coverage baseline, capture commits and work log commits missed in a row (two counters), `distill_sweep_incomplete` (when the idle-session sweep last stopped before visiting every candidate: since when, the last time and how many it did not visit; removed by a complete sweep), sessions excluded by a marker | Ignored |
+| `local/state/health.json` and `.json.lock`, `skipped-sessions.txt` | Errors already shown, coverage baseline, capture commits and work log commits missed in a row (two counters), `distill_sweep_incomplete` (when the idle-session sweep last stopped before visiting every candidate: since when, the last time and how many it did not visit; removed by a complete sweep), sessions excluded by a marker or a config `projects` entry | Ignored |
 | `local/state/commit.lock`, `commit-pending.json`, `commit-contents-pending.json`, `commit-batch.json` | Commit lock; records of a git write left running after a timeout or an interrupt; the number of files the next commit may take after one timed out | Ignored |
 | `local/state/worklog/commit.lock`, `commit-pending.json`, `commit-batch.json` | The work log's own commit lock and records, used when `worklog_root` is not in the memory root's repository | Ignored |
 
@@ -992,7 +992,7 @@ repository's index lock while it runs, because git writes are never killed.
 of a very large tool result before cutting it, so a single secret longer than 8,192 characters that
 straddles the window edge could leave a fragment in the stored text.
 
-**`ignore_paths` and linked worktrees.** Folder globs in a marker's `ignore_paths` do not apply to files
+**`ignore_paths` and linked worktrees.** Folder globs in `ignore_paths` (marker or config) do not apply to files
 in a linked worktree that lives outside the main checkout; only globs that match the file name do.
 
 **Markers.** A malformed `.ai-memory-lite.json` in any repository the agent reads files from makes that

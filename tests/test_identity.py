@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Optional
 
+from aiml.config import ProjectSettings
 from aiml.identity import (
     MARKER_FILENAME,
     Marker,
@@ -19,7 +20,6 @@ from aiml.identity import (
     resolve_project,
     slugify_key,
 )
-from aiml.config import ProjectSettings
 from tests.support import isolate_environment, make_git_repo
 
 NORMALIZED = (

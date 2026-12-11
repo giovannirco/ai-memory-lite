@@ -22,7 +22,7 @@ _PATH_MAX_BYTES = 4096
 
 
 def is_captured(identity: ProjectIdentity, cwd: Path, config: Config) -> bool:
-    """True only inside a capture root; a marker can turn capture off there but never on elsewhere."""
+    """True only inside a capture root; a marker or config entry can turn capture off there, never on elsewhere."""
     if identity.marker is not None and identity.marker.capture is False:
         return False
     repo_root = identity.repo_root.resolve()
@@ -34,7 +34,7 @@ def is_captured(identity: ProjectIdentity, cwd: Path, config: Config) -> bool:
 
 
 def is_path_ignored(identity: ProjectIdentity, file_path: Optional[str]) -> bool:
-    """Match the original, unredacted path against the marker's ignore globs."""
+    """Match the original, unredacted path against the ignore globs of the marker and config entry."""
     if identity.marker is None or not identity.marker.ignore_paths or not file_path:
         return False
     if _matches_ignore_glob(identity.repo_root, identity.marker.ignore_paths, file_path):
