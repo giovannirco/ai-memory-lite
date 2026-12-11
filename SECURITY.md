@@ -46,7 +46,7 @@ turns queued sessions into proposals through `page propose` and fills in missing
 | The memory repository's `HEAD` tree, through `git ls-tree` and `git cat-file` | Session start and after a compaction, `recent`, `page write` and `page delete`, `pending approve` before it asks, and after each commit made by the `page` and `pending` commands | Which pages are committed and with which content, whether a target about to be approved differs from its committed copy, and whether a commit recorded the bytes written (section 4). |
 | Raw event files `local/raw/<key>/*.jsonl` | `aiml search` (besides the hook reads above) | Full-text search over captured events. Search reads files newest first (by modification time, then name) until 16 MiB have been read; the file that crosses that budget is still read whole. A raw file or folder that is a symbolic link is skipped. |
 | Claude Code's built-in memory: `*.md` files under `~/.claude/projects/<encoded repository path>/memory/`, or under `native_memory_dir` from the config | `aiml search`, only when the project searched is the project of the current folder, and `aiml distill context`, for a queued session bound to its project's repository folder (above) | Search. Only regular files of at most 262,144 bytes are read; the memory folder itself and anything below it that is a symbolic link are skipped, but folders above it (`~/.claude`, or the parents of `native_memory_dir`) are followed. A file matches through its text and its path relative to that folder, not through its absolute path. Nothing there is ever written. |
-| `~/.claude/settings.json`, `~/.claude/ai-memory-lite/install.json` (manifest), `~/.claude/ai-memory-lite/settings.backup.json` and any file the installer would overwrite or delete | `install` and `uninstall`; `aiml status` reads `settings.json` and the manifest only; the session-start brief reads the manifest only | To plan the change and to check that nothing changed between planning and applying. `aiml status` warns when the manifest says the tool is installed but `settings.json` cannot be parsed or lacks one of the tool's hook commands. `aiml status` and the brief compare the manifest's hashes with the templates (next rows) to report an outdated install. |
+| `~/.claude/settings.json`, `~/.claude/ai-memory-lite/install.json` (manifest), `~/.claude/ai-memory-lite/settings.backup.json` and any file the installer would overwrite or delete | `install` and `uninstall`; `aiml status` and the session-start brief read `settings.json` and the manifest only | To plan the change and to check that nothing changed between planning and applying. `aiml status` warns when the manifest says the tool is installed but `settings.json` cannot be parsed or lacks one of the tool's hook commands. `aiml status` and the brief compare the manifest's hashes with the templates (next rows), and check that `settings.json` holds every hook entry, permission rule and the auto mode entry the current install would add, to report an outdated install. |
 | The names and modification times of `~/.claude/projects/<folder>/*.jsonl`, only for folders whose name matches a capture root | Session start (for the coverage health line) and `aiml status` | To count recent Claude Code sessions in captured folders that left no captured events. The contents of these transcript files are never opened. |
 | Managed policy files: `/Library/Application Support/ClaudeCode/managed-settings.json`, `/etc/claude-code/managed-settings.json` and `*.json` in a `managed-settings.d` folder next to each | `aiml status` only | To report whether a policy blocks hooks, skills or agents (and, in `--json` output, permission rules). |
 | `~/.claude/settings.local.json` | `aiml status` only | To warn about hook commands of a memory system in that file, which `install` does not manage. |
@@ -374,12 +374,15 @@ reminder.
   it, so a resumed session can get the reminder once more
   (`tests/test_hooks_distill.py::DistillWiringTest::test_resumed_session_gets_the_stop_fallback_again`,
   `tests/test_hooks_distill.py::DistillWiringTest::test_compaction_keeps_the_one_stop_fallback_already_used`).
-- The health lines include one fixed line when the skills and agents installed in `~/.claude` are older
-  than the checkout's templates (`aiml status` shows it as `claude_code.templates_outdated`):
-  `ai-memory-lite: the installed skills and agents are older than this version of the tool. Run aiml
-  install --agent claude-code again.` The check compares the install manifest's hashes with the templates
-  rendered as install would write them; any error counts as not outdated, so it never fails the hook
-  (`tests/test_installer.py::TemplatesOutdatedTests::test_a_changed_template_makes_the_install_outdated`,
+- The health lines include one fixed line when the install is older than the checkout (`aiml status`
+  shows it as `claude_code.install_outdated`): `ai-memory-lite: the install is older than this version of
+  the tool. Run aiml install --agent claude-code again.` It is shown when an installed skill or agent
+  differs from its template as install would render it now (the manifest's hashes are compared), or when
+  `settings.json` lacks a hook entry, an allow or deny rule (the `hook` deny included) or the auto mode
+  entry that the current install would add. Any error, an unparseable `settings.json` included, counts
+  as not outdated, so it never fails the hook
+  (`tests/test_installer.py::InstallOutdatedTests::test_a_changed_template_makes_the_install_outdated`,
+  `tests/test_installer.py::InstallOutdatedTests::test_settings_from_an_older_install_make_the_install_outdated`,
   `tests/test_hooks_handle.py::HandleEventTests::test_an_outdated_install_adds_one_health_line`).
 - `aiml worklog context` prints the session's task file and its new events as one JSON document between
   the same markers. Before encoding, the task text and every string value of each event are redacted,

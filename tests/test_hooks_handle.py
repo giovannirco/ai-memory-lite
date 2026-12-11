@@ -21,7 +21,7 @@ from tests.builders import SID, MemoryCase, ev
 
 PAGE = "projects/api/sessions/2026-12-10-sess-000.md"
 TOOL_DIR = Path(__file__).resolve().parent.parent
-OUTDATED_LINE = ("ai-memory-lite: the installed skills and agents are older than this version of the tool. "
+OUTDATED_LINE = ("ai-memory-lite: the install is older than this version of the tool. "
                  "Run aiml install --agent claude-code again.")
 
 

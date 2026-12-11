@@ -221,7 +221,7 @@ def _status_lines(report: Dict[str, Any]) -> List[str]:
         lines.append(f"claude_code.installed: {_status_value(claude['installed'])}")
         lines.append(f"claude_code.hooks_missing: {_status_value(claude['hooks_missing'])}")
         lines.append(f"claude_code.settings_unreadable: {_status_value(claude['settings_unreadable'])}")
-        lines.append(f"claude_code.templates_outdated: {_status_value(claude['templates_outdated'])}")
+        lines.append(f"claude_code.install_outdated: {_status_value(claude['install_outdated'])}")
         for name in ("present", "hooks_blocked", "skills_blocked", "agents_blocked", "unreadable"):
             lines.append(f"claude_code.managed_policy.{name}: {_status_value(policy[name])}")
         lines.append(f"claude_code.local_settings.memory_hooks: {local['memory_hooks']}")
@@ -237,8 +237,8 @@ def _status_lines(report: Dict[str, Any]) -> List[str]:
     if claude["hooks_missing"]:
         lines.append("warning: the memory hooks for %s are missing from %s; run aiml install --agent claude-code again"
                      % (", ".join(claude["hooks_missing"]), claude["settings_path"]))
-    if claude["templates_outdated"]:
-        lines.append("warning: the installed skills and agents are older than this version of the tool; "
+    if claude["install_outdated"]:
+        lines.append("warning: the install is older than this version of the tool; "
                      "run aiml install --agent claude-code again")
     local = claude["local_settings"]
     if local["memory_hooks"] > 0:
@@ -254,7 +254,7 @@ def _run_status(config: Config, as_json: bool) -> int:
     claude = adapter.status()
     claude["local_settings"] = _local_settings_report(adapter.claude_dir / _LOCAL_SETTINGS_NAME)
     claude["settings_path"] = str(adapter.settings_path)
-    claude["templates_outdated"] = adapter.templates_outdated(_tool_dir(), config)
+    claude["install_outdated"] = adapter.install_outdated(_tool_dir(), config)
     report["claude_code"] = claude
     if as_json:
         sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")

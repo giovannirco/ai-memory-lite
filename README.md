@@ -126,8 +126,9 @@ Built so far (plans 01 to 05), for Claude Code:
    ```
 
 7. After updating the checkout (for example with `git pull`), run `install` again. The skills and
-   subagents it wrote are copies of this version's templates; until you reinstall, `aiml status` shows
-   `claude_code.templates_outdated: yes` and every brief has a line asking you to run `install` again.
+   subagents it wrote are copies of this version's templates, and a newer version may add hook entries,
+   permission rules or the auto mode entry to the settings; until you reinstall, `aiml status` shows
+   `claude_code.install_outdated: yes` and every brief has a line asking you to run `install` again.
 
 ## What happens in a session
 

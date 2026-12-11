@@ -712,7 +712,7 @@ class ClaudeCodeAdapter:
             report.update(self._settings_hook_check())
         return report
 
-    def templates_outdated(self, tool_dir: Path, config: Config) -> bool:
+    def install_outdated(self, tool_dir: Path, config: Config) -> bool:
         try:
             manifest = self._read_manifest()
             if manifest is None:
@@ -720,9 +720,31 @@ class ClaudeCodeAdapter:
             installed = {entry["path"]: entry["sha256"][0] for entry in manifest["files"]}
             current = {str(destination): _sha256(_render_template(template, manifest["command_prefix"], config))
                        for template, destination, _ in self._templates(tool_dir)}
-            return installed != current
+            return installed != current or self._settings_lack_rules(manifest["command_prefix"])
         except Exception:
             return False
+
+    def _settings_lack_rules(self, prefix: str) -> bool:
+        text = read_current_text(self.settings_path)
+        data = {} if text is None else json.loads(text)
+        if not isinstance(data, dict):
+            return False
+        hooks = data.get("hooks")
+        hooks = hooks if isinstance(hooks, dict) else {}
+        commands = {entry.get("command") for entry in _hook_entries(hooks)}
+        if any(f"{prefix} hook --agent {AGENT_NAME} --event {cli_name}" not in commands
+               for _, cli_name in HOOK_EVENTS):
+            return True
+        permissions = data.get("permissions")
+        permissions = permissions if isinstance(permissions, dict) else {}
+        allow, deny = _permission_rules(prefix)
+        for key, rules in (("allow", allow), ("deny", deny)):
+            current = permissions.get(key)
+            if not isinstance(current, list) or any(rule not in current for rule in rules):
+                return True
+        auto_mode = data.get("autoMode")
+        auto_allow = auto_mode.get("allow") if isinstance(auto_mode, dict) else None
+        return not isinstance(auto_allow, list) or AUTO_MODE_ALLOW_ENTRY not in auto_allow
 
     def _settings_hook_check(self) -> Dict[str, Any]:
         try:

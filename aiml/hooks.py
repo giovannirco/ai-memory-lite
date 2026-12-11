@@ -32,7 +32,7 @@ RECENT_TITLES_SHOWN = 10
 HANDOFF_ATTEMPTS = 3
 PAGES_MIN_SECONDS = 0.6
 SWEEP_MAX_SECONDS = 0.3
-INSTALL_OUTDATED_LINE = ("ai-memory-lite: the installed skills and agents are older than this version of the tool. "
+INSTALL_OUTDATED_LINE = ("ai-memory-lite: the install is older than this version of the tool. "
                          "Run aiml install --agent claude-code again.")
 _TOOL_DIR = Path(__file__).resolve().parent.parent
 
@@ -293,7 +293,7 @@ def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], st
 
 
 def _install_lines(config: Config) -> Tuple[str, ...]:
-    if not ClaudeCodeAdapter().templates_outdated(_TOOL_DIR, config):
+    if not ClaudeCodeAdapter().install_outdated(_TOOL_DIR, config):
         return ()
     return (INSTALL_OUTDATED_LINE,)
 
