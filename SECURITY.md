@@ -30,7 +30,7 @@ will add rows to each section below.
 | Its own files under the memory root | Every hook call and every command | Raw events, session state, handoffs, health state, the error log. |
 | `~/.claude/settings.json`, `~/.claude/ai-memory-lite/install.json` (manifest), `~/.claude/ai-memory-lite/settings.backup.json` and any file the installer would overwrite or delete | `install` and `uninstall` only | To plan the change and to check that nothing changed between planning and applying. |
 | The names and modification times of `~/.claude/projects/<folder>/*.jsonl`, only for folders whose name matches a capture root | Session start (for the coverage health line) and `aiml status` | To count recent Claude Code sessions in captured folders that left no captured events. The contents of these transcript files are never opened. |
-| Managed policy files: `/Library/Application Support/ClaudeCode/managed-settings.json`, `/etc/claude-code/managed-settings.json` and `*.json` in a `managed-settings.d` folder next to each | `aiml status` only | To report whether a policy blocks hooks, skills, agents or permission rules. |
+| Managed policy files: `/Library/Application Support/ClaudeCode/managed-settings.json`, `/etc/claude-code/managed-settings.json` and `*.json` in a `managed-settings.d` folder next to each | `aiml status` only | To report whether a policy blocks hooks, skills or agents (and, in `--json` output, permission rules). |
 | `~/.claude/settings.local.json` | `aiml status` only | To warn about hook commands of a memory system in that file, which `install` does not manage. |
 | Templates in its own checkout: `skills/claude-code/*/SKILL.md.tmpl` and `agents/claude-code/*.md.tmpl` | `install` only | Skills and subagent definitions to install. Plans 01 and 02 ship no templates, so `install` currently installs none. |
 | A handoff text file named with `--file`, or standard input | `aiml handoff create` only | The text of a manual handoff, at most 65,536 bytes of UTF-8. |
@@ -46,7 +46,7 @@ The memory root (`memory_root` in the config) has this layout:
 |---|---|---|
 | `.gitignore` | The line `local/` | Written by the tool, never committed by it |
 | `projects/<key>/_meta.md` | Project title, how the project was identified, creation time | Committed |
-| `projects/<key>/sessions/<date>-<id8>.md` | Rule-based session page: title, prompts, files touched, tool counts, last reply | Committed |
+| `projects/<key>/sessions/<date>-<id8>.md` | Rule-based session page: frontmatter (title, session id, agent, start, last activity, end) and sections for prompts, files touched, tool counts and the last reply | Committed |
 | `projects/<key>/handoffs/open/*.md`, `projects/<key>/handoffs/claimed/*.md` | Handoff notes, open and already delivered | Committed |
 | `local/raw/<key>/<session-id>.jsonl` | One redacted JSON line per event | Ignored (`local/`), never committed |
 | `local/state/sessions/<session-id>.json` and `.json.lock` | Per-session state: project key, repository root, commit times | Ignored |
@@ -55,9 +55,12 @@ The memory root (`memory_root` in the config) has this layout:
 | `local/state/commit.lock`, `commit-pending.json` | Commit lock; record of a git write left running after a timeout | Ignored |
 
 The tool creates files with mode 0600 and directories with mode 0700. Directories that already exist,
-such as the memory root you create yourself, keep their mode. Every path it writes under the memory root
-passes through `storage.confine`, which resolves symbolic links and refuses anything outside the root.
-Project keys, session ids and handoff ids must be single path components.
+such as the memory root you create yourself, keep their mode. Every path built from a project key, a
+session id or a handoff id (everything under `projects/`, `local/raw/` and `local/state/sessions/`)
+passes through `storage.confine`, which resolves symbolic links and refuses anything outside the root;
+keys and ids must be single path components. The fixed files `.gitignore`, `local/state/errors.log`,
+`health.json`, `skipped-sessions.txt`, `commit.lock` and `commit-pending.json` are joined to the root
+directly, without that check (see section 9).
 
 Git itself writes inside the repository's `.git` folder (objects, index, refs) when the tool commits.
 For each git write command the tool also opens an anonymous temporary file in the system temporary
@@ -77,8 +80,8 @@ Nothing else is written.
 
 ## 4. What it runs
 
-The only external program is `git`, and the only module that may start a process is
-`aiml/gitrepo.py`. It has one call site, `subprocess.Popen(["git", "-C", <repo>, ...], shell=False)`,
+The only external program is `git`, found through `PATH`, and the only module that may start a process
+is `aiml/gitrepo.py`. It has one call site, `subprocess.Popen(["git", "-C", <repo>, ...], shell=False)`,
 with an argument list and no shell, standard input from `/dev/null`, and:
 
 - `-c core.hooksPath=/dev/null` and `-c core.fsmonitor=false` on every call, so repository hooks and the
@@ -130,7 +133,9 @@ When `git_sign_commits` is `true`, `git commit` starts the signing program confi
 
 - No network code. No module imports `socket`, `ssl`, `http`, `urllib.request`, `ftplib`, `smtplib` or
   `asyncio`; `urllib.parse` is the only part of `urllib` allowed.
-- No server, no listening port and no background process. Each hook call is a process that exits.
+- No server, no listening port and no background process of its own. Each hook call is a process that
+  exits. The one exception is a git write command that overruns its time budget: it is left to finish
+  after the hook exits (section 4).
 - No model call. Session pages, handoffs, the brief and the recap are produced by fixed rules.
 - No dynamic code: no `eval`, `exec`, `compile` or `__import__`, no `pickle`, `marshal`, `shelve` or
   `ctypes`, no `os.system`, `os.popen`, `os.exec*` or `os.spawn*`.
@@ -196,7 +201,7 @@ starts with `reload context`. Nothing is injected on any other event.
 write or delete with a unified diff of `~/.claude/settings.json`, and applies nothing until you answer
 `y`. `--yes` skips the question. Both `install` and `uninstall` refuse to run at all unless standard
 input is a terminal, with or without `--yes`; the agent's Bash tool has no terminal, so an agent cannot
-run them through that tool. The interpreter path and the tool folder must be absolute and contain only
+run them directly through that tool (see the pseudo-terminal risk in section 9). The interpreter path and the tool folder must be absolute and contain only
 letters, digits and `_./+@-`; the hook command uses the absolute path of the interpreter that ran
 `install`.
 
@@ -251,7 +256,8 @@ Where things live:
   changes.
 
 `uninstall` removes its hook entries and the five permission rules for the current and every earlier
-prefix. If what is left equals the backup, it writes the backup back byte for byte; if there was no
+prefix. If what is left equals the backup, it writes the backup back byte for byte (the file mode is
+then 0600, as for every file the tool writes); if there was no
 `settings.json` before and nothing is left, it deletes the file; otherwise it writes the settings with
 only its own entries removed, keeping changes you made since. It deletes each installed skill or agent
 file only while its content still hashes to a value the tool wrote, and keeps it otherwise. It then
@@ -321,6 +327,11 @@ have staged an add or a rename inside the tool's folders and then deleted the fi
 of its own but lies inside another repository, the tool commits into that repository, naming only its
 own files.
 
+**Fixed state files are not confined.** The files in `local/state/` that do not carry a key or id in
+their name, and the root `.gitignore`, are written without the `storage.confine` check. If `local` or
+`local/state` in the memory root is a symbolic link, these files are written where it points. Only
+someone who can already write the memory root can place such a link.
+
 **Config errors are quiet in hooks.** If the config file is missing or invalid, hooks do nothing, print
 `{}`, and say so only on standard error, because there is no memory root to log to. `aiml status` then
 fails with the config error.
@@ -358,11 +369,11 @@ Run the whole test suite with the system Python 3.9 from the repository root:
 Check that no forbidden module is imported; this prints nothing:
 
 ```sh
-grep -rnE "^\s*(import|from)\s+(socket|ssl|http|urllib\.request|ftplib|smtplib|asyncio|pickle|marshal|shelve|ctypes)\b" aiml.py aiml
+grep -rnE --include='*.py' "^\s*(import|from)\s+(socket|ssl|http|urllib\.request|ftplib|smtplib|asyncio|pickle|marshal|shelve|ctypes)\b" aiml.py aiml
 ```
 
 Check that `subprocess` appears in one file; this prints only `aiml/gitrepo.py`:
 
 ```sh
-grep -rlw subprocess aiml.py aiml
+grep -rlw --include='*.py' subprocess aiml.py aiml
 ```

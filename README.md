@@ -29,7 +29,7 @@ finished sessions into proposed pages that you approve (plan 05).
 ## Setup
 
 1. Clone this repository to a path made only of letters, digits and `_./+@-` (no spaces), for example
-   `~/tools/ai-memory-lite`.
+   `~/tools/ai-memory-lite`. The path of the Python you run `install` with has the same restriction.
 
 2. Write `~/.config/ai-memory-lite/config.json` (or point the `AIML_CONFIG` environment variable at
    another file):
