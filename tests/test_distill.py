@@ -760,6 +760,7 @@ class ContextTest(DistillTestCase):
         task_context.assert_not_called()
         self.assertEqual(context["events"], [])
         self.assertEqual(context["events_total"], 0)
+        self.assertEqual(context["worklog"], {"enabled": True, "task_path": None, "task_text": "", "day": None})
 
     def test_broken_task_file_disables_the_worklog_part_and_is_logged(self) -> None:
         worklog_root = self.worklog_config()
@@ -802,3 +803,58 @@ class ContextTest(DistillTestCase):
         self.assertEqual([event["text"] for event in context["events"]],
                          ["key [REDACTED:ticket]"] * 4 + ["key [REDACTED:ticket] [ai-memory-lite marker removed]"])
         self.assertEqual([entry["body"] for entry in context["native_memory"]], ["# N\n\nkey [REDACTED:ticket]\n"] * 4)
+
+    def wrapped_length(self, context: Dict[str, Any]) -> int:
+        return len(wrap_untrusted(distill.render_context(context)) + "\n")
+
+    def test_maximal_context_fits_the_output_limit_and_keeps_newest_events(self) -> None:
+        self.worklog_config()
+        for index in range(150):
+            name = "decisions/p%03d-" % index + "x" * 100 + ".md"
+            self.paths.project_dir(KEY).joinpath("decisions").mkdir(parents=True, exist_ok=True)
+            self.paths.project_dir(KEY).joinpath(name).write_text(
+                "---\ntitle: " + "T%03d " % index + "t" * 600 + "\n---\n\nb\n", encoding="utf-8")
+        for index in range(5):
+            (self.native / ("n%d-" % index + "y" * 150 + ".md")).write_text(
+                "# " + "N" * 3000 + "\n\n" + "\n".join(["\"z\""] * 600) + "\n", encoding="utf-8")
+        events = [one_event(EventKind.USER_PROMPT, 0, text="first ask " + "\n" * 3000)]
+        events += [one_event(EventKind.ASSISTANT_TEXT, 10 + index, text="r%02d " % index + "\"" * 1500)
+                   for index in range(50)]
+        store_session(self.paths, KEY, events)
+        fake = {"task_path": "2026/12/10/" + "p" * 1000 + ".md", "task_text": "\n" * 5000}
+        with mock.patch("aiml.worklog.task_context", return_value=fake):
+            context = self.context()
+        self.assertLessEqual(self.wrapped_length(context), 28000)
+        self.assertEqual(context["existing_pages_total"], 150)
+        self.assertLess(len(context["existing_pages"]), 150)
+        self.assertTrue(all(len(page["title"]) <= 201 for page in context["existing_pages"]))
+        self.assertTrue(all(len(entry["title"]) <= 201 and len(entry["path"]) <= 201
+                            for entry in context["native_memory"]))
+        self.assertLessEqual(len(context["worklog"]["task_path"]), 201)
+        self.assertGreater(len(context["events"]), 1)
+        self.assertTrue(context["events"][0]["text"].startswith("first ask"))
+        self.assertTrue(context["events"][-1]["text"].startswith("r49 "))
+
+    def test_first_prompt_that_does_not_fit_is_cut_to_fit(self) -> None:
+        store_session(self.paths, KEY, [
+            one_event(EventKind.USER_PROMPT, 0, text="first ask " + "\"" * 40000),
+            one_event(EventKind.ASSISTANT_TEXT, 10, text="done"),
+        ])
+        with mock.patch.object(distill, "CONTEXT_PROMPT_CHARS", 50000):
+            context = self.context()
+        self.assertLessEqual(self.wrapped_length(context), 28000)
+        self.assertTrue(context["events"][0]["text"].startswith("first ask "))
+        self.assertLess(len(context["events"][0]["text"]), 40010)
+        self.assertGreater(len(context["events"][0]["text"]), 10000)
+        self.assertTrue(context["events"][0]["text"].endswith("…"))
+
+    def test_worklog_on_with_nothing_new_has_no_task_and_the_last_day(self) -> None:
+        self.worklog_config()
+        store_session(self.paths, KEY, make_events(3, 20))
+        distill.enqueue(self.paths, KEY, "s1", stamp(300))
+        distill.mark_done(self.paths, "s1", 3)
+        with mock.patch("aiml.worklog.task_context") as task_context:
+            context = self.context()
+        task_context.assert_not_called()
+        self.assertEqual(context["events_total"], 0)
+        self.assertEqual(context["worklog"], {"enabled": True, "task_path": None, "task_text": "", "day": "2026-12-10"})

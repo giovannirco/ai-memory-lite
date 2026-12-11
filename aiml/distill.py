@@ -37,6 +37,9 @@ CONTEXT_MAX_PAGES = 150
 CONTEXT_MAX_NATIVE = 5
 CONTEXT_NATIVE_CHARS = 800
 CONTEXT_TASK_CHARS = 3000
+CONTEXT_TITLE_CHARS = 200
+CONTEXT_PATH_CHARS = 200
+CONTEXT_EVENTS_MIN_CHARS = 12000
 
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _SCAN_CHECK_EVERY = 256
@@ -45,9 +48,6 @@ _HEREDOC_DELIMITERS = ("AIML_PAGE", "AIML_TASK")
 _CUT_MARK = "…"
 _PENDING_PREFIX = "_pending/"
 _EVENT_DROPPED_KEYS = ("agent", "cwd", "session_id")
-_EVENT_CLEANED_KEYS = ("text", "file_path", "tool", "source")
-_EVENT_TEXT_CHARS = {"user_prompt": CONTEXT_PROMPT_CHARS, "assistant_text": CONTEXT_REPLY_CHARS,
-                     "tool_result": CONTEXT_TOOL_CHARS}
 
 
 @dataclass(frozen=True)
@@ -445,13 +445,19 @@ def _clean(redactor: Redactor, text: str, limit: Optional[int] = None) -> str:
     return cleaned if limit is None else _cut(cleaned, limit)
 
 
+def _event_limits(kind: Any) -> Dict[str, Optional[int]]:
+    text_limits = {"user_prompt": CONTEXT_PROMPT_CHARS, "assistant_text": CONTEXT_REPLY_CHARS,
+                   "tool_result": CONTEXT_TOOL_CHARS}
+    return {"text": text_limits.get(kind), "file_path": CONTEXT_PATH_CHARS, "tool": CONTEXT_TITLE_CHARS,
+            "source": CONTEXT_TITLE_CHARS}
+
+
 def _context_event(event: Event, redactor: Redactor) -> Dict[str, Any]:
     data = json.loads(event_to_json(event))
     for key in _EVENT_DROPPED_KEYS:
         data.pop(key, None)
-    for key in _EVENT_CLEANED_KEYS:
+    for key, limit in _event_limits(data.get("kind")).items():
         if isinstance(data.get(key), str):
-            limit = _EVENT_TEXT_CHARS.get(data.get("kind", "")) if key == "text" else None
             data[key] = _clean(redactor, data[key], limit)
     return data
 
@@ -464,8 +470,9 @@ def _existing_pages(paths: MemoryPaths, project_key: str, redactor: Redactor) ->
         return 0, []
     listed = sorted((page for page in found if not page.path.startswith(_PENDING_PREFIX)), key=lambda page: page.path)
     return len(listed), [
-        {"path": _clean(redactor, page.path), "title": _clean(redactor, page.title()),
-         "kind": _clean(redactor, page.kind())}
+        {"path": _clean(redactor, page.path, CONTEXT_PATH_CHARS),
+         "title": _clean(redactor, page.title(), CONTEXT_TITLE_CHARS),
+         "kind": _clean(redactor, page.kind(), CONTEXT_TITLE_CHARS)}
         for page in listed[:CONTEXT_MAX_PAGES]
     ]
 
@@ -489,7 +496,7 @@ def _worklog_part(paths: MemoryPaths, config: Config, item: QueueItem, main: Seq
         return _disabled_worklog()
     task_path = task.get("task_path")
     task_text = task.get("task_text")
-    part["task_path"] = _clean(redactor, task_path) if isinstance(task_path, str) else None
+    part["task_path"] = _clean(redactor, task_path, CONTEXT_PATH_CHARS) if isinstance(task_path, str) else None
     part["task_text"] = _clean(redactor, task_text, CONTEXT_TASK_CHARS) if isinstance(task_text, str) else ""
     return part
 
@@ -503,7 +510,7 @@ def _native_part(config: Config, events: Sequence[Event], redactor: Redactor) ->
     if memory_dir is None:
         return []
     return [
-        {"path": _clean(redactor, path), "title": _clean(redactor, title),
+        {"path": _clean(redactor, path, CONTEXT_PATH_CHARS), "title": _clean(redactor, title, CONTEXT_TITLE_CHARS),
          "body": _clean(redactor, body, CONTEXT_NATIVE_CHARS)}
         for path, title, body in read_native_entries(memory_dir)[:CONTEXT_MAX_NATIVE]
     ]
@@ -513,21 +520,60 @@ def render_context(context: Dict[str, Any]) -> str:
     return json.dumps(context, ensure_ascii=False, sort_keys=True)
 
 
+def _context_limit() -> int:
+    return CONTEXT_MAX_CHARS - len(UNTRUSTED_OPEN) - len(UNTRUSTED_CLOSE) - 3
+
+
+def _event_size(event: Dict[str, Any]) -> int:
+    return len(render_context(event)) + 2
+
+
+def _fit_pages(context: Dict[str, Any], events: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    wanted = min(CONTEXT_EVENTS_MIN_CHARS, sum(_event_size(event) for event in events))
+    room = _context_limit() - wanted
+    listed = list(context["existing_pages"])
+    size = len(render_context(dict(context, events=[])))
+    while listed and size > room:
+        size -= len(render_context(listed.pop())) + 2
+    return listed
+
+
+def _fit_one(event: Dict[str, Any], room: int) -> Optional[Dict[str, Any]]:
+    if _event_size(event) <= room:
+        return event
+    text = event.get("text")
+    if not isinstance(text, str):
+        return None
+    best: Optional[Dict[str, Any]] = None
+    low, high = 0, len(text)
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = dict(event, text=text[:middle] + _CUT_MARK)
+        if _event_size(candidate) <= room:
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    return best
+
+
 def _fit_events(context: Dict[str, Any], events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    limit = CONTEXT_MAX_CHARS - len(UNTRUSTED_OPEN) - len(UNTRUSTED_CLOSE) - 3
-    budget = limit - len(render_context(dict(context, events=[])))
+    budget = _context_limit() - len(render_context(dict(context, events=[])))
     first = next((index for index, event in enumerate(events) if event.get("kind") == "user_prompt"), None)
-    chosen = set() if first is None else {first}
-    used = sum(len(render_context(events[index])) + 2 for index in chosen)
+    chosen: Dict[int, Dict[str, Any]] = {}
+    fitted = None if first is None else _fit_one(events[first], budget)
+    if first is not None and fitted is not None:
+        chosen[first] = fitted
+    used = sum(_event_size(event) for event in chosen.values())
     for index in range(len(events) - 1, -1, -1):
         if index in chosen:
             continue
-        size = len(render_context(events[index])) + 2
+        size = _event_size(events[index])
         if used + size > budget:
             break
-        chosen.add(index)
+        chosen[index] = events[index]
         used += size
-    return [events[index] for index in sorted(chosen)]
+    return [chosen[index] for index in sorted(chosen)]
 
 
 def _record_context_count(paths: MemoryPaths, session_id: str, count: int) -> None:
@@ -557,7 +603,9 @@ def distill_context(paths: MemoryPaths, config: Config, item: QueueItem) -> Dict
         "worklog": _worklog_part(paths, config, item, main, bool(new), redactor),
         "native_memory": _native_part(config, events, redactor),
     }
-    context["events"] = _fit_events(context, [_context_event(event, redactor) for event in new])
+    shown = [_context_event(event, redactor) for event in new]
+    context["existing_pages"] = _fit_pages(context, shown)
+    context["events"] = _fit_events(context, shown)
     _record_context_count(paths, item.session_id, seen + len(new))
     return context
 
