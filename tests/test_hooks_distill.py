@@ -178,6 +178,24 @@ class DistillWiringTest(unittest.TestCase):
         self.assertIs(self.state("s2")["distill_requested"], True)
         self.assertEqual(self.state("s2")["project_key"], self.key)
 
+    def test_resumed_session_gets_the_stop_fallback_again(self) -> None:
+        distill.enqueue(self.paths, "other", "old1", stamp(0))
+        self.send(EventKind.SESSION_START, 3600, "s2", source="startup")
+        self.assertEqual(self.send(EventKind.ASSISTANT_TEXT, 3620, "s2", text="hi").block_stop_reason, STOP_ONE)
+        self.send(EventKind.SESSION_END, 3650, "s2", source="exit")
+        self.send(EventKind.SESSION_START, 7200, "s2", source="resume")
+        self.assertFalse(self.state("s2").get("distill_requested", False))
+        resumed = self.send(EventKind.ASSISTANT_TEXT, 7220, "s2", text="back again")
+        self.assertEqual(resumed.block_stop_reason, STOP_ONE)
+        self.assertIsNone(self.send(EventKind.ASSISTANT_TEXT, 7300, "s2", text="and again").block_stop_reason)
+
+    def test_compaction_keeps_the_one_stop_fallback_already_used(self) -> None:
+        distill.enqueue(self.paths, "other", "old1", stamp(0))
+        self.send(EventKind.SESSION_START, 3600, "s2", source="startup")
+        self.assertEqual(self.send(EventKind.ASSISTANT_TEXT, 3620, "s2", text="hi").block_stop_reason, STOP_ONE)
+        self.send(EventKind.SESSION_START, 3700, "s2", source="compact")
+        self.assertIsNone(self.send(EventKind.ASSISTANT_TEXT, 3720, "s2", text="after").block_stop_reason)
+
     def test_stop_check_never_fires_while_stop_hook_active(self) -> None:
         distill.enqueue(self.paths, "other", "old1", stamp(0))
         self.send(EventKind.SESSION_START, 3600, "s2", source="startup")

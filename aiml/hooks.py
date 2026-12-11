@@ -204,6 +204,7 @@ def _route(event: Event, ignored: bool, identity: ProjectIdentity, state: Dict[s
                lambda: distill.sweep_idle_sessions(paths, config, now, budget_seconds=SWEEP_MAX_SECONDS), 0)
         if event.source == "compact":
             return HookResult(inject=_compact_text(paths, key, event, now, deadline))
+        _guard(paths, "distill.reset", lambda: update_json(state_file, {"distill_requested": None}), None)
         return HookResult(inject=_brief(paths, key, event, state, state_file, config, now, deadline))
     if event.kind is EventKind.USER_PROMPT:
         capture.append_event(paths, key, event)
