@@ -30,6 +30,9 @@ _OPEN_GIT_FOLDER_LINE = ("ai-memory-lite: the git folder of the memory repositor
 _GROUP_AND_OTHER_BITS = 0o077
 COMMIT_MISSES_KEY = "commit_misses"
 WORKLOG_COMMIT_MISSES_KEY = "worklog_commit_misses"
+SWEEP_INCOMPLETE_KEY = "distill_sweep_incomplete"
+_SWEEP_INCOMPLETE_MESSAGE = ("the idle-session sweep has stopped at its time limit at every session start since %s; "
+                             "some sessions are not checked for the distill queue")
 _UNAPPROVED_LINE = ("ai-memory-lite: %d protected page file(s) changed outside the approval commands and not injected. "
                     "Check git status in the memory folder.")
 _UNREADABLE_PENDING_LINE = ("ai-memory-lite: %d file(s) in _pending/ cannot be read as proposals. "
@@ -141,6 +144,66 @@ def reset_misses(paths: MemoryPaths, key: str) -> None:
         update_json(paths.health_file(), {key: 0})
     except (OSError, ValueError):
         return
+
+
+def _sweep_record(data: Dict[str, Any]) -> Dict[str, Any]:
+    record = data.get(SWEEP_INCOMPLETE_KEY)
+    return dict(record) if isinstance(record, dict) else {}
+
+
+def record_sweep_stopped(paths: MemoryPaths, now: str, not_visited: Optional[int]) -> None:
+    late_since: List[str] = []
+
+    def stopped(data: Dict[str, Any]) -> Dict[str, Any]:
+        record = _sweep_record(data)
+        since = record.get("since")
+        try:
+            parse_ts(since)
+        except ValueError:
+            since = now
+        record.update({"since": since, "last": now, "not_visited": not_visited})
+        if parse_ts(now) - parse_ts(since) > timedelta(days=1) and record.get("logged") != now[:10]:
+            record["logged"] = now[:10]
+            late_since.append(since)
+        data[SWEEP_INCOMPLETE_KEY] = record
+        return data
+
+    try:
+        ensure_dir(paths.state_dir())
+        modify_json(paths.health_file(), stopped)
+    except (OSError, ValueError):
+        return
+    if late_since:
+        log_error(paths, "distill.sweep", RuntimeError(_SWEEP_INCOMPLETE_MESSAGE % late_since[-1]))
+
+
+def record_sweep_complete(paths: MemoryPaths) -> None:
+    def complete(data: Dict[str, Any]) -> Dict[str, Any]:
+        data.pop(SWEEP_INCOMPLETE_KEY, None)
+        return data
+
+    try:
+        if SWEEP_INCOMPLETE_KEY in _read_state(paths):
+            modify_json(paths.health_file(), complete)
+    except (OSError, ValueError):
+        return
+
+
+def sweep_incomplete_line(paths: MemoryPaths) -> Optional[str]:
+    record = _sweep_record(_read_state(paths))
+    if not record:
+        return None
+    not_visited = record.get("not_visited")
+    count = str(not_visited) if isinstance(not_visited, int) and not isinstance(not_visited, bool) else "unknown"
+    return (f"since {_stamp_or_unknown(record.get('since'))}, last {_stamp_or_unknown(record.get('last'))}, "
+            f"{count} session(s) not visited")
+
+
+def _stamp_or_unknown(value: Any) -> str:
+    try:
+        return parse_ts(value).strftime(_TS_FORMAT)
+    except ValueError:
+        return "unknown"
 
 
 def _skipped_lines(paths: MemoryPaths) -> List[bytes]:
@@ -376,6 +439,13 @@ def _distill_queue_count(paths: MemoryPaths) -> Optional[int]:
         return None
 
 
+def _sweep_incomplete(paths: MemoryPaths) -> Optional[str]:
+    try:
+        return sweep_incomplete_line(paths)
+    except (OSError, ValueError):
+        return None
+
+
 def _pending_by_project(paths: MemoryPaths) -> Dict[str, int]:
     from aiml import pages
     try:
@@ -419,6 +489,7 @@ def status_report(paths: MemoryPaths, config: Config) -> Dict[str, Any]:
     report["errors_log"] = None if errors_log is None else str(errors_log)
     report.update(_store_counts(paths))
     report["distill_queue"] = _distill_queue_count(paths)
+    report["distill_sweep_incomplete"] = _sweep_incomplete(paths)
     pending = _pending_by_project(paths)
     report["pending_proposals"] = sum(pending.values())
     report["pending_by_project"] = pending

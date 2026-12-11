@@ -25,6 +25,7 @@ SPAN_SECONDS = 4 * 3600
 SWEEP_DAYS = 7
 SHORT_SESSIONS = 10000
 SHORT_SESSION_EVENTS = 10
+SWEEP_STARTS_TO_FINISH = 60
 
 
 def stamp(moment: datetime) -> str:
@@ -112,7 +113,7 @@ class SweepLatencyTests(unittest.TestCase):
                 session_id = "d%dp%02d" % (day, number)
                 self._write_raw(session_id, start, EVENTS_PER_SESSION, SPAN_SECONDS)
                 self.assertTrue(distill.enqueue(self.paths, "api", session_id, stamp(start)))
-                self.assertTrue(distill.mark_done(self.paths, session_id, EVENTS_PER_SESSION))
+                self.assertTrue(distill.mark_done(self.paths, session_id, EVENTS_PER_SESSION // 3))
         for number in range(SHORT_SESSIONS):
             start = NOW - timedelta(days=1 + number % SWEEP_DAYS, minutes=number % 600)
             self._write_raw("q%05d" % number, start, SHORT_SESSION_EVENTS, 60)
@@ -123,7 +124,8 @@ class SweepLatencyTests(unittest.TestCase):
             moment = start + timedelta(seconds=span_seconds * index // count)
             kind = EventKind.USER_PROMPT if index % 2 == 0 else EventKind.ASSISTANT_TEXT
             event = make_event(kind, stamp(moment), session_id=session_id, cwd=self.cwd,
-                               text="Fix the login timeout in module %d " % index + "x" * 200)
+                               text="Fix the login timeout in module %d " % index + "x" * 200,
+                               subagent_id="a1" if count == EVENTS_PER_SESSION and index % 3 else None)
             lines.append(event_to_json(event) + "\n")
         raw_file = self.paths.raw_file("api", session_id)
         raw_file.write_text("".join(lines), encoding="utf-8")
@@ -136,12 +138,22 @@ class SweepLatencyTests(unittest.TestCase):
         self.adapter.render("session-start", result)
         return time.monotonic() - begin
 
+    def _incomplete(self) -> object:
+        return json.loads(self.paths.health_file().read_text(encoding="utf-8")).get("distill_sweep_incomplete")
+
     def test_session_start_with_a_large_raw_store_stays_inside_its_bound(self) -> None:
         starts = [self._timed(make_event(EventKind.SESSION_START, stamp(NOW), session_id="n%02d" % number,
                                          cwd=self.cwd, source="startup")) for number in range(3)]
         self.assertLess(sorted(starts)[1], SESSION_START_BOUND_SECONDS)
+        self.assertIsNotNone(self._incomplete())
+        for number in range(3, SWEEP_STARTS_TO_FINISH):
+            if self._incomplete() is None:
+                break
+            self.assertLess(self._timed(make_event(EventKind.SESSION_START, stamp(NOW), session_id="n%02d" % number,
+                                                   cwd=self.cwd, source="startup")), SESSION_START_BOUND_SECONDS)
+        self.assertIsNone(self._incomplete())
         self.assertEqual(distill.read_queue(self.paths), [])
-        self.assertIn("sweep stopped at its time limit", self.paths.errors_log().read_text())
+        self.assertFalse(self.paths.errors_log().exists())
 
 
 QUEUE_FILE_LINES = 10000

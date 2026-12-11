@@ -26,6 +26,7 @@ IDLE_MINUTES_BEFORE_ENQUEUE = 30
 LEASE_MINUTES = 30
 POISON_ATTEMPTS = 3
 COMPACT_MIN_LINES = 1000
+SWEEP_PARSE_BYTES_PER_SECOND = 20 * 1024 * 1024
 SWEEP_WINDOW_DAYS = 7
 STOP_INSTRUCTION = ("ai-memory-lite: {n} finished sessions are waiting to be distilled. Run the memory-distill "
                     "skill now in the background, then continue or finish as you were.")
@@ -362,6 +363,22 @@ class _SweepStopped(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class _Candidate:
+    project_key: str
+    session_id: str
+    signature: List[int]
+
+
+@dataclass
+class _SweepProgress:
+    candidates: Optional[int] = None
+    visited: int = 0
+    queued: int = 0
+    memo: Optional[Dict[str, List[int]]] = None
+    stored: Optional[Dict[str, List[int]]] = None
+
+
 def _check_stop(stop_at: Optional[float]) -> None:
     if stop_at is not None and time.monotonic() >= stop_at:
         raise _SweepStopped()
@@ -382,18 +399,20 @@ def _session_id_of(entry: os.DirEntry[str]) -> Optional[str]:
     return session_id if _valid_session_id(session_id) else None
 
 
-def _regular_mtime(entry: os.DirEntry[str]) -> Optional[float]:
+def _regular_signature(entry: os.DirEntry[str]) -> Optional[Tuple[float, List[int]]]:
     try:
         status = entry.stat(follow_symlinks=False)
     except OSError:
         return None
-    return status.st_mtime if stat.S_ISREG(status.st_mode) else None
+    if not stat.S_ISREG(status.st_mode):
+        return None
+    return status.st_mtime, [status.st_size, status.st_mtime_ns]
 
 
 def _recent_sessions(paths: MemoryPaths, waiting: Set[str], now: datetime,
-                     stop_at: Optional[float]) -> List[Tuple[str, str]]:
+                     stop_at: Optional[float]) -> List[_Candidate]:
     cutoff = (now - timedelta(days=SWEEP_WINDOW_DAYS)).timestamp()
-    found: List[Tuple[float, str, str]] = []
+    found: List[Tuple[float, _Candidate]] = []
     visited = 0
     for project_key in _raw_project_keys(paths):
         try:
@@ -405,14 +424,14 @@ def _recent_sessions(paths: MemoryPaths, waiting: Set[str], now: datetime,
                     session_id = _session_id_of(entry)
                     if session_id is None or session_id in waiting:
                         continue
-                    modified = _regular_mtime(entry)
-                    if modified is None or modified < cutoff:
+                    signature = _regular_signature(entry)
+                    if signature is None or signature[0] < cutoff:
                         continue
-                    found.append((modified, project_key, session_id))
+                    found.append((signature[0], _Candidate(project_key, session_id, signature[1])))
         except (OSError, ValueError):
             continue
-    found.sort(key=lambda item: (-item[0], item[1], item[2]))
-    return [(project_key, session_id) for _, project_key, session_id in found]
+    found.sort(key=lambda item: (-item[0], item[1].project_key, item[1].session_id))
+    return [candidate for _, candidate in found]
 
 
 def _count_lines(path: Path, stop_at: Optional[float]) -> int:
@@ -426,48 +445,95 @@ def _count_lines(path: Path, stop_at: Optional[float]) -> int:
             _check_stop(stop_at)
 
 
-def _idle_events(paths: MemoryPaths, config: Config, project_key: str, session_id: str, seen: int,
-                 now: datetime, stop_at: Optional[float]) -> List[Event]:
+def _idle_events(paths: MemoryPaths, config: Config, candidate: _Candidate, seen: int, now: datetime,
+                 stop_at: Optional[float]) -> Optional[List[Event]]:
     try:
-        lines = _count_lines(paths.raw_file(project_key, session_id), stop_at)
+        lines = _count_lines(paths.raw_file(candidate.project_key, candidate.session_id), stop_at)
         if lines - seen < config.distill_min_events:
             return []
-        events = capture.read_events(paths, project_key, session_id)
+        events = capture.read_events(paths, candidate.project_key, candidate.session_id)
         if not events:
             return []
         idle = now - parse_ts(events[-1].ts)
     except (OSError, ValueError):
-        return []
+        return None
     if idle < timedelta(minutes=IDLE_MINUTES_BEFORE_ENQUEUE):
-        return []
-    return events
+        return None
+    return events if should_enqueue(events, config, seen) else []
+
+
+def _memo_file(paths: MemoryPaths) -> Path:
+    return _state_file(paths, "distill-sweep.json")
+
+
+def _read_memo(paths: MemoryPaths) -> Dict[str, List[int]]:
+    try:
+        data = read_json(_memo_file(paths), {})
+    except (OSError, ValueError):
+        return {}
+    return {session_id: value for session_id, value in data.items() if isinstance(value, list) and len(value) == 2
+            and all(isinstance(number, int) and not isinstance(number, bool) for number in value)}
+
+
+def _too_large(candidate: _Candidate, stop_at: Optional[float]) -> bool:
+    if stop_at is None:
+        return False
+    return candidate.signature[0] / SWEEP_PARSE_BYTES_PER_SECOND > stop_at - time.monotonic()
 
 
 def _sweep(paths: MemoryPaths, config: Config, now: datetime, stop_at: Optional[float],
-           budget_seconds: Optional[float], queued: List[str]) -> None:
+           budget_seconds: Optional[float], progress: _SweepProgress) -> None:
     processed = _processed_lines(paths)
     waiting = {item.session_id for item in _waiting(_queue_entries(paths), processed)}
     seen_counts = _seen_counts(processed)
+    memo = _read_memo(paths)
+    progress.stored = memo
     if budget_seconds is not None:
         stop_at = time.monotonic() + budget_seconds
-    for project_key, session_id in _recent_sessions(paths, waiting, now, stop_at):
+    candidates = _recent_sessions(paths, waiting, now, stop_at)
+    progress.candidates = len(candidates)
+    progress.memo = {candidate.session_id: memo[candidate.session_id] for candidate in candidates
+                     if memo.get(candidate.session_id) == candidate.signature}
+    for candidate in candidates:
         _check_stop(stop_at)
-        seen = seen_counts.get(session_id, 0)
-        events = _idle_events(paths, config, project_key, session_id, seen, now, stop_at)
-        if not events or not should_enqueue(events, config, seen):
+        if progress.memo.get(candidate.session_id) == candidate.signature:
+            progress.visited += 1
             continue
-        if enqueue_if_due(paths, config, project_key, session_id, events, _format_ts(now)):
-            queued.append(session_id)
+        if _too_large(candidate, stop_at):
+            continue
+        seen = seen_counts.get(candidate.session_id, 0)
+        events = _idle_events(paths, config, candidate, seen, now, stop_at)
+        progress.visited += 1
+        if events == []:
+            progress.memo[candidate.session_id] = candidate.signature
+        elif events is not None and enqueue_if_due(paths, config, candidate.project_key, candidate.session_id,
+                                                   events, _format_ts(now)):
+            progress.queued += 1
+
+
+def _record_sweep(paths: MemoryPaths, now: datetime, progress: _SweepProgress, stopped: bool) -> None:
+    if progress.memo is not None and progress.memo != progress.stored:
+        try:
+            write_json_atomic(_memo_file(paths), progress.memo)
+        except (OSError, ValueError) as error:
+            health.log_error(paths, "distill.sweep", error)
+    if progress.candidates is not None and not stopped and progress.visited == progress.candidates:
+        health.record_sweep_complete(paths)
+        return
+    not_visited = None if progress.candidates is None else progress.candidates - progress.visited
+    health.record_sweep_stopped(paths, _format_ts(now), not_visited)
 
 
 def sweep_idle_sessions(paths: MemoryPaths, config: Config, now: datetime, *, stop_at: Optional[float] = None,
                         budget_seconds: Optional[float] = None) -> int:
-    queued: List[str] = []
+    progress = _SweepProgress()
+    stopped = False
     try:
-        _sweep(paths, config, now, stop_at, budget_seconds, queued)
+        _sweep(paths, config, now, stop_at, budget_seconds, progress)
     except _SweepStopped:
-        health.log_error(paths, "distill.sweep", RuntimeError("sweep stopped at its time limit"))
-    return len(queued)
+        stopped = True
+    _record_sweep(paths, now, progress, stopped)
+    return progress.queued
 
 
 def _read_claims(paths: MemoryPaths) -> Dict[str, Any]:

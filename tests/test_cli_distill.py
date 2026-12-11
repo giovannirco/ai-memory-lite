@@ -257,6 +257,21 @@ class DistillStatusTest(CliCase):
         self.assertEqual(json.loads(out)["pending_by_project"], {"acme-api": 2, "web": 1})
         self.assertEqual(json.loads(out)["distill_queue"], 2)
 
+    def test_an_incomplete_sweep_is_shown(self) -> None:
+        self.assertIsNone(health.status_report(self.paths, self.config)["distill_sweep_incomplete"])
+        self.assertIn("distill_sweep_incomplete: none\n", self.run_cli("status")[1])
+        health.record_sweep_stopped(self.paths, "2026-12-10T14:00:00Z", None)
+        health.record_sweep_stopped(self.paths, "2026-12-10T15:00:00Z", 12)
+        line = "since 2026-12-10T14:00:00Z, last 2026-12-10T15:00:00Z, 12 session(s) not visited"
+        self.assertEqual(health.status_report(self.paths, self.config)["distill_sweep_incomplete"], line)
+        self.assertIn("distill_sweep_incomplete: " + line + "\n", self.run_cli("status")[1])
+        health.record_sweep_complete(self.paths)
+        self.assertIsNone(health.status_report(self.paths, self.config)["distill_sweep_incomplete"])
+        self.paths.health_file().write_text(json.dumps({"distill_sweep_incomplete": {
+            "since": "x\ndistill_queue: 9", "last": 7, "not_visited": "many"}}), encoding="utf-8")
+        self.assertIn("distill_sweep_incomplete: since unknown, last unknown, unknown session(s) not visited\n",
+                      self.run_cli("status")[1])
+
     def test_project_keys_with_controls_cannot_forge_status_lines(self) -> None:
         self.propose("acme-api", "decisions/use-utc.md")
         self.propose("web", "decisions/use-utc.md")

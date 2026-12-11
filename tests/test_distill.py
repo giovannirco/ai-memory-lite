@@ -616,16 +616,74 @@ class SweepTest(DistillTestCase):
         os.utime(str(self.paths.raw_file(KEY, "s1")), (last, last))
         self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 1)
 
-    def test_stop_at_already_past_queues_nothing_and_logs_once(self) -> None:
+    def incomplete(self) -> Any:
+        health_file = self.paths.health_file()
+        data = json.loads(health_file.read_text(encoding="utf-8")) if health_file.exists() else {}
+        return data.get("distill_sweep_incomplete")
+
+    def error_lines(self) -> List[str]:
+        log = self.paths.errors_log()
+        return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+    def test_stop_at_already_past_queues_nothing_and_is_recorded_not_logged(self) -> None:
         store_session(self.paths, KEY, make_events(8, 20, session_id="s1"))
         store_session(self.paths, KEY, make_events(8, 20, session_id="s2"))
-        swept = distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1),
-                                            stop_at=time.monotonic() - 1)
+        now = BASE + timedelta(hours=1)
+        swept = distill.sweep_idle_sessions(self.paths, self.config, now, stop_at=time.monotonic() - 1)
         self.assertEqual(swept, 0)
         self.assertEqual(self.queued_ids(), [])
-        lines = self.paths.errors_log().read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(lines), 1)
-        self.assertIn("distill.sweep", lines[0])
+        self.assertEqual(self.error_lines(), [])
+        self.assertEqual(self.incomplete()["since"], "2026-12-10T15:00:00Z")
+        self.assertEqual(self.incomplete()["last"], "2026-12-10T15:00:00Z")
+
+    def test_an_incomplete_sweep_is_logged_once_a_day_after_a_day(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s1"))
+        start = BASE + timedelta(hours=1)
+        for hours in (0, 12, 23):
+            distill.sweep_idle_sessions(self.paths, self.config, start + timedelta(hours=hours),
+                                        stop_at=time.monotonic() - 1)
+        self.assertEqual(self.error_lines(), [])
+        for hours in (25, 26, 30):
+            distill.sweep_idle_sessions(self.paths, self.config, start + timedelta(hours=hours),
+                                        stop_at=time.monotonic() - 1)
+        self.assertEqual(len(self.error_lines()), 1)
+        self.assertIn("distill.sweep", self.error_lines()[0])
+        self.assertIn("since 2026-12-10T15:00:00Z", self.error_lines()[0])
+        distill.sweep_idle_sessions(self.paths, self.config, start + timedelta(hours=49), stop_at=time.monotonic() - 1)
+        self.assertEqual(len(self.error_lines()), 2)
+        self.assertEqual(self.incomplete()["since"], "2026-12-10T15:00:00Z")
+
+    def test_a_complete_sweep_clears_the_record(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s1"))
+        distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1), stop_at=time.monotonic() - 1)
+        self.assertIsNotNone(self.incomplete())
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=2)), 1)
+        self.assertIsNone(self.incomplete())
+
+    def test_a_session_found_not_to_qualify_is_not_parsed_again_until_it_changes(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 1))
+        later = BASE + timedelta(hours=1)
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, later), 0)
+        with mock.patch("aiml.capture.read_events", wraps=distill.capture.read_events) as read_events:
+            self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, later), 0)
+            read_events.assert_not_called()
+            store_session(self.paths, KEY, make_events(8, 20, start=100))
+            self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, later + timedelta(hours=1)), 1)
+            read_events.assert_called_once()
+
+    def test_a_session_not_idle_yet_is_parsed_again_at_the_next_sweep(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(minutes=10)), 0)
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(minutes=40)), 1)
+
+    def test_a_file_too_large_for_the_time_left_is_skipped_and_recorded(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        with mock.patch.object(distill, "SWEEP_PARSE_BYTES_PER_SECOND", 1):
+            swept = distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1),
+                                                stop_at=time.monotonic() + 5)
+        self.assertEqual(swept, 0)
+        self.assertEqual(self.incomplete()["not_visited"], 1)
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 1)
 
     def test_processed_session_with_few_new_lines_is_not_parsed(self) -> None:
         store_session(self.paths, KEY, make_events(8, 20))
@@ -656,7 +714,7 @@ class SweepTest(DistillTestCase):
                                                 stop_at=time.monotonic() - 1)
         self.assertEqual(swept, 0)
         raw_file.assert_not_called()
-        self.assertEqual(len(self.paths.errors_log().read_text(encoding="utf-8").splitlines()), 1)
+        self.assertFalse(self.paths.errors_log().exists())
 
     def test_old_and_waiting_raw_files_are_not_confined(self) -> None:
         store_session(self.paths, KEY, make_events(8, 20, session_id="s1"))

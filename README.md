@@ -168,6 +168,10 @@ subagent does; it is committed at once and is not injected.
 
 - `aiml status` shows `distill_queue`, `pending_proposals` and one
   `pending_by_project.<project>` line per project with proposals.
+- `distill_sweep_incomplete` in `aiml status` is set while the session-start sweep stops at its
+  0.3 second cap before checking every recent session; each start continues where it can, and
+  files already found not to qualify are not read again. After a day of incomplete sweeps it also
+  logs one error a day.
 - `aiml pending list` lists the proposals for the current project
   (`--project K` for another one).
 - `aiml pending show <id>` prints one proposal.
