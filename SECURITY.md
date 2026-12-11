@@ -32,7 +32,7 @@ distillation) will add rows to each section below.
 | The `.git` entry and `config` file of the repository holding `worklog_root`, if set | Session start and `aiml status` | To say in a health line and in the status whether the work log repository has a remote. Read as files; no git command is run. |
 | Its own files under the memory root | Every hook call and every command | Raw events, session state, handoffs, health state, the error log. |
 | Pages and proposals under `projects/<key>/` (`_rules/`, `_slots/`, `decisions/`, `gotchas/`, `procedures/`, `concepts/`, `notes/`, `sessions/`, `_pending/`) | Session start and after a compaction (the brief), and the `page`, `pending`, `search` and `recent` commands | Pages to inject, show, search or change. A page folder, `_pending/` folder, project folder or page file that is a symbolic link is skipped by readers and refused by writers; a file that cannot be read or parsed is skipped by the brief, search and the lists. |
-| The memory repository's `HEAD` tree, through `git ls-tree` and `git cat-file` | Session start and after a compaction, `recent`, `page write` and `page delete`, and after each commit made by the `page` and `pending` commands | Which pages are committed and with which content, and whether a commit recorded the bytes written (section 4). |
+| The memory repository's `HEAD` tree, through `git ls-tree` and `git cat-file` | Session start and after a compaction, `recent`, `page write` and `page delete`, `pending approve` before it asks, and after each commit made by the `page` and `pending` commands | Which pages are committed and with which content, whether a target about to be approved differs from its committed copy, and whether a commit recorded the bytes written (section 4). |
 | Raw event files `local/raw/<key>/*.jsonl` | `aiml search` (besides the hook reads above) | Full-text search over captured events. Search reads files newest first (by modification time, then name) until 16 MiB have been read; the file that crosses that budget is still read whole. A raw file or folder that is a symbolic link is skipped. |
 | Claude Code's built-in memory: `*.md` files under `~/.claude/projects/<encoded repository path>/memory/`, or under `native_memory_dir` from the config | `aiml search` only, and only when the project searched is the project of the current folder | Search. Only regular files of at most 262,144 bytes are read; the memory folder itself and anything below it that is a symbolic link are skipped, but folders above it (`~/.claude`, or the parents of `native_memory_dir`) are followed. A file matches through its text and its path relative to that folder, not through its absolute path. Nothing there is ever written. |
 | `~/.claude/settings.json`, `~/.claude/ai-memory-lite/install.json` (manifest), `~/.claude/ai-memory-lite/settings.backup.json` and any file the installer would overwrite or delete | `install` and `uninstall`; `aiml status` reads `settings.json` and the manifest only | To plan the change and to check that nothing changed between planning and applying. `aiml status` warns when the manifest says the tool is installed but `settings.json` cannot be parsed or lacks one of the tool's hook commands. |
@@ -167,10 +167,13 @@ The git subcommands it runs are:
   error is logged. Before the check and before each page reader, the hook skips the rest of the page
   work and logs it when less than 0.6 seconds of its 2 seconds are left, so the handoff and the tool lines
   still go out. `recent` runs it on the project folder, `page write` and `page delete` on the target
-  page, and the `page` and `pending` commands on each file they committed;
+  page, `pending approve` on each target before it asks (to note a current file that is not the
+  committed copy), and the `page` and `pending` commands on each file they committed;
 - `cat-file blob <id>` (read only), to read the committed copy of a page before `page write` or
   `page delete` decides whether it is protected;
-- `ls-tree -z HEAD -- <files>` (read only), to bring the index in line after a commit left running;
+- `ls-tree -z HEAD -- <files>` (read only), to bring the index in line after an `update-ref` left
+  running; the next commit of any kind, hook and `handoff` commits included, then runs `update-index`
+  on the repository's own index for the recorded files only;
 - `add -- <files>` and `commit -q -m <message> -- <files>`, for commits made by hooks and the
   `handoff` commands;
 - `reset -q -- <files>` and `rm --cached --ignore-unmatch -q -- <files>`, only to unstage the tool's
