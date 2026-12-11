@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import os
 import re
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import IO, Dict, List, Optional, Sequence, Tuple
 
 from aiml.redact import Redactor
-from aiml.storage import FILE_MODE, TEMP_FILE_PREFIX, ensure_dir
+from aiml.storage import FILE_MODE, TEMP_FILE_PREFIX, ensure_dir, read_json, write_json_atomic
 
 GIT_TIMEOUT_SECONDS = 1.5
 TERMINATE_GRACE_SECONDS = 0.5
@@ -22,6 +23,7 @@ CLEANUP_SHARE = 0.25
 WRITE_MIN_SECONDS = 0.1
 CLEANUP_SLACK_SECONDS = 0.05
 SCAN_MIN_COST_BYTES = 4096
+PENDING_RECORD_NAME = "commit-pending.json"
 COMMIT_USER_NAME = "ai-memory-lite"
 COMMIT_USER_EMAIL = "ai-memory-lite@localhost"
 
@@ -70,6 +72,7 @@ class CommitResult:
     committed: bool
     reason: str
     skipped_files: Tuple[str, ...] = ()
+    unstaged_files: Tuple[str, ...] = ()
 
 
 def _run_git(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
@@ -156,16 +159,24 @@ def find_git_root(path: Path) -> Optional[Path]:
     return None
 
 
-def _config_file(repo_root: Path) -> Optional[Path]:
+def _git_dir(repo_root: Path) -> Optional[Path]:
     dot_git = repo_root / ".git"
     if dot_git.is_dir():
-        return dot_git / "config"
+        return dot_git
     if not dot_git.is_file():
         return None
     match = _GITDIR_LINE.search(dot_git.read_text(encoding="utf-8", errors="replace"))
     if match is None:
         return None
-    git_dir = repo_root / match.group(1)
+    return repo_root / match.group(1)
+
+
+def _config_file(repo_root: Path) -> Optional[Path]:
+    git_dir = _git_dir(repo_root)
+    if git_dir is None:
+        return None
+    if git_dir == repo_root / ".git":
+        return git_dir / "config"
     commondir = git_dir / "commondir"
     if commondir.is_file():
         git_dir = git_dir / commondir.read_text(encoding="utf-8", errors="replace").strip()
@@ -326,65 +337,133 @@ def commit_paths(
             return CommitResult(False, "locked")
         except OSError as err:
             raise GitError("cannot take commit lock " + str(lock_file) + ": " + str(err)) from err
-        start = time.monotonic()
-        work_deadline = deadline - max(timeout * CLEANUP_SHARE, WRITE_MIN_SECONDS + CLEANUP_SLACK_SECONDS)
-        scan_deadline = min(start + timeout * SCAN_SHARE, work_deadline - 2 * WRITE_MIN_SECONDS)
+        record_file = lock_file.parent / PENDING_RECORD_NAME
         try:
-            codes = _status_codes(root, _relative_specs(root, pathspecs), work_deadline - time.monotonic())
+            landed, unstaged = _recover(root, record_file, deadline)
         except _GitTimeout:
             return CommitResult(False, "timeout")
-        files: List[str] = []
-        skipped_list: List[str] = []
-        complete = True
-        seconds_per_byte = 0.0
-        for rel in sorted(codes):
-            now = time.monotonic()
-            size = _scan_size(root / rel)
-            if now >= scan_deadline or (files and now + size * seconds_per_byte > scan_deadline):
-                complete = False
-                break
-            verdict = _scan(root / rel, codes[rel], redactor)
-            seconds_per_byte = max(seconds_per_byte, (time.monotonic() - now) / max(size, SCAN_MIN_COST_BYTES))
-            if verdict == _COMMIT:
-                files.append(rel)
-            elif verdict == _SKIP:
-                skipped_list.append(rel)
-        skipped = tuple(sorted(skipped_list))
-        if not files:
-            return CommitResult(False, "nothing" if complete else "timeout", skipped)
-        if work_deadline - time.monotonic() <= 0:
-            return CommitResult(False, "timeout", skipped)
-        staged = [rel for rel in files if os.path.lexists(root / rel) or codes[rel][1:] == "D"]
-        clean_before = [rel for rel in staged if codes[rel] == "??" or codes[rel][0] == " "]
         try:
-            head_before = _head(root, work_deadline)
-        except _GitTimeout:
-            return CommitResult(False, "timeout", skipped)
-        if head_before is None:
-            clean_before = [rel for rel in clean_before if codes[rel] == "??"]
-        try:
-            if staged:
-                _run_git(root, ["add", "--", *staged], work_deadline - time.monotonic())
-        except _GitTimeout:
-            return CommitResult(False, "timeout", skipped)
-        tracked = [rel for rel in files if codes[rel] not in ("AD", "RD", "CD")]
-        if not tracked:
-            return CommitResult(False, "nothing", skipped)
-        try:
-            _run_git(root, ["commit", "-q", "-m", message, "--", *tracked], work_deadline - time.monotonic(),
-                     sign=sign)
-        except _GitStillRunning:
-            if _head_moved(root, head_before, deadline):
-                return CommitResult(True, "partial", skipped)
-            return CommitResult(False, "timeout", skipped)
-        except _GitTimeout:
-            _unstage(root, clean_before, head_before, deadline)
-            return CommitResult(False, "timeout", skipped)
-        except GitError:
-            _unstage(root, clean_before, head_before, deadline)
-            raise
-        if not complete:
-            return CommitResult(True, "partial", skipped)
-        return CommitResult(True, "committed", skipped)
+            result = _commit_locked(root, pathspecs, message, redactor, sign, timeout, deadline, record_file)
+        except GitError as err:
+            if not unstaged:
+                raise
+            raise GitError(str(err) + "; also unstaged after a git write left running: " + ", ".join(unstaged)) from err
+        if landed and result.reason == "timeout":
+            result = CommitResult(True, "partial", result.skipped_files)
+        return dataclasses.replace(result, unstaged_files=unstaged)
     finally:
         os.close(fd)
+
+
+def _commit_locked(root: Path, pathspecs: Sequence[Path], message: str, redactor: Redactor, sign: bool,
+                   timeout: float, deadline: float, record_file: Path) -> CommitResult:
+    start = time.monotonic()
+    work_deadline = deadline - max(timeout * CLEANUP_SHARE, WRITE_MIN_SECONDS + CLEANUP_SLACK_SECONDS)
+    scan_deadline = min(start + timeout * SCAN_SHARE, work_deadline - 2 * WRITE_MIN_SECONDS)
+    try:
+        codes = _status_codes(root, _relative_specs(root, pathspecs), work_deadline - time.monotonic())
+    except _GitTimeout:
+        return CommitResult(False, "timeout")
+    files: List[str] = []
+    skipped_list: List[str] = []
+    complete = True
+    seconds_per_byte = 0.0
+    for rel in sorted(codes):
+        now = time.monotonic()
+        size = _scan_size(root / rel)
+        if now >= scan_deadline or (files and now + size * seconds_per_byte > scan_deadline):
+            complete = False
+            break
+        verdict = _scan(root / rel, codes[rel], redactor)
+        seconds_per_byte = max(seconds_per_byte, (time.monotonic() - now) / max(size, SCAN_MIN_COST_BYTES))
+        if verdict == _COMMIT:
+            files.append(rel)
+        elif verdict == _SKIP:
+            skipped_list.append(rel)
+    skipped = tuple(sorted(skipped_list))
+    if not files:
+        return CommitResult(False, "nothing" if complete else "timeout", skipped)
+    if work_deadline - time.monotonic() <= 0:
+        return CommitResult(False, "timeout", skipped)
+    staged = [rel for rel in files if os.path.lexists(root / rel) or codes[rel][1:] == "D"]
+    clean_before = [rel for rel in staged if codes[rel] == "??" or codes[rel][0] == " "]
+    try:
+        head_before = _head(root, work_deadline)
+    except _GitTimeout:
+        return CommitResult(False, "timeout", skipped)
+    if head_before is None:
+        clean_before = [rel for rel in clean_before if codes[rel] == "??"]
+    try:
+        if staged:
+            _run_git(root, ["add", "--", *staged], work_deadline - time.monotonic())
+    except _GitStillRunning:
+        _record_left_running(record_file, head_before, staged, clean_before)
+        return CommitResult(False, "timeout", skipped)
+    except _GitTimeout:
+        return CommitResult(False, "timeout", skipped)
+    tracked = [rel for rel in files if codes[rel] not in ("AD", "RD", "CD")]
+    if not tracked:
+        return CommitResult(False, "nothing", skipped)
+    try:
+        _run_git(root, ["commit", "-q", "-m", message, "--", *tracked], work_deadline - time.monotonic(),
+                 sign=sign)
+    except _GitStillRunning:
+        if _head_moved(root, head_before, deadline):
+            return CommitResult(True, "partial", skipped)
+        _record_left_running(record_file, head_before, tracked, clean_before)
+        return CommitResult(False, "timeout", skipped)
+    except _GitTimeout:
+        _unstage(root, clean_before, head_before, deadline)
+        return CommitResult(False, "timeout", skipped)
+    except GitError:
+        _unstage(root, clean_before, head_before, deadline)
+        raise
+    if not complete:
+        return CommitResult(True, "partial", skipped)
+    return CommitResult(True, "committed", skipped)
+
+
+def _record_left_running(record_file: Path, head_before: Optional[str], paths: Sequence[str],
+                         clean_before: Sequence[str]) -> None:
+    try:
+        write_json_atomic(record_file, {"head_before": head_before, "paths": list(paths),
+                                        "clean_before": list(clean_before)})
+    except OSError as err:
+        raise GitError("cannot record a git write left running: " + str(err)) from err
+
+
+def _recover(root: Path, record_file: Path, deadline: float) -> Tuple[bool, Tuple[str, ...]]:
+    if not record_file.exists():
+        return False, ()
+    git_dir = _git_dir(root)
+    if git_dir is None or os.path.lexists(git_dir / "index.lock"):
+        return False, ()
+    head_before, clean_before = _read_record(record_file)
+    head = _head(root, deadline)
+    if head is not None and head != head_before:
+        record_file.unlink()
+        return True, ()
+    _unstage(root, clean_before, head, deadline)
+    record_file.unlink()
+    return False, tuple(sorted(clean_before))
+
+
+def _read_record(record_file: Path) -> Tuple[Optional[str], List[str]]:
+    try:
+        record = read_json(record_file, {})
+    except (OSError, ValueError):
+        record = {}
+    head_before = record.get("head_before")
+    clean_before = record.get("clean_before")
+    if (
+        (head_before is not None and not isinstance(head_before, str))
+        or not isinstance(clean_before, list)
+        or not all(isinstance(rel, str) and _is_safe_relative(rel) for rel in clean_before)
+    ):
+        record_file.unlink()
+        raise GitError("unreadable record of a git write left running, removed: " + str(record_file))
+    return head_before, clean_before
+
+
+def _is_safe_relative(rel: str) -> bool:
+    return bool(rel) and not rel.startswith("/") and ".." not in rel.split("/")

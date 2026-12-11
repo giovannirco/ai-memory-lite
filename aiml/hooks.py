@@ -111,6 +111,9 @@ def _commit_capture(event: Event, key: str, state_file: Path, config: Config, pa
     if result.skipped_files:
         health.log_error(paths, "commit", RuntimeError("left out of the commit by the pre-commit checks: "
                                                        + ", ".join(result.skipped_files)))
+    if result.unstaged_files:
+        health.log_error(paths, "commit", RuntimeError("unstaged after a git write left running failed: "
+                                                       + ", ".join(result.unstaged_files)))
 
 
 def _timeout_count(state: Dict[str, Any]) -> int:

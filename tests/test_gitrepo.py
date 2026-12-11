@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -994,6 +995,147 @@ class CommitPathsTests(unittest.TestCase):
         self.assertTrue(self.commit().committed)
         self.assertEqual(gitrepo._LEFT_RUNNING, [])
         self.assertEqual(committed_files(self.repo), ["projects/acme-api/sessions/a.md"])
+
+    def pending_record(self) -> Path:
+        return self.paths.commit_lock().parent / "commit-pending.json"
+
+    def leave_commit_running(self) -> "mock._patch[object]":
+        real_run_git = gitrepo._run_git
+
+        def fake(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            if args[0] == "commit":
+                raise gitrepo._GitStillRunning("git commit is still running")
+            return real_run_git(repo_root, args, timeout, sign)
+
+        return mock.patch("aiml.gitrepo._run_git", fake)
+
+    def test_a_commit_left_running_is_recorded_privately(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        before = self.head()
+        with self.leave_commit_running():
+            self.assertEqual(self.commit().reason, "timeout")
+        record = self.pending_record()
+        self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(record.read_text(encoding="utf-8")),
+                         {"clean_before": ["projects/acme-api/sessions/a.md"], "head_before": before,
+                          "paths": ["projects/acme-api/sessions/a.md"]})
+
+    def test_a_left_running_commit_that_landed_clears_the_record(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        with self.leave_commit_running():
+            self.commit()
+        git(self.repo, "commit", "-q", "-m", MESSAGE, "--", "projects/acme-api/sessions/a.md")
+        result = self.commit()
+        self.assertEqual(result, CommitResult(committed=False, reason="nothing", skipped_files=()))
+        self.assertFalse(self.pending_record().exists())
+
+    def test_a_left_running_commit_that_landed_turns_a_timeout_into_progress(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        with self.leave_commit_running():
+            self.commit()
+        git(self.repo, "commit", "-q", "-m", MESSAGE, "--", "projects/acme-api/sessions/a.md")
+        write_atomic(self.sessions / "b.md", "v1")
+        with self.leave_commit_running():
+            result = self.commit()
+        self.assertEqual(result, CommitResult(committed=True, reason="partial", skipped_files=()))
+
+    def test_a_left_running_commit_that_failed_is_unstaged_by_the_next_call(self) -> None:
+        write_atomic(self.sessions / "kept.md", "v1")
+        self.commit()
+        write_atomic(self.sessions / "kept.md", "v2")
+        write_atomic(self.sessions / "a.md", "v1")
+        write_atomic(self.sessions / "owner.md", "owner page")
+        git(self.repo, "add", "projects/acme-api/sessions/owner.md")
+        with self.leave_commit_running():
+            self.commit()
+        self.assertEqual(self.staged(self.repo), ["projects/acme-api/sessions/a.md",
+                                                  "projects/acme-api/sessions/kept.md",
+                                                  "projects/acme-api/sessions/owner.md"])
+
+        class FlagEverything(Redactor):
+            def find(self, text: str) -> list:
+                return ["finding"]
+
+        result = self.commit(redactor=FlagEverything())
+        self.assertEqual(result.unstaged_files, ("projects/acme-api/sessions/a.md",
+                                                 "projects/acme-api/sessions/kept.md"))
+        self.assertEqual(self.staged(self.repo), ["projects/acme-api/sessions/owner.md"])
+        self.assertFalse(self.pending_record().exists())
+        self.assertEqual(self.commit(redactor=FlagEverything()).unstaged_files, ())
+
+    def test_a_record_is_kept_while_the_index_is_locked(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        with self.leave_commit_running():
+            self.commit()
+        index_lock = self.repo / ".git" / "index.lock"
+        index_lock.write_text("", encoding="utf-8")
+        with self.assertRaises(GitError):
+            self.commit()
+        self.assertTrue(self.pending_record().exists())
+        index_lock.unlink()
+
+        class FlagEverything(Redactor):
+            def find(self, text: str) -> list:
+                return ["finding"]
+
+        self.assertEqual(self.commit(redactor=FlagEverything()).unstaged_files, ("projects/acme-api/sessions/a.md",))
+        self.assertEqual(self.staged(self.repo), [])
+        self.assertFalse(self.pending_record().exists())
+
+    def test_a_left_running_add_in_a_repository_without_commits_is_unstaged_by_the_next_call(self) -> None:
+        paths = make_memory_root(self.tmp / "fresh")
+        sessions = paths.sessions_dir("acme-api")
+        write_atomic(sessions / "a.md", "v1")
+        real_run_git = gitrepo._run_git
+
+        def add_then_leave(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            output = real_run_git(repo_root, args, timeout, sign)
+            if args[0] == "add":
+                raise gitrepo._GitStillRunning("git add is still running")
+            return output
+
+        arguments = dict(repo_root=paths.root, pathspecs=[sessions], lock_file=paths.commit_lock())
+        with mock.patch("aiml.gitrepo._run_git", add_then_leave):
+            self.assertEqual(self.commit(**arguments).reason, "timeout")
+        self.assertEqual(git(paths.root, "ls-files"), "projects/acme-api/sessions/a.md\n")
+
+        class FlagEverything(Redactor):
+            def find(self, text: str) -> list:
+                return ["finding"]
+
+        result = self.commit(redactor=FlagEverything(), **arguments)
+        self.assertEqual(result.unstaged_files, ("projects/acme-api/sessions/a.md",))
+        self.assertEqual(git(paths.root, "ls-files"), "")
+
+    def test_a_slow_failing_signer_leaves_nothing_staged_after_the_next_call(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        signer = self.tmp / "slow-failing-signer"
+        signer.write_text("#!/bin/sh\nsleep 1\nexit 1\n", encoding="utf-8")
+        signer.chmod(0o755)
+        subprocess.run([str(signer)], check=False)
+        git(self.repo, "config", "gpg.program", str(signer))
+        git(self.repo, "config", "commit.gpgsign", "true")
+        self.assertEqual(self.commit(sign=True, timeout=0.8).reason, "timeout")
+        started = time.monotonic()
+        while (self.repo / ".git" / "index.lock").exists() and time.monotonic() - started < 10:
+            time.sleep(0.05)
+        time.sleep(0.2)
+
+        class FlagEverything(Redactor):
+            def find(self, text: str) -> list:
+                return ["finding"]
+
+        self.assertEqual(self.commit(redactor=FlagEverything()).unstaged_files, ("projects/acme-api/sessions/a.md",))
+        self.assertEqual(self.staged(self.repo), [])
+
+    def test_an_unreadable_record_is_removed_and_reported(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        write_atomic(self.pending_record(), '{"head_before": null, "clean_before": ["../outside"]}')
+        with self.assertRaises(GitError) as caught:
+            self.commit()
+        self.assertIn("unreadable record", str(caught.exception))
+        self.assertFalse(self.pending_record().exists())
+        self.assertTrue(self.commit().committed)
 
 
 if __name__ == "__main__":

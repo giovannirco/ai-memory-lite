@@ -251,3 +251,13 @@ class FinishEventTests(MemoryCase):
         with mock.patch("aiml.hooks.gitrepo.commit_paths", return_value=timeout):
             self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="a")
         self.assertEqual(self.state()["commit_timeouts"], 1)
+
+    def test_files_unstaged_after_a_write_left_running_are_logged_once(self) -> None:
+        done = CommitResult(committed=True, reason="committed", unstaged_files=("projects/api/sessions/x.md",))
+        with mock.patch("aiml.hooks.gitrepo.commit_paths", return_value=done):
+            self.run_event(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="one")
+            self.run_event(EventKind.SESSION_END, "2026-12-10T14:02:00Z", source="logout")
+        self.assertEqual(health.read_new_errors(self.paths), 1)
+        logged = self.paths.errors_log().read_text(encoding="utf-8")
+        self.assertIn("unstaged after a git write left running failed", logged)
+        self.assertIn("projects/api/sessions/x.md", logged)
