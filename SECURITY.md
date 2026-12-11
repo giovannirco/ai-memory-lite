@@ -34,7 +34,7 @@ will add rows to each section below.
 | Managed policy files: `/Library/Application Support/ClaudeCode/managed-settings.json`, `/etc/claude-code/managed-settings.json` and `*.json` in a `managed-settings.d` folder next to each | `aiml status` only | To report whether a policy blocks hooks, skills or agents (and, in `--json` output, permission rules). |
 | `~/.claude/settings.local.json` | `aiml status` only | To warn about hook commands of a memory system in that file, which `install` does not manage. |
 | Templates in its own checkout: `skills/claude-code/*/SKILL.md.tmpl` and `agents/claude-code/*.md.tmpl` | `install` only | Skills and subagent definitions to install. Plans 01 and 02 ship no templates, so `install` currently installs none. |
-| A handoff text file named with `--file`, or standard input | `aiml handoff create` only | The text of a manual handoff, at most 65,536 bytes of UTF-8. |
+| A handoff text file named with `--file` (only at a terminal), or standard input | `aiml handoff create` only | The text of a manual handoff, at most 65,536 bytes of UTF-8; at most one byte more is read. |
 
 It does not read source files of the working repository. What it stores about a tool call is the
 excerpt of the tool result (or error) that Claude Code passes to the hook in `tool_response` or `error`.
@@ -190,7 +190,8 @@ starts with `reload context`. Nothing is injected on any other event.
 - `handoff create --file`, and any `handoff` command whose `--project` is not the project of the current
   folder, refuse to run unless standard input is a terminal; they exit 2 with
   `aiml: handoff --file and other projects need a terminal` and read nothing. Text piped on standard
-  input into the current project's handoff needs no terminal.
+  input into the current project's handoff needs no terminal. That text is read up to 65,536 bytes plus
+  one; anything longer is refused.
 - The `handoff list` and `handoff claim` commands print stored text inside the same markers.
 
 ## 7. Properties and the tests that enforce them
@@ -213,9 +214,9 @@ starts with `reload context`. Nothing is injected on any other event.
 | Health lines carry no stored or captured text | `tests/test_health.py::LinesTests::test_error_text_never_reaches_a_health_line`, `tests/test_health.py::LinesTests::test_a_memory_folder_open_to_other_users_is_warned_about_without_its_path` |
 | A memory folder or outer git folder open to other users is warned about | `tests/test_health.py::LinesTests::test_a_memory_folder_open_to_other_users_is_warned_about_without_its_path`, `tests/test_health.py::LinesTests::test_the_git_folder_is_checked_only_when_the_repository_is_above_the_memory_root`, `tests/test_cli_commands.py::StatusTests::test_an_open_memory_folder_is_warned_about_with_its_path` |
 | A hook never blocks or fails the agent | `tests/test_cli_hook.py::HookCommandTests::test_missing_config_prints_empty_and_exits_zero`, `tests/test_cli_hook.py::HookCommandTests::test_handler_exception`, `tests/test_cli_hook.py::HookCommandTests::test_deadline_during_handling_prints_empty`, `tests/test_cli_hook.py::HookCommandTests::test_handler_code_cannot_swallow_the_deadline`, `tests/test_cli_hook.py::HookCommandTests::test_session_start_prints_the_brief_before_the_commit_step`, `tests/test_hooks_finish.py::FinishEventTests::test_commit_is_skipped_when_too_little_time_is_left`, `tests/test_e2e_session.py::EndToEndTests::test_failures_print_empty_and_exit_zero` |
-| Failures are visible | `tests/test_hooks_handle.py::HandleEventTests::test_hook_error_shows_in_the_next_brief_once`, `tests/test_hooks_finish.py::FinishEventTests::test_skipped_files_are_logged`, `tests/test_cli_commands.py::StatusTests::test_status_reports_missing_git_repo`, `tests/test_cli_commands.py::StatusTests::test_error_log_path_and_unseen_count`, `tests/test_cli_commands.py::StatusTests::test_damaged_health_state_is_reported` |
+| Failures are visible | `tests/test_hooks_handle.py::HandleEventTests::test_hook_error_shows_in_the_next_brief_once`, `tests/test_hooks_finish.py::FinishEventTests::test_skipped_files_are_logged`, `tests/test_cli_commands.py::StatusTests::test_status_reports_missing_git_repo`, `tests/test_cli_commands.py::StatusTests::test_error_log_path_and_unseen_count`, `tests/test_cli_commands.py::StatusTests::test_damaged_health_state_is_reported`, `tests/test_handoff_store.py::StoreTests::test_unreadable_entries_are_skipped_and_logged_once_each`, `tests/test_hooks_handle.py::HandleEventTests::test_broken_entries_in_open_handoffs_do_not_stop_the_brief`, `tests/test_hooks_handle.py::HandleEventTests::test_a_failed_handoff_selection_still_sends_the_health_lines`, `tests/test_hooks_finish.py::FinishEventTests::test_skips_and_timeouts_of_different_sessions_add_up_and_nothing_resets` |
 | A remote is detected without running git and reported | `tests/test_gitrepo.py::RepositoryTests::test_has_remote_reads_the_repository_config`, `tests/test_gitrepo.py::RepositoryTests::test_find_git_root_and_has_remote_start_no_process`, `tests/test_health.py::LinesTests::test_lines` |
-| A handoff is delivered once, never to its own session, and only when shown | `tests/test_handoff_store.py::StoreTests::test_many_processes_one_winner`, `tests/test_handoff_store.py::StoreTests::test_resumed_session_never_gets_its_own_handoff`, `tests/test_hooks_handle.py::HandleEventTests::test_handoff_left_out_of_a_small_brief_stays_open` |
+| A handoff is delivered once, never to its own session, and only when shown | `tests/test_handoff_store.py::StoreTests::test_many_processes_one_winner`, `tests/test_handoff_store.py::StoreTests::test_resumed_session_never_gets_its_own_handoff`, `tests/test_hooks_handle.py::HandleEventTests::test_handoff_left_out_of_a_small_brief_stays_open`, `tests/test_hooks_handle.py::HandleEventTests::test_the_claim_comes_after_errors_are_marked_seen_and_the_brief_is_recorded` |
 | The tool's own subagents are not captured | `tests/test_adapter_claude_code.py::ParseTests::test_own_jobs_are_dropped` |
 | Transcripts are never opened | `tests/test_adapter_claude_code.py::ParseTests::test_transcript_is_never_opened`, `tests/test_health.py::CoverageTests::test_uncaptured_transcript_is_counted_without_being_read` |
 | `handoff --file` and other projects need a terminal | `tests/test_cli_commands.py::HandoffCommandTests::test_file_needs_a_terminal_and_is_not_opened_without_one`, `tests/test_cli_commands.py::HandoffCommandTests::test_other_projects_need_a_terminal` |
@@ -369,8 +370,11 @@ have staged an add or a rename inside the tool's folders and then deleted the fi
 of its own but lies inside another repository, the tool commits into that repository, naming only its
 own files.
 
-**Some failures are not reported.** A handoff file in `handoffs/open/` that cannot be read or parsed,
-or whose id does not match its file name, is skipped silently: it is never shown, and no error is logged.
+**Some failures are reported only as skips.** An entry in `handoffs/open/` that is not a regular file
+or cannot be read is skipped and logged, and the brief and `handoff list` go on with the rest; a failed
+handoff selection or claim in the brief is logged and the brief goes out without the handoff. A file
+that is read but is not UTF-8, cannot be parsed, or whose id does not match its file name is still
+skipped without an error: it is never shown.
 
 **Config errors are quiet in hooks.** If the config file is missing or invalid, hooks do nothing, print
 `{}`, and say so only on standard error, because there is no memory root to log to. `aiml status` then
