@@ -19,13 +19,14 @@ from aiml.adapters.base import ForeignHooksError, InstallChange, InstallError, a
 from aiml.adapters.claude_code import is_memory_hook_command
 from aiml.brief import IGNORABLE_CODE_POINTS, escape_untrusted, wrap_untrusted
 from aiml.config import Config, ConfigError, load_config
-from aiml.event import SESSION_ID_PATTERN, Event, utc_now
+from aiml.event import SESSION_ID_PATTERN, Event, parse_ts, utc_now
 from aiml.frontmatter import FrontmatterError, parse_frontmatter
 from aiml.handoff import HandoffError, build_manual_handoff, cancel, claim, list_open, render_handoff, write_open
 from aiml.hooks import HookResult, finish_event, handle_event
 from aiml.identity import MarkerError, resolve_project, slugify_key
 from aiml.pages import Page, PageError
 from aiml.redact import Redactor
+from aiml.search.engine import SearchHit, search
 from aiml.storage import ConfinementError, MemoryPaths, ensure_memory_root
 
 HOOK_DEADLINE_SECONDS = 2.0
@@ -56,6 +57,8 @@ _STRIPPED_CATEGORIES = ("Cc", "Cf", "Co", "Cn", "Zl", "Zp")
 _KEPT_CONTROLS = ("\t", "\n")
 _DIFF_UNAVAILABLE = "diff: not available (the proposal or its target cannot be shown)"
 _APPROVE_STOPPED = "pending approve stopped partway"
+_RECENT_GIT_FAILED = "cannot read the committed pages; see aiml status"
+_SNIPPET_MAX_CHARS = 400
 
 
 class _Deadline(BaseException):
@@ -781,6 +784,70 @@ def _run_page_action(config: Config, parsed: argparse.Namespace) -> int:
     return _page_propose(config, paths, key, parsed)
 
 
+def _limit(value: int) -> int:
+    if value < 1:
+        raise _UserError(f"--limit must be at least 1, got {value}")
+    return value
+
+
+def _native_repo_root(key: str) -> Optional[Path]:
+    try:
+        project = resolve_project(Path.cwd())
+    except (MarkerError, OSError):
+        return None
+    return project.repo_root if project.key == key else None
+
+
+def _clean_hit(hit: SearchHit) -> Dict[str, Any]:
+    return {"source": _printable(hit.source), "path": _printable(hit.path), "title": _printable(hit.title),
+            "kind": _printable(hit.kind), "score": hit.score,
+            "snippet": _printable(hit.snippet)[:_SNIPPET_MAX_CHARS]}
+
+
+def _run_search(config: Config, parsed: argparse.Namespace) -> int:
+    key = _project_key(parsed.project)
+    limit = _limit(parsed.limit)
+    paths = MemoryPaths(config.memory_root)
+    hits = search(paths, config, key, parsed.query, limit=limit, kinds=parsed.kind, repo_root=_native_repo_root(key))
+    if not hits:
+        sys.stdout.write("[]\n" if parsed.json else "no results\n")
+        return 0
+    cleaned = [_clean_hit(hit) for hit in hits]
+    if parsed.json:
+        block = json.dumps(cleaned, ensure_ascii=False)
+    else:
+        block = "\n".join(f"{number}. [{hit['source']}/{hit['kind']}] {hit['path']} | {hit['title']} | "
+                          f"{hit['score']:.4f}\n   {hit['snippet']}" for number, hit in enumerate(cleaned, start=1))
+    sys.stdout.write(wrap_untrusted(block) + "\n")
+    return 0
+
+
+def _committed_in_project(paths: MemoryPaths, key: str) -> Optional[Dict[str, Tuple[str, str]]]:
+    repo_root = gitrepo.find_git_root(paths.root)
+    if repo_root is None:
+        return None
+    prefix = _repo_name(repo_root, paths.project_dir(key)) + "/"
+    blobs = gitrepo.committed_blobs(repo_root, prefix, HEAD_CHECK_TIMEOUT_SECONDS)
+    return {name[len(prefix):]: entry for name, entry in blobs.items() if name.startswith(prefix)}
+
+
+def _run_recent(config: Config, parsed: argparse.Namespace) -> int:
+    key = _project_key(parsed.project)
+    limit = _limit(parsed.limit)
+    paths = MemoryPaths(config.memory_root)
+    try:
+        committed = _committed_in_project(paths, key)
+    except gitrepo.GitError as error:
+        health.log_error(paths, "cli:recent", error)
+        return _fail(_RECENT_GIT_FAILED)
+    listed = pages.recent_pages(paths, key, committed, limit, parse_ts(utc_now()))
+    if not listed:
+        sys.stdout.write("no pages\n")
+        return 0
+    _print_untrusted("\n".join(f"{page.path}\t{page.title()}" for page in listed))
+    return 0
+
+
 def _print_changes(changes: Sequence[InstallChange]) -> None:
     for change in changes:
         sys.stdout.write(change.description + "\n")
@@ -869,6 +936,15 @@ def _build_parser() -> argparse.ArgumentParser:
         decision.add_argument("ids", nargs="*")
         decision.add_argument("--all", action="store_true")
         decision.add_argument("--project")
+    search_command = commands.add_parser("search")
+    search_command.add_argument("query")
+    search_command.add_argument("--project")
+    search_command.add_argument("--kind", action="append")
+    search_command.add_argument("--limit", type=int, default=10)
+    search_command.add_argument("--json", action="store_true")
+    recent = commands.add_parser("recent")
+    recent.add_argument("--project")
+    recent.add_argument("--limit", type=int, default=10)
     for name in ("install", "uninstall"):
         command = commands.add_parser(name)
         command.add_argument("--agent", required=True, choices=[_AGENT])
@@ -896,6 +972,10 @@ def _run_command(parsed: argparse.Namespace) -> int:
             return _run_page(config, parsed)
         if parsed.command == "pending":
             return _run_pending(config, parsed)
+        if parsed.command == "search":
+            return _run_search(config, parsed)
+        if parsed.command == "recent":
+            return _run_recent(config, parsed)
         return _run_install(config, parsed.command == "uninstall", parsed.yes)
     except (_UserError, HandoffError, InstallError, ConfinementError, PageError, FrontmatterError, OSError) as error:
         return _fail(str(error))

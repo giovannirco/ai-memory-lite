@@ -4,13 +4,14 @@ import contextlib
 import dataclasses
 import fcntl
 import io
+import json
 import os
 import unittest
 from typing import Any, List, Tuple
 from unittest import mock
 
 from aiml import cli, gitrepo, pages
-from aiml.brief import UNTRUSTED_OPEN, wrap_untrusted
+from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN, wrap_untrusted
 from aiml.gitrepo import CommitResult, GitError
 from aiml.redact import Redactor
 from tests import support
@@ -840,6 +841,131 @@ class PendingCommandTests(unittest.TestCase):
         self.assertEqual(
             (code, out), (0, wrap_untrusted("_rules--always-utc\twrite\t_rules/always-utc.md\ta[2Kbcd\te") + "\n")
         )
+
+
+UTC_PAGE = "---\ntitle: Use UTC\n---\n\nStore every timestamp in UTC.\n"
+
+
+def wrapped_json(test: unittest.TestCase, out: str) -> Any:
+    lines = out.split("\n")
+    test.assertEqual((len(lines), lines[0], lines[2], lines[3]), (4, UNTRUSTED_OPEN, UNTRUSTED_CLOSE, ""))
+    return json.loads(lines[1])
+
+
+class SearchCommandTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self, with_git=True)
+        self.fx.put("decisions/use-utc.md", UTC_PAGE)
+
+    def test_text_output_is_wrapped_as_untrusted(self) -> None:
+        code, out, _ = run_main("search", "utc timestamp", "--project", "shop-api")
+        body = "1. [page/decision] decisions/use-utc.md | Use UTC | 0.0164\n   Store every timestamp in UTC."
+        self.assertEqual((code, out), (0, wrap_untrusted(body) + "\n"))
+
+    def test_json_output(self) -> None:
+        code, out, _ = run_main("search", "utc", "--project", "shop-api", "--json")
+        self.assertEqual(code, 0)
+        hits = wrapped_json(self, out)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(sorted(hits[0]), ["kind", "path", "score", "snippet", "source", "title"])
+        self.assertEqual((hits[0]["source"], hits[0]["path"], hits[0]["kind"]),
+                         ("page", "decisions/use-utc.md", "decision"))
+        self.assertAlmostEqual(hits[0]["score"], 1 / 61)
+
+    def test_no_results_and_bad_limit(self) -> None:
+        self.assertEqual(run_main("search", "quokka", "--project", "shop-api")[:2], (0, "no results\n"))
+        self.assertEqual(run_main("search", "?!", "--project", "shop-api")[:2], (0, "no results\n"))
+        self.assertEqual(run_main("search", "quokka", "--project", "shop-api", "--json")[:2], (0, "[]\n"))
+        self.assertEqual(run_main("search", "utc", "--project", "shop-api", "--limit", "0")[0], 1)
+
+    def test_kind_filter_and_limit(self) -> None:
+        self.fx.put("notes/utc-note.md", "---\ntitle: UTC note\n---\n\nUTC again.\n")
+        code, out, _ = run_main("search", "utc", "--project", "shop-api", "--kind", "note", "--json")
+        self.assertEqual([hit["path"] for hit in wrapped_json(self, out)], ["notes/utc-note.md"])
+        code, out, _ = run_main("search", "utc", "--project", "shop-api", "--limit", "1", "--json")
+        self.assertEqual(len(wrapped_json(self, out)), 1)
+
+    def test_recent_lists_newest_first(self) -> None:
+        newer = self.fx.put("notes/b.md", "---\ntitle: B\n---\n\nb\n")
+        self.fx.commit("decisions/use-utc.md", "notes/b.md")
+        os.utime(self.fx.project_dir() / "decisions" / "use-utc.md", (1000, 1000))
+        os.utime(newer, (2000, 2000))
+        code, out, _ = run_main("recent", "--project", "shop-api")
+        self.assertEqual((code, out), (0, wrap_untrusted("notes/b.md\tB\ndecisions/use-utc.md\tUse UTC") + "\n"))
+        code, out, _ = run_main("recent", "--project", "shop-api", "--limit", "1")
+        self.assertEqual(out, wrap_untrusted("notes/b.md\tB") + "\n")
+        self.assertEqual(run_main("recent", "--project", "empty-project")[:2], (0, "no pages\n"))
+
+
+class NativeScopeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self)
+        native = self.fx.home / "native"
+        native.mkdir()
+        (native / "MEMORY.md").write_text("# Project memory\n\nThe team uses pnpm workspaces.\n", encoding="utf-8")
+        support.write_config_file(self.fx.config_path, dataclasses.replace(self.fx.config, native_memory_dir=native))
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.fx.work)
+
+    def test_native_memory_answers_only_for_the_cwd_project(self) -> None:
+        code, out, _ = run_main("search", "pnpm", "--json")
+        self.assertEqual([hit["source"] for hit in wrapped_json(self, out)], ["native"])
+        code, out, _ = run_main("search", "pnpm", "--project", "other-project", "--json")
+        self.assertEqual(json.loads(out), [])
+
+
+class SearchOutputSafetyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self)
+
+    def test_stored_control_characters_are_stripped_in_both_forms(self) -> None:
+        self.fx.put("notes/zebra.md", "---\ntitle: Ze\x1b[2Kbra​\x7f\x85\n---\n\nzebra\x1b[8m stripes​\n")
+        for extra in ((), ("--json",)):
+            code, out, _ = run_main("search", "zebra", "--project", "shop-api", *extra)
+            self.assertEqual(code, 0)
+            self.assertTrue(out.startswith(UNTRUSTED_OPEN + "\n"))
+            for forbidden in ("\x1b", "\\u001b", "​", "\\u200b", "\x7f", "\\u007f", "\x85", "\\u0085"):
+                self.assertNotIn(forbidden, out)
+        hit = wrapped_json(self, out)[0]
+        self.assertEqual((hit["title"], hit["snippet"]), ("Ze[2Kbra", "zebra[8m stripes"))
+
+    def test_snippet_is_capped_at_400_characters(self) -> None:
+        self.fx.put("notes/long.md", "---\ntitle: Long\n---\n\nzebra " + " ".join(["w" * 40] * 30) + "\n")
+        code, out, _ = run_main("search", "zebra", "--project", "shop-api", "--json")
+        self.assertEqual(code, 0)
+        snippet = wrapped_json(self, out)[0]["snippet"]
+        self.assertEqual(len(snippet), 400)
+        self.assertTrue(snippet.startswith("zebra "))
+
+
+class RecentRepositoryTests(unittest.TestCase):
+    def test_recent_without_a_repository_lists_nothing(self) -> None:
+        fx = MemoryFixture(self)
+        fx.put("notes/b.md", NOTE_TEXT)
+        self.assertEqual(run_main("recent", "--project", "shop-api"), (0, "no pages\n", ""))
+
+    def test_recent_git_error_is_one_fixed_line_and_logged(self) -> None:
+        fx = MemoryFixture(self, with_git=True)
+        fx.put("notes/b.md", NOTE_TEXT)
+        fx.commit("notes/b.md")
+        with mock.patch("aiml.cli.gitrepo.committed_blobs", side_effect=GitError("ls-tree failed")):
+            result = run_main("recent", "--project", "shop-api")
+        self.assertEqual(result, (1, "", "aiml: cannot read the committed pages; see aiml status\n"))
+        logged = fx.paths.errors_log().read_text(encoding="utf-8")
+        self.assertIn("cli:recent", logged)
+        self.assertIn("ls-tree failed", logged)
+
+    def test_recent_in_a_nested_memory_root(self) -> None:
+        home = support.isolate_environment(self)
+        repo = support.make_git_repo(home / "outer")
+        paths = support.make_memory_root(repo / "memory", git=False)
+        support.write_config_file(home / "config.json", support.make_config(paths.root))
+        target = paths.project_dir("shop-api") / "notes" / "x.md"
+        target.parent.mkdir(parents=True)
+        target.write_text(NOTE_TEXT, encoding="utf-8")
+        result = REAL_COMMIT_PATHS(repo, [target], "test: seed", paths.commit_lock(), Redactor(), timeout=10.0)
+        self.assertTrue(result.committed)
+        self.assertEqual(run_main("recent", "--project", "shop-api"), (0, wrap_untrusted("notes/x.md\tX") + "\n", ""))
 
 
 if __name__ == "__main__":
