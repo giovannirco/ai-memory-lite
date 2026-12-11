@@ -219,6 +219,35 @@ def has_remote(repo_root: Path) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class BranchStatus:
+    head: str
+    dirty: bool
+    ahead: int
+    behind: int
+
+
+def branch_status(folder: Path, timeout: float) -> BranchStatus:
+    """Read the branch, local changes and upstream distance of the work tree at folder with one git status."""
+    output = _run_git(folder, ["status", "--porcelain=v2", "--branch"], timeout)
+    oid = head = ""
+    ahead = behind = 0
+    dirty = False
+    for line in output.split("\n"):
+        if line.startswith("# branch.oid "):
+            oid = line[len("# branch.oid "):]
+        elif line.startswith("# branch.head "):
+            head = line[len("# branch.head "):]
+        elif line.startswith("# branch.ab "):
+            counts = line.split()[2:4]
+            ahead, behind = int(counts[0].lstrip("+")), int(counts[1].lstrip("-"))
+        elif line and not line.startswith("#"):
+            dirty = True
+    if head == "(detached)":
+        head = oid[:7]
+    return BranchStatus(head=head, dirty=dirty, ahead=ahead, behind=behind)
+
+
 def init_repo(path: Path) -> None:
     if find_git_root(path) is not None:
         return

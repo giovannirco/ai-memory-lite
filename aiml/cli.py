@@ -1221,8 +1221,23 @@ def _run_command(parsed: argparse.Namespace) -> int:
         return _fail(str(error))
 
 
+def _run_statusline(arguments: Sequence[str]) -> int:
+    try:
+        if arguments:
+            return 0
+        from aiml import statusline
+        text = statusline.command_output(sys.stdin.buffer.read(statusline.STDIN_MAX_BYTES + 1), time.time())
+        sys.stdout.buffer.write(text.encode("utf-8", errors="replace"))
+        sys.stdout.flush()
+    except Exception:
+        _silence_stdout()
+    return 0
+
+
 def main(argv: Sequence[str]) -> int:
     arguments: List[str] = list(argv)
+    if arguments[:1] == ["statusline"]:
+        return _run_statusline(arguments[1:])
     try:
         parsed = _build_parser().parse_args(arguments)
     except SystemExit as exit_request:
