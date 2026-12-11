@@ -806,16 +806,23 @@ class CommitPathsTests(unittest.TestCase):
     def test_a_backlog_too_large_to_scan_in_one_call_is_committed_over_several_calls(self) -> None:
         for index in range(60):
             write_atomic(self.sessions / ("page-%02d.md" % index), "x" * 100000)
-        real_monotonic = time.monotonic
-        skew = [0.0]
+        clock = [1000.0]
+        real_run_git = gitrepo._run_git
 
         class SlowRedactor(Redactor):
             def find(self, text: str) -> list:
-                skew[0] += 0.06
+                clock[0] += 0.06
                 return []
 
+        def unhurried(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            allowance = timeout if timeout < gitrepo.WRITE_MIN_SECONDS else 60.0
+            output = real_run_git(repo_root, args, allowance, sign)
+            clock[0] += 0.01
+            return output
+
         results: List[CommitResult] = []
-        with mock.patch.object(time, "monotonic", lambda: real_monotonic() + skew[0]):
+        with mock.patch.object(time, "monotonic", lambda: clock[0]), \
+                mock.patch("aiml.gitrepo._run_git", unhurried):
             while len(results) < 12 and (not results or results[-1].reason != "committed"):
                 results.append(self.commit(redactor=SlowRedactor(), timeout=1.0))
         self.assertEqual(results[0], CommitResult(committed=True, reason="partial", skipped_files=()))
