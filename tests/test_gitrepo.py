@@ -1409,5 +1409,155 @@ class CommitContentsTests(unittest.TestCase):
                          CommitResult(False, "no-repo"))
 
 
+class CommitContentsRecoveryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = isolate_environment(self)
+        self.repo = make_git_repo(self.tmp / "repo")
+        self.lock = self.tmp / "state" / "commit.lock"
+        self.page = self.repo / "projects" / "a" / "notes" / "x.md"
+        self.page.parent.mkdir(parents=True)
+        self.git_dir = self.repo / ".git"
+
+    def commit(self, contents: dict, timeout: float = 10.0) -> CommitResult:
+        return commit_contents(self.repo, contents, MESSAGE, self.lock, Redactor(), timeout=timeout)
+
+    def cached_diff(self) -> str:
+        return git(self.repo, "diff", "--cached", "--name-only")
+
+    def record(self) -> Path:
+        return self.lock.parent / gitrepo.CONTENTS_RECORD_NAME
+
+    def branch_lock(self) -> Path:
+        return self.git_dir / (git(self.repo, "symbolic-ref", "-q", "HEAD").strip() + ".lock")
+
+    def test_nothing_to_commit_still_heals_a_stale_index(self) -> None:
+        self.page.write_bytes(b"v1\n")
+        self.commit({self.page: b"v1\n"})
+        real_run = gitrepo._run_git
+        index_lock = self.git_dir / "index.lock"
+
+        def lock_after_ref(repo_root: Path, args: Sequence[str], *rest: object, **kwargs: object) -> str:
+            output = real_run(repo_root, args, *rest, **kwargs)
+            if args[0] == "update-ref":
+                index_lock.write_text("", encoding="utf-8")
+            return output
+
+        self.page.write_bytes(b"v2\n")
+        with mock.patch("aiml.gitrepo._run_git", side_effect=lock_after_ref):
+            self.assertEqual(self.commit({self.page: b"v2\n"}, timeout=1.0), CommitResult(True, "index-stale"))
+        index_lock.unlink()
+        self.assertEqual(self.cached_diff().split(), ["projects/a/notes/x.md"])
+        self.assertEqual(self.commit({self.page: b"v2\n"}), CommitResult(False, "nothing"))
+        self.assertEqual(self.cached_diff(), "")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_a_left_running_update_ref_that_landed_is_reconciled(self) -> None:
+        self.page.write_bytes(b"v1\n")
+        self.commit({self.page: b"v1\n"})
+        real_run = gitrepo._run_git
+
+        def slow_ref(repo_root: Path, args: Sequence[str], *rest: object, **kwargs: object) -> str:
+            output = real_run(repo_root, args, *rest, **kwargs)
+            if args[0] == "update-ref":
+                raise gitrepo._GitStillRunning("git update-ref is still running and is left to finish")
+            return output
+
+        self.page.write_bytes(b"v2\n")
+        with mock.patch("aiml.gitrepo._run_git", side_effect=slow_ref):
+            self.assertEqual(self.commit({self.page: b"v2\n"}), CommitResult(False, "timeout"))
+        self.assertTrue(self.record().exists())
+        self.assertEqual(self.cached_diff().split(), ["projects/a/notes/x.md"])
+        other = self.page.parent / "y.md"
+        other.write_bytes(b"y\n")
+        self.assertEqual(self.commit({other: b"y\n"}), CommitResult(True, "committed"))
+        self.assertFalse(self.record().exists())
+        self.assertEqual(self.cached_diff(), "")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_a_left_running_update_ref_that_never_landed_is_dropped(self) -> None:
+        self.page.write_bytes(b"v1\n")
+        self.commit({self.page: b"v1\n"})
+        real_run = gitrepo._run_git
+
+        def lost_ref(repo_root: Path, args: Sequence[str], *rest: object, **kwargs: object) -> str:
+            if args[0] == "update-ref":
+                raise gitrepo._GitStillRunning("git update-ref is still running and is left to finish")
+            return real_run(repo_root, args, *rest, **kwargs)
+
+        with mock.patch("aiml.gitrepo._run_git", side_effect=lost_ref):
+            self.assertEqual(self.commit({self.page: b"v2\n"}), CommitResult(False, "timeout"))
+        self.assertTrue(self.record().exists())
+        self.page.write_bytes(b"v2\n")
+        self.assertEqual(self.commit({self.page: b"v2\n"}), CommitResult(True, "committed"))
+        self.assertFalse(self.record().exists())
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_a_record_is_kept_while_the_ref_is_still_locked(self) -> None:
+        self.page.write_bytes(b"v1\n")
+        self.commit({self.page: b"v1\n"})
+        real_run = gitrepo._run_git
+
+        def lost_ref(repo_root: Path, args: Sequence[str], *rest: object, **kwargs: object) -> str:
+            if args[0] == "update-ref":
+                raise gitrepo._GitStillRunning("git update-ref is still running and is left to finish")
+            return real_run(repo_root, args, *rest, **kwargs)
+
+        with mock.patch("aiml.gitrepo._run_git", side_effect=lost_ref):
+            self.commit({self.page: b"v2\n"})
+        self.branch_lock().write_text("", encoding="utf-8")
+        self.assertEqual(self.commit({self.page: b"v2\n"}), CommitResult(False, "locked"))
+        self.assertTrue(self.record().exists())
+        self.branch_lock().unlink()
+
+    def test_os_errors_become_git_errors(self) -> None:
+        self.page.write_bytes(b"v1\n")
+        self.commit({self.page: b"v1\n"})
+        self.git_dir.chmod(0o555)
+        self.addCleanup(self.git_dir.chmod, 0o755)
+        with self.assertRaises(GitError):
+            self.commit({self.page: b"v2\n"})
+
+    def test_old_temporary_indexes_are_swept(self) -> None:
+        old = self.git_dir / "aiml-index-old"
+        fresh = self.git_dir / "aiml-index-fresh"
+        for folder in (old, fresh):
+            folder.mkdir()
+            (folder / "index").write_bytes(b"x")
+            (folder / "index.lock").write_bytes(b"x")
+        stale = time.time() - 11 * 60
+        for path in (old / "index", old / "index.lock", old):
+            os.utime(path, (stale, stale))
+        odd = self.git_dir / "aiml-index-odd"
+        (odd / "nested").mkdir(parents=True)
+        os.utime(odd, (stale, stale))
+        self.assertTrue(self.commit({self.page: b"v1\n"}).committed)
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())
+        (odd / "nested").rmdir()
+        odd.rmdir()
+        self.assertEqual(sorted(p.name for p in self.git_dir.iterdir() if p.name.startswith("aiml-")),
+                         ["aiml-index-fresh"])
+
+    def test_a_held_ref_lock_reports_locked(self) -> None:
+        self.page.write_bytes(b"v1\n")
+        self.commit({self.page: b"v1\n"})
+        head = git(self.repo, "rev-parse", "HEAD")
+        self.branch_lock().write_text("", encoding="utf-8")
+        self.assertEqual(self.commit({self.page: b"v2\n"}), CommitResult(False, "locked"))
+        self.branch_lock().unlink()
+        real_run = gitrepo._run_git
+
+        def lock_before_ref(repo_root: Path, args: Sequence[str], *rest: object, **kwargs: object) -> str:
+            if args[0] == "update-ref":
+                self.branch_lock().write_text("", encoding="utf-8")
+            return real_run(repo_root, args, *rest, **kwargs)
+
+        with mock.patch("aiml.gitrepo._run_git", side_effect=lock_before_ref):
+            self.assertEqual(self.commit({self.page: b"v2\n"}), CommitResult(False, "locked"))
+        self.branch_lock().unlink()
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.commit({self.page: b"v2\n"}), CommitResult(True, "committed"))
+
+
 if __name__ == "__main__":
     unittest.main()

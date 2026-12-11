@@ -24,6 +24,8 @@ WRITE_MIN_SECONDS = 0.1
 CLEANUP_SLACK_SECONDS = 0.05
 SCAN_MIN_COST_BYTES = 4096
 PENDING_RECORD_NAME = "commit-pending.json"
+CONTENTS_RECORD_NAME = "commit-contents-pending.json"
+TEMP_INDEX_MAX_AGE_SECONDS = 600.0
 _SHOW_REF_MISSING = 2
 COMMIT_USER_NAME = "ai-memory-lite"
 COMMIT_USER_EMAIL = "ai-memory-lite@localhost"
@@ -333,37 +335,119 @@ def _remove_temp_index(folder: Path) -> None:
         return
 
 
-def _index_entries(contents: Mapping[str, Optional[bytes]], ids: Mapping[str, str]) -> List[str]:
+def _entry_args(entries: Mapping[str, Optional[Tuple[str, str]]]) -> List[str]:
     args = ["update-index", "--add"]
-    for rel in sorted(ids):
-        args += ["--cacheinfo", f"{_FILE_MODE_ENTRY},{ids[rel]},{rel}"]
-    removed = sorted(rel for rel, data in contents.items() if data is None)
+    for rel in sorted(rel for rel, entry in entries.items() if entry is not None):
+        mode, object_id = entries[rel]
+        args += ["--cacheinfo", f"{mode},{object_id},{rel}"]
+    removed = sorted(rel for rel, entry in entries.items() if entry is None)
     if removed:
         args += ["--force-remove", "--", *removed]
     return args
 
 
-def _build_tree(root: Path, git_dir: Path, head: Optional[str], contents: Mapping[str, Optional[bytes]],
-                ids: Mapping[str, str], deadline: float) -> str:
+def _entries(contents: Mapping[str, Optional[bytes]], ids: Mapping[str, str]) -> Dict[str, Optional[Tuple[str, str]]]:
+    return {rel: (_FILE_MODE_ENTRY, ids[rel]) if data is not None else None for rel, data in contents.items()}
+
+
+def _build_tree(root: Path, git_dir: Path, head: Optional[str], entries: Mapping[str, Optional[Tuple[str, str]]],
+                deadline: float) -> str:
     folder = Path(tempfile.mkdtemp(prefix=_TEMP_INDEX_PREFIX, dir=str(git_dir)))
     index = folder / _TEMP_INDEX_NAME
     try:
         if head is not None:
             _run_git(root, ["read-tree", head], deadline - time.monotonic(), index_file=index)
-        _run_git(root, _index_entries(contents, ids), deadline - time.monotonic(), index_file=index)
+        _run_git(root, _entry_args(entries), deadline - time.monotonic(), index_file=index)
         return _run_git(root, ["write-tree"], deadline - time.monotonic(), index_file=index).strip()
     finally:
         _remove_temp_index(folder)
 
 
-def _update_real_index(root: Path, git_dir: Path, contents: Mapping[str, Optional[bytes]], ids: Mapping[str, str],
+def _sweep_temp_indexes(git_dir: Path) -> None:
+    cutoff = time.time() - TEMP_INDEX_MAX_AGE_SECONDS
+    for folder in git_dir.iterdir():
+        if not folder.name.startswith(_TEMP_INDEX_PREFIX) or folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            if folder.stat().st_mtime > cutoff:
+                continue
+            for entry in folder.iterdir():
+                entry.unlink()
+            folder.rmdir()
+        except OSError:
+            continue
+
+
+def _update_real_index(root: Path, git_dir: Path, entries: Mapping[str, Optional[Tuple[str, str]]],
                        deadline: float) -> bool:
     while os.path.lexists(git_dir / "index.lock") and time.monotonic() < deadline:
         time.sleep(INDEX_LOCK_POLL_SECONDS)
     try:
-        _run_git(root, _index_entries(contents, ids), deadline - time.monotonic())
+        _run_git(root, _entry_args(entries), deadline - time.monotonic())
     except GitError:
         return False
+    return True
+
+
+def _common_dir(git_dir: Path) -> Path:
+    commondir = git_dir / "commondir"
+    if commondir.is_file():
+        return git_dir / commondir.read_text(encoding="utf-8", errors="replace").strip()
+    return git_dir
+
+
+def _ref_locked(root: Path, git_dir: Path, deadline: float) -> bool:
+    if os.path.lexists(git_dir / "HEAD.lock"):
+        return True
+    try:
+        ref = _run_git(root, ["symbolic-ref", "-q", "HEAD"], deadline - time.monotonic()).strip()
+    except _GitTimeout:
+        raise
+    except GitError:
+        return False
+    return ref.startswith("refs/") and os.path.lexists(_common_dir(git_dir) / (ref + ".lock"))
+
+
+def _head_entries(root: Path, paths: Sequence[str], deadline: float) -> Dict[str, Optional[Tuple[str, str]]]:
+    entries: Dict[str, Optional[Tuple[str, str]]] = {rel: None for rel in paths}
+    output = _run_git(root, ["ls-tree", "-z", "HEAD", "--", *paths], deadline - time.monotonic())
+    for record in output.split("\0"):
+        info, separator, path = record.partition("\t")
+        fields = info.split(" ")
+        if separator and len(fields) == 3 and path in entries:
+            entries[path] = (fields[0], fields[2])
+    return entries
+
+
+def _read_contents_record(record_file: Path) -> Tuple[Optional[str], List[str]]:
+    try:
+        record = read_json(record_file, {})
+    except (OSError, ValueError):
+        record = {}
+    head_before = record.get("head_before")
+    paths = record.get("paths")
+    if (
+        (head_before is not None and not isinstance(head_before, str))
+        or not isinstance(paths, list)
+        or not all(isinstance(rel, str) and _is_safe_relative(rel) for rel in paths)
+    ):
+        record_file.unlink()
+        raise GitError("unreadable record of a git update-ref left running, removed: " + str(record_file))
+    return head_before, paths
+
+
+def _reconcile_contents(root: Path, git_dir: Path, record_file: Path, deadline: float) -> bool:
+    if not record_file.exists():
+        return True
+    head_before, paths = _read_contents_record(record_file)
+    head = _head(root, deadline)
+    if head == head_before:
+        if _ref_locked(root, git_dir, deadline):
+            return False
+        record_file.unlink()
+        return True
+    if not paths or _update_real_index(root, git_dir, _head_entries(root, paths, deadline), deadline):
+        record_file.unlink()
     return True
 
 
@@ -380,6 +464,14 @@ def commit_contents(
     if not os.path.lexists(root / ".git"):
         return CommitResult(False, "no-repo")
     relative = {_literal_relative(root, path): data for path, data in contents.items()}
+    try:
+        return _commit_contents(root, relative, message, lock_file, redactor, sign, timeout)
+    except OSError as err:
+        raise GitError("commit failed: " + str(err)) from err
+
+
+def _commit_contents(root: Path, relative: Mapping[str, Optional[bytes]], message: str, lock_file: Path,
+                     redactor: Redactor, sign: bool, timeout: float) -> CommitResult:
     git_dir = find_git_dir(root)
     if git_dir is None:
         raise GitError("cannot find the git folder of " + str(root))
@@ -392,21 +484,26 @@ def commit_contents(
             return CommitResult(False, "locked")
         except OSError as err:
             raise GitError("cannot take commit lock " + str(lock_file) + ": " + str(err)) from err
+        _sweep_temp_indexes(git_dir)
         if os.path.lexists(git_dir / "index.lock"):
             return CommitResult(False, "locked")
         record_file = confine(lock_file.parent, lock_file.parent / PENDING_RECORD_NAME)
+        contents_record = confine(lock_file.parent, lock_file.parent / CONTENTS_RECORD_NAME)
         try:
             _landed, unstaged = _recover(root, record_file, deadline)
+            if not _reconcile_contents(root, git_dir, contents_record, deadline) or _ref_locked(root, git_dir,
+                                                                                               deadline):
+                return CommitResult(False, "locked", (), unstaged)
         except _GitTimeout:
             return CommitResult(False, "timeout")
-        result = _commit_contents_locked(root, git_dir, relative, message, redactor, sign, deadline)
+        result = _commit_contents_locked(root, git_dir, relative, message, redactor, sign, deadline, contents_record)
         return dataclasses.replace(result, unstaged_files=unstaged)
     finally:
         os.close(fd)
 
 
 def _commit_contents_locked(root: Path, git_dir: Path, contents: Mapping[str, Optional[bytes]], message: str,
-                            redactor: Redactor, sign: bool, deadline: float) -> CommitResult:
+                            redactor: Redactor, sign: bool, deadline: float, record_file: Path) -> CommitResult:
     skipped = tuple(sorted(rel for rel, data in contents.items()
                            if data is not None and not _scan_bytes(data, redactor)))
     kept = {rel: data for rel, data in contents.items() if rel not in skipped}
@@ -422,23 +519,39 @@ def _commit_contents_locked(root: Path, git_dir: Path, contents: Mapping[str, Op
             if data is not None:
                 ids[rel] = _run_git(root, ["hash-object", "-w", "--stdin"], deadline - time.monotonic(),
                                     stdin_data=data).strip()
-        tree = _build_tree(root, git_dir, head, kept, ids, deadline)
+        entries = _entries(kept, ids)
+        tree = _build_tree(root, git_dir, head, entries, deadline)
         if head is not None and tree == _run_git(root, ["rev-parse", head + "^{tree}"],
                                                  deadline - time.monotonic()).strip():
+            if not _update_real_index(root, git_dir, entries, deadline):
+                return CommitResult(False, "index-stale", skipped)
             return CommitResult(False, "nothing", skipped)
         args = ["commit-tree", tree, "-m", message] + (["-S"] if sign else []) + (["-p", head] if head else [])
         commit = _run_git(root, args, deadline - time.monotonic(), sign=sign).strip()
         old = head if head is not None else "0" * len(commit)
-        _run_git(root, ["update-ref", "-m", message, "HEAD", commit, old], deadline - time.monotonic())
+        try:
+            _run_git(root, ["update-ref", "-m", message, "HEAD", commit, old], deadline - time.monotonic())
+        except _GitStillRunning:
+            _record_contents_left_running(record_file, head, sorted(kept))
+            return CommitResult(False, "timeout", skipped)
     except _GitTimeout:
         return CommitResult(False, "timeout", skipped)
     except GitError:
         if _head_moved(root, head, deadline):
             return CommitResult(False, "moved", skipped)
+        if _ref_locked(root, git_dir, deadline):
+            return CommitResult(False, "locked", skipped)
         raise
-    if not _update_real_index(root, git_dir, kept, ids, deadline):
+    if not _update_real_index(root, git_dir, entries, deadline):
         return CommitResult(True, "index-stale", skipped)
     return CommitResult(True, "committed", skipped)
+
+
+def _record_contents_left_running(record_file: Path, head_before: Optional[str], paths: Sequence[str]) -> None:
+    try:
+        write_json_atomic(record_file, {"head_before": head_before, "paths": list(paths)})
+    except OSError as err:
+        raise GitError("cannot record a git update-ref left running: " + str(err)) from err
 
 
 def dirty_paths(repo_root: Path, pathspecs: Sequence[Path]) -> List[Path]:
