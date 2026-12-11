@@ -213,10 +213,12 @@ class InstallerTests(MemoryCase):
                      str(self.claude / "skills" / ".." / "agents" / "x.md"), str(self.claude / "settings.json"),
                      "relative/x", "", str(self.claude / "somedir"), str(self.claude / "skills" / "memory-demo"),
                      str(self.claude / "agents" / "a b.md"), 1)
-        bad_files: List[Any] = [skill, [skill], [{"path": skill}], [{"path": skill, "sha256": "zz"}],
-                                [{"path": skill, "sha256": digest[:-1]}], [{"path": skill, "sha256": "A" * 64}],
-                                [{"path": skill, "sha256": digest, "extra": 1}]]
-        bad_files.extend([{"path": path, "sha256": digest}] for path in bad_paths)
+        bad_files: List[Any] = [skill, [skill], [{"path": skill}], [{"path": skill, "sha256": digest}],
+                                [{"path": skill, "sha256": []}], [{"path": skill, "sha256": ["zz"]}],
+                                [{"path": skill, "sha256": [digest[:-1]]}], [{"path": skill, "sha256": ["A" * 64]}],
+                                [{"path": skill, "sha256": [digest, None]}],
+                                [{"path": skill, "sha256": [digest], "extra": 1}]]
+        bad_files.extend([{"path": path, "sha256": [digest]}] for path in bad_paths)
         for key, value in [("command_prefix", 1), ("command_prefix", "/bin/sh"), ("command_prefix", ""),
                            ("command_prefix", "/usr/bin/python3 /opt/x;id/aiml.py"),
                            ("command_prefix", "python3 /opt/tool/aiml.py"),
@@ -250,7 +252,7 @@ class InstallerTests(MemoryCase):
         (self.claude / "skills" / "memory-demo").symlink_to(outside)
         manifest = json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
         manifest["files"] = [{"path": str(self.claude / "skills" / "memory-demo" / "SKILL.md"),
-                              "sha256": hashlib.sha256(b"precious").hexdigest()}]
+                              "sha256": [hashlib.sha256(b"precious").hexdigest()]}]
         self.write_manifest(manifest)
         with self.assertRaises(InstallError):
             self.adapter.plan_uninstall()
@@ -407,7 +409,7 @@ class InstallerTests(MemoryCase):
         self.install()
         manifest = json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["files"], [{"path": str(self.claude / "skills" / "memory-demo" / "SKILL.md"),
-                                              "sha256": hashlib.sha256(b"hello").hexdigest()}])
+                                              "sha256": [hashlib.sha256(b"hello").hexdigest()]}])
 
     def test_tampered_manifest_does_not_delete_the_owners_skill(self) -> None:
         self.install()
@@ -415,7 +417,7 @@ class InstallerTests(MemoryCase):
         mine.parent.mkdir(parents=True)
         mine.write_text("user", encoding="utf-8")
         manifest = json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
-        manifest["files"].append({"path": str(mine), "sha256": hashlib.sha256(b"other").hexdigest()})
+        manifest["files"].append({"path": str(mine), "sha256": [hashlib.sha256(b"other").hexdigest()]})
         self.write_manifest(manifest)
         plan = self.adapter.plan_uninstall()
         self.assertTrue(any(str(mine) in change.description and "changed" in change.description for change in plan))
@@ -444,6 +446,53 @@ class InstallerTests(MemoryCase):
         self.uninstall()
         self.assertEqual(demo.read_text(encoding="utf-8"), "edited")
 
+    def interrupted_upgrade(self, change_path: bool, cut_after: str, reinstall_first: bool) -> None:
+        self.write_settings(ORIGINAL)
+        for relative in ("skills/claude-code/memory-demo/SKILL.md.tmpl", "agents/claude-code/memory-worklog.md.tmpl"):
+            self.write_template(relative, "run {{AIML}} v1 {{MODEL_WORKLOG}}\n")
+        self.install()
+        target = self.tool
+        if change_path:
+            target = self.tool.parent / "other-tool"
+            target.mkdir()
+            for relative in ("skills/claude-code/memory-demo/SKILL.md.tmpl",
+                             "agents/claude-code/memory-worklog.md.tmpl"):
+                destination = target / relative
+                destination.parent.mkdir(parents=True)
+                destination.write_text("run {{AIML}} v1 {{MODEL_WORKLOG}}\n", encoding="utf-8")
+        else:
+            for template in self.tool.rglob("*.tmpl"):
+                template.write_text(template.read_text(encoding="utf-8").replace("v1", "v2"), encoding="utf-8")
+        plan = self.adapter.plan_install(target, PYTHON, self.config)
+        paths = [change.path for change in plan]
+        first_template = self.claude / "skills" / "memory-demo" / "SKILL.md"
+        cut = paths.index(self.adapter.manifest_path if cut_after == "manifest" else first_template)
+        apply_changes(plan[:cut + 1])
+        if reinstall_first:
+            apply_changes(self.adapter.plan_install(target, PYTHON, self.config))
+            manifest = json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
+            apply_changes(self.adapter.plan_install(target, PYTHON, self.config))
+            settled = json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
+            self.assertTrue(all(len(entry["sha256"]) == 1 for entry in settled["files"]), manifest)
+        self.uninstall()
+        self.assertEqual(self.settings.read_bytes(), ORIGINAL.encode("utf-8"))
+        self.assertEqual(sorted(path.name for path in self.claude.rglob("*") if not path.is_dir()), ["settings.json"])
+
+    def test_interrupted_upgrade_recovers_without_refusal(self) -> None:
+        cases = [(change_path, cut_after, reinstall_first) for change_path in (False, True)
+                 for cut_after in ("manifest", "first template") for reinstall_first in (False, True)]
+        for index, (change_path, cut_after, reinstall_first) in enumerate(cases):
+            with self.subTest(change_path=change_path, cut_after=cut_after, reinstall_first=reinstall_first):
+                self.use_fresh_home(self.tmp / ("case%d" % index))
+                self.interrupted_upgrade(change_path, cut_after, reinstall_first)
+
+    def use_fresh_home(self, home: Path) -> None:
+        self.tool = home / "ai-memory-lite"
+        self.tool.mkdir(parents=True)
+        self.claude = home / ".claude"
+        self.settings = self.claude / "settings.json"
+        self.adapter = ClaudeCodeAdapter(home=home, policy_files=[])
+        self.prefix = "/usr/bin/python3 %s/aiml.py" % self.tool
 
 class ManagedPolicyTests(MemoryCase):
     def test_no_policy(self) -> None:

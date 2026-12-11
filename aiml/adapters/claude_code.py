@@ -104,6 +104,13 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).hexdigest()
 
 
+def _accepted_hashes(change: InstallChange) -> List[str]:
+    hashes = [_sha256(change.new_text or "")]
+    if change.old_text is not None and _sha256(change.old_text) not in hashes:
+        hashes.append(_sha256(change.old_text))
+    return hashes
+
+
 def _is_command_prefix(value: Any) -> bool:
     return isinstance(value, str) and re.fullmatch(COMMAND_PREFIX_PATTERN, value) is not None
 
@@ -481,13 +488,16 @@ class ClaudeCodeAdapter:
         return manifest
 
     def _is_manifest_entry(self, item: Any) -> bool:
-        return (isinstance(item, dict) and set(item) == MANIFEST_FILE_KEYS and isinstance(item["sha256"], str)
-                and re.fullmatch(SHA256_PATTERN, item["sha256"]) is not None and self._is_manifest_file(item["path"]))
+        if not isinstance(item, dict) or set(item) != MANIFEST_FILE_KEYS:
+            return False
+        hashes = item["sha256"]
+        return (isinstance(hashes, list) and bool(hashes)
+                and all(isinstance(value, str) and re.fullmatch(SHA256_PATTERN, value) is not None for value in hashes)
+                and self._is_manifest_file(item["path"]))
 
-    def _file_removal(self, entry: Dict[str, str], reason: str) -> InstallChange:
-        path = Path(entry["path"])
+    def _file_removal(self, path: Path, accepted: Sequence[str], reason: str) -> InstallChange:
         current = read_current_text(path)
-        if current is not None and _sha256(current) != entry["sha256"]:
+        if current is not None and _sha256(current) not in accepted:
             return InstallChange(path, f"keep {path}: it changed since it was installed", current, current)
         return InstallChange(path, f"delete {path}{reason}", None, current)
 
@@ -505,14 +515,14 @@ class ClaudeCodeAdapter:
         return found
 
     def _template_changes(self, tool_dir: Path, prefix: str, config: Config,
-                          installed: Dict[str, str]) -> List[InstallChange]:
+                          installed: Dict[str, List[str]]) -> List[InstallChange]:
         changes: List[InstallChange] = []
         for template, destination, kind in self._templates(tool_dir):
             self._check_destination(destination)
             old_text = read_current_text(destination)
             if old_text is not None and str(destination) not in installed:
                 raise InstallError(f"refusing to overwrite {destination}")
-            if old_text is not None and _sha256(old_text) != installed[str(destination)]:
+            if old_text is not None and _sha256(old_text) not in installed[str(destination)]:
                 raise InstallError(f"refusing to overwrite {destination}: it changed since it was installed")
             text = (template.read_text(encoding="utf-8").replace("{{AIML}}", prefix)
                     .replace("{{MODEL_WORKLOG}}", config.models.worklog)
@@ -551,7 +561,8 @@ class ClaudeCodeAdapter:
         for key, rules in (("allow", allow), ("deny", deny)):
             current = _list_member(permissions, key, self.settings_path)
             current.extend(rule for rule in rules if rule not in current)
-        installed = {} if manifest is None else {entry["path"]: entry["sha256"] for entry in manifest["files"]}
+        installed: Dict[str, List[str]] = {} if manifest is None else {
+            entry["path"]: entry["sha256"] for entry in manifest["files"]}
         templates = self._template_changes(tool_dir, prefix, config, installed)
         produced = {str(change.path) for change in templates}
         changes: List[InstallChange] = []
@@ -559,12 +570,11 @@ class ClaudeCodeAdapter:
             changes.append(InstallChange(self.backup_path, f"back up {self.settings_path}", settings_text,
                                          read_current_text(self.backup_path)))
         for item in sorted(set(installed) - produced):
-            changes.append(self._file_removal({"path": item, "sha256": installed[item]},
-                                              ", which this version no longer installs"))
+            changes.append(self._file_removal(Path(item), installed[item], ", which this version no longer installs"))
         settings_existed = settings_text is not None if manifest is None else manifest["settings_existed"]
         new_manifest = {"command_prefix": prefix, "previous_prefixes": previous_prefixes,
                         "settings_existed": settings_existed,
-                        "files": [{"path": str(change.path), "sha256": _sha256(change.new_text or "")}
+                        "files": [{"path": str(change.path), "sha256": _accepted_hashes(change)}
                                   for change in templates]}
         changes.append(InstallChange(self.manifest_path, f"write install manifest {self.manifest_path}",
                                      _json_text(new_manifest), read_current_text(self.manifest_path)))
@@ -584,7 +594,7 @@ class ClaudeCodeAdapter:
         if settings_text is not None:
             changes.append(self._restore_settings(manifest, settings_text))
         for entry in manifest["files"]:
-            changes.append(self._file_removal(entry, ""))
+            changes.append(self._file_removal(Path(entry["path"]), entry["sha256"], ""))
         backup_text = read_current_text(self.backup_path)
         if backup_text is not None:
             changes.append(InstallChange(self.backup_path, f"delete {self.backup_path}", None, backup_text))
