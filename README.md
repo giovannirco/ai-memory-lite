@@ -148,9 +148,10 @@ Built so far (plans 01 to 05), for Claude Code:
 ## Reviewing what the agent proposes
 
 When a session ends, or is found idle for 30 minutes at the start of a later
-session, it joins a queue if it has at least `distill_min_events` prompts, tool
-results and replies of the main agent and lasted at least `distill_min_minutes`
-(a session distilled before needs `distill_min_events` new ones). The queue
+session, it joins a queue if it has at least `distill_min_events` events of the
+main agent (subagent events and replies after a Stop block do not count) and
+lasted at least `distill_min_minutes` (a session distilled before needs
+`distill_min_events` new ones). The queue
 covers all projects. At the start of your next session the brief asks the agent
 to run the `memory-distill` skill in the background, and the Stop hook asks
 once per session while a waiting session is not yet handed out to a run. The
