@@ -289,6 +289,35 @@ class HandoffCommandTests(CommandCase):
         self.assertEqual(list_open(self.paths, "api"), [])
         self.assertEqual(self.run_cli(["handoff", "create", "--project", "api"], "x" * 65536)[0], 0)
 
+    def test_standard_input_is_read_at_most_one_byte_past_the_limit(self) -> None:
+        sizes: List[int] = []
+
+        class Endless(io.RawIOBase):
+            def readable(self) -> bool:
+                return True
+
+            def read(self, size: int = -1) -> bytes:
+                sizes.append(size)
+                if size < 0:
+                    raise AssertionError("unbounded read")
+                return b"x" * size
+
+        stdin = mock.Mock()
+        stdin.buffer = Endless()
+        stdin.isatty = lambda: False
+        err = io.StringIO()
+        with mock.patch("sys.stdin", stdin), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            code = main(["handoff", "create", "--project", "api"])
+        self.assertEqual((code, sizes), (1, [65537]))
+        self.assertIn("over 65536 bytes", err.getvalue())
+
+    def test_a_file_is_read_at_most_one_byte_past_the_limit(self) -> None:
+        code, _, err = self.run_cli(["handoff", "create", "--file", "/dev/zero"], tty=True)
+        self.assertEqual(code, 1)
+        self.assertIn("over 65536 bytes", err)
+        self.assertEqual(list_open(self.paths, "api"), [])
+
     def test_same_id_is_never_overwritten(self) -> None:
         with mock.patch("aiml.cli.utc_now", return_value="2026-12-10T14:00:00Z"):
             first = self.create("The first one.")

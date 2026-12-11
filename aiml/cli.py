@@ -258,7 +258,11 @@ def _commit_handoffs(config: Config, paths: MemoryPaths, key: str, action: str, 
 def _handoff_text(file: Optional[str]) -> str:
     source = "standard input" if file is None else file
     try:
-        data = sys.stdin.buffer.read() if file is None else Path(file).read_bytes()
+        if file is None:
+            data = sys.stdin.buffer.read(_HANDOFF_MAX_BYTES + 1)
+        else:
+            with open(file, "rb") as handle:
+                data = handle.read(_HANDOFF_MAX_BYTES + 1)
     except OSError as error:
         raise _UserError(f"cannot read {source}: {error}") from error
     if len(data) > _HANDOFF_MAX_BYTES:
