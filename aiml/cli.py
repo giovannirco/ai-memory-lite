@@ -42,6 +42,7 @@ _PROTECTED_WRITE_REASON = "direct write to a protected page"
 _PROTECTED_DELETE_REASON = "direct delete of a protected page"
 _REGULAR_FILE_MODES = ("100644", "100755")
 _SHA1_HEX_LENGTH = 40
+_FRONTMATTER_LINE = re.compile(r"^line (\d+):")
 COMMIT_TIMEOUT_SECONDS = 10.0
 LOCK_RETRY_SECONDS = 5.0
 LOCK_RETRY_INTERVAL_SECONDS = 0.1
@@ -357,42 +358,32 @@ def _blob_id(data: bytes, id_length: int) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def _commit_with_retries(config: Config, paths: MemoryPaths, repo_root: Path, files: Sequence[Path],
-                         message: str) -> gitrepo.CommitResult:
+def _commit_with_retries(config: Config, paths: MemoryPaths, repo_root: Path,
+                         contents: Mapping[Path, Optional[bytes]], message: str) -> gitrepo.CommitResult:
     redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
     deadline = time.monotonic() + LOCK_RETRY_SECONDS
     while True:
-        result = gitrepo.commit_paths(repo_root=repo_root, pathspecs=list(files), message=message,
-                                      lock_file=paths.commit_lock(), redactor=redactor,
-                                      sign=config.git_sign_commits, timeout=COMMIT_TIMEOUT_SECONDS)
+        result = gitrepo.commit_contents(repo_root=repo_root, contents=contents, message=message,
+                                         lock_file=paths.commit_lock(), redactor=redactor,
+                                         sign=config.git_sign_commits, timeout=COMMIT_TIMEOUT_SECONDS)
         if result.reason != "locked" or time.monotonic() >= deadline:
             return result
         time.sleep(LOCK_RETRY_INTERVAL_SECONDS)
 
 
-def _commit_problem(result: gitrepo.CommitResult, names: str) -> Optional[str]:
-    if result.reason not in ("committed", "nothing"):
-        return f"not committed ({result.reason}): {names}"
-    if result.skipped_files:
-        return "not committed, secret scan matched " + ", ".join(result.skipped_files)
-    if result.unstaged_files:
-        return "not committed (unstaged after an interrupted commit): " + ", ".join(result.unstaged_files)
-    return None
-
-
-def _mismatched(repo_root: Path, written: Mapping[Path, Optional[str]], skipped: Sequence[str]) -> List[str]:
+def _mismatched(repo_root: Path, contents: Mapping[Path, Optional[bytes]], skipped: Sequence[str]) -> List[str]:
     found: List[str] = []
-    for file, text in written.items():
+    for file, data in contents.items():
         name = _repo_name(repo_root, file)
         if name in skipped:
             continue
         entry = gitrepo.committed_blobs(repo_root, name, COMMIT_TIMEOUT_SECONDS).get(name)
-        if text is None:
+        if data is None:
             if entry is not None:
                 found.append(name)
         elif entry is None or entry[0] not in _REGULAR_FILE_MODES:
             found.append(name)
-        elif _blob_id(text.encode("utf-8"), len(entry[1])) != entry[1]:
+        elif _blob_id(data, len(entry[1])) != entry[1]:
             found.append(name)
     return found
 
@@ -402,30 +393,36 @@ def _report_commit(paths: MemoryPaths, line: str, detail: str) -> None:
     sys.stderr.write("aiml: " + line + "\n")
 
 
-def _commit_files(config: Config, paths: MemoryPaths, files: Sequence[Path], message: str,
-                  written: Optional[Mapping[Path, Optional[str]]] = None) -> None:
+def _commit_files(config: Config, paths: MemoryPaths, contents: Mapping[Path, Optional[bytes]],
+                  message: str) -> None:
     repo_root = gitrepo.find_git_root(paths.root)
     if repo_root is None:
         sys.stderr.write("aiml: not committed (memory root is not in a git repository)\n")
         return
-    names = ", ".join(_repo_name(repo_root, file) for file in files)
+    names = ", ".join(_repo_name(repo_root, file) for file in contents)
     try:
-        result = _commit_with_retries(config, paths, repo_root, files, message)
+        result = _commit_with_retries(config, paths, repo_root, contents, message)
     except gitrepo.GitError as error:
         _report_commit(paths, f"not committed (git error): {names}", str(error))
         return
-    problem = _commit_problem(result, names)
-    if problem is not None:
-        _report_commit(paths, problem, message)
-    if not written or not (result.committed or result.reason == "nothing"):
+    if not (result.committed or result.reason == "nothing"):
+        _report_commit(paths, f"not committed ({result.reason}): {names}", message)
         return
     try:
-        mismatched = _mismatched(repo_root, written, result.skipped_files)
+        mismatched = _mismatched(repo_root, contents, result.skipped_files)
     except gitrepo.GitError as error:
         _report_commit(paths, "could not check the committed content: " + names, str(error))
         return
-    if mismatched:
+    if result.reason == "partial":
+        _report_commit(paths, "not committed (partial): " + (", ".join(mismatched) or names), message)
+    elif result.reason == "index-stale":
+        _report_commit(paths, "committed, but the git index was not updated: " + names, message)
+    elif mismatched:
         _report_commit(paths, "committed content differs from what was written: " + ", ".join(mismatched), message)
+    if result.skipped_files:
+        _report_commit(paths, "not committed, secret scan matched " + ", ".join(result.skipped_files), message)
+    if result.unstaged_files:
+        _report_commit(paths, "unstaged after an interrupted commit: " + ", ".join(result.unstaged_files), message)
 
 
 def _protected_at_head(paths: MemoryPaths, key: str, path: str) -> bool:
@@ -449,6 +446,18 @@ def _protected_at_head(paths: MemoryPaths, key: str, path: str) -> bool:
     return pages.is_protected(path, meta)
 
 
+def _frontmatter_message(path: str, error: BaseException) -> str:
+    line = _FRONTMATTER_LINE.match(str(error))
+    return f"{path}: the frontmatter is not valid" + (f" (line {line.group(1)})" if line else "")
+
+
+def _page_error_message(path: str, error: Exception) -> str:
+    cause = error if isinstance(error, FrontmatterError) else error.__cause__
+    if isinstance(cause, FrontmatterError):
+        return _frontmatter_message(path, cause)
+    return str(error)
+
+
 def _submitted_page(path: str, file: Optional[str]) -> Page:
     text = _read_text(file, "page text")
     if not text.strip():
@@ -456,8 +465,7 @@ def _submitted_page(path: str, file: Optional[str]) -> Page:
     try:
         meta, body = parse_frontmatter(text)
     except FrontmatterError as error:
-        message = str(error)
-        raise _UserError(message if path in message else f"{path}: {message}") from error
+        raise _UserError(_frontmatter_message(path, error)) from error
     if not body.strip():
         raise _UserError(f"{path}: the page body is empty")
     return Page(path, meta, body)
@@ -475,9 +483,17 @@ def _page_text(paths: MemoryPaths, key: str, path: str) -> str:
         raise _UserError(f"{path}: not UTF-8") from error
 
 
-def _proposed(config: Config, paths: MemoryPaths, key: str, path: str, proposal_id: str) -> int:
-    _commit_files(config, paths, [paths.project_dir(key) / _PENDING_FOLDER / f"{proposal_id}.md"],
-                  f"pending({key}): propose {path}")
+def _pending_contents(paths: MemoryPaths, key: str, proposal_id: str, text: str) -> Dict[Path, Optional[bytes]]:
+    return {paths.project_dir(key) / _PENDING_FOLDER / f"{proposal_id}.md": text.encode("utf-8")}
+
+
+def _log_contents(paths: MemoryPaths, key: str, now: str) -> Dict[Path, Optional[bytes]]:
+    log_file = paths.project_dir(key) / f"log-{now[:7]}.md"
+    return {log_file: log_file.read_bytes()}
+
+
+def _proposed(config: Config, paths: MemoryPaths, key: str, path: str, proposal_id: str, text: str) -> int:
+    _commit_files(config, paths, _pending_contents(paths, key, proposal_id, text), f"pending({key}): propose {path}")
     sys.stdout.write(f"proposed {path} as {proposal_id}: protected page, waiting for human approval\n")
     return 2
 
@@ -491,13 +507,13 @@ def _page_write(config: Config, paths: MemoryPaths, key: str, parsed: argparse.N
     ensure_memory_root(paths)
     if protected:
         proposal = pages.propose(paths, key, path, "write", page, _PROTECTED_WRITE_REASON, None, redactor, now)
-        return _proposed(config, paths, key, path, proposal.id)
+        return _proposed(config, paths, key, path, proposal.id, proposal.text)
     outcome = pages.write_page(paths, key, page, redactor, now)
     if outcome.status == "proposed":
-        return _proposed(config, paths, key, path, Path(outcome.path).stem)
-    project = paths.project_dir(key)
-    _commit_files(config, paths, [project / path, project / f"log-{now[:7]}.md"], f"page({key}): write {path}",
-                  {project / path: outcome.text})
+        return _proposed(config, paths, key, path, Path(outcome.path).stem, outcome.text)
+    contents: Dict[Path, Optional[bytes]] = {paths.project_dir(key) / path: outcome.text.encode("utf-8")}
+    contents.update(_log_contents(paths, key, now))
+    _commit_files(config, paths, contents, f"page({key}): write {path}")
     sys.stdout.write(f"written {path}\n")
     return 0
 
@@ -508,13 +524,13 @@ def _page_delete(config: Config, paths: MemoryPaths, key: str, parsed: argparse.
     now = utc_now()
     if _protected_at_head(paths, key, path):
         proposal = pages.propose(paths, key, path, "delete", None, _PROTECTED_DELETE_REASON, None, redactor, now)
-        return _proposed(config, paths, key, path, proposal.id)
+        return _proposed(config, paths, key, path, proposal.id, proposal.text)
     outcome = pages.delete_page(paths, key, path, redactor, now)
     if outcome.status == "proposed":
-        return _proposed(config, paths, key, path, Path(outcome.path).stem)
-    project = paths.project_dir(key)
-    _commit_files(config, paths, [project / path, project / f"log-{now[:7]}.md"], f"page({key}): delete {path}",
-                  {project / path: None})
+        return _proposed(config, paths, key, path, Path(outcome.path).stem, outcome.text)
+    contents: Dict[Path, Optional[bytes]] = {paths.project_dir(key) / path: None}
+    contents.update(_log_contents(paths, key, now))
+    _commit_files(config, paths, contents, f"page({key}): delete {path}")
     sys.stdout.write(f"deleted {path}\n")
     return 0
 
@@ -526,13 +542,20 @@ def _page_propose(config: Config, paths: MemoryPaths, key: str, parsed: argparse
     ensure_memory_root(paths)
     proposal = pages.propose(paths, key, path, "delete" if parsed.delete else "write", page, parsed.reason,
                              parsed.session, redactor, utc_now())
-    _commit_files(config, paths, [paths.project_dir(key) / _PENDING_FOLDER / f"{proposal.id}.md"],
+    _commit_files(config, paths, _pending_contents(paths, key, proposal.id, proposal.text),
                   f"pending({key}): propose {path}")
     sys.stdout.write(f"proposed {path} as {proposal.id}\n")
     return 0
 
 
 def _run_page(config: Config, parsed: argparse.Namespace) -> int:
+    try:
+        return _run_page_action(config, parsed)
+    except (PageError, FrontmatterError) as error:
+        raise _UserError(_page_error_message(parsed.path, error)) from error
+
+
+def _run_page_action(config: Config, parsed: argparse.Namespace) -> int:
     key = _project_key(parsed.project)
     if parsed.action != "read":
         from_file = getattr(parsed, "file", None) is not None
