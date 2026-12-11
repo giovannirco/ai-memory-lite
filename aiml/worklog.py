@@ -12,7 +12,8 @@ from pathlib import Path, PurePath
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
-from aiml import gitrepo
+from aiml import gitrepo, pages
+from aiml.brief import IGNORABLE_CODE_POINTS, escape_untrusted
 from aiml.capture import list_project_keys, list_session_ids, read_events
 from aiml.config import Config
 from aiml.event import SESSION_ID_PATTERN, Event, EventKind, event_to_json, parse_ts
@@ -33,6 +34,7 @@ _TASK_SLUG_MAX_LENGTH = 60
 _TASK_BODY_MAX_BYTES = 65536
 _CONTEXT_MAX_EVENTS = 150
 _CONTEXT_TOOL_TEXT_MAX_CHARS = 300
+_AGENT_DROPPED_CATEGORIES = pages.HIDDEN_CATEGORIES + ("Cs",)
 
 
 class WorklogError(Exception):
@@ -137,7 +139,8 @@ def task_context(paths: MemoryPaths, config: Config, project_key: str, session_i
     state_file = paths.session_state_file(session_id)
     state = read_json(state_file, {})
     seen = _seen_count(state.get("worklog_events_seen"), len(events))
-    since = [json.loads(event_to_json(_bounded(event))) for event in events[seen:][-_CONTEXT_MAX_EVENTS:]]
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    since = [json.loads(event_to_json(_bounded(event, redactor))) for event in events[seen:][-_CONTEXT_MAX_EVENTS:]]
     task_path: Optional[str] = None
     task_text = ""
     link = state.get("worklog_task")
@@ -281,10 +284,17 @@ def _seen_count(value: Any, total: int) -> int:
     return value
 
 
-def _bounded(event: Event) -> Event:
+def _agent_text(text: str, redactor: Redactor) -> str:
+    printable = "".join(character for character in text if character in pages.ALLOWED_CONTROLS or (
+        ord(character) not in IGNORABLE_CODE_POINTS
+        and unicodedata.category(character) not in _AGENT_DROPPED_CATEGORIES))
+    return redactor.scrub(escape_untrusted(printable))
+
+
+def _bounded(event: Event, redactor: Redactor) -> Event:
     if event.kind is not EventKind.TOOL_RESULT or event.text is None:
         return event
-    return dataclasses.replace(event, text=event.text[:_CONTEXT_TOOL_TEXT_MAX_CHARS])
+    return dataclasses.replace(event, text=_agent_text(event.text, redactor)[:_CONTEXT_TOOL_TEXT_MAX_CHARS])
 
 
 def _choose_task_file(worklog_root: Path, folder: Path, day_link: str, state: Dict[str, Any], project_key: str,

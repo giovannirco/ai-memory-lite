@@ -110,6 +110,17 @@ class WorklogCommandTests(unittest.TestCase):
         self.assertNotIn("sk-abcdefghijklmnopqrstu", out)
         self.assertEqual(parse_context(out)["events_since"][-1]["text"], "token [REDACTED:api_key]")
 
+    def test_context_redacts_a_tool_result_before_cutting_it(self) -> None:
+        add_events(self.paths, "api", [
+            make_event(EventKind.TOOL_RESULT, "2026-03-10T14:20:00Z", tool="Bash", tool_ok=True,
+                       text="x" * 280 + " Bearer abcdefgh\ufe0fijklmnopqrstuvwxyz0123456789"),
+        ])
+        code, out, _ = self.run_cli("worklog", "context", "--project", "api", "--session", "s1")
+        self.assertEqual(code, 0)
+        last = parse_context(out)["events_since"][-1]["text"]
+        self.assertNotIn("abcdefgh", last)
+        self.assertEqual(last, "x" * 280 + " [REDACTED:bearer_token]"[:20])
+
     def test_context_for_unknown_session_exits_1(self) -> None:
         code, out, err = self.run_cli("worklog", "context", "--project", "api", "--session", "nope")
         self.assertEqual((code, out), (1, ""))
