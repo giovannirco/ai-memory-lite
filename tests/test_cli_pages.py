@@ -10,6 +10,8 @@ from unittest import mock
 from aiml import cli, gitrepo
 from aiml.brief import wrap_untrusted
 from aiml.gitrepo import CommitResult, GitError
+from aiml.redact import Redactor
+from tests import support
 from tests.memory_fixture import MemoryFixture
 
 RULE_TEXT = "---\ntitle: Always UTC\n---\n\nUse UTC.\n"
@@ -321,6 +323,36 @@ class CommitFilesTests(unittest.TestCase):
         self.assertEqual(err, "aiml: committed content differs from what was written: projects/shop-api/notes/x.md\n")
         self.assertIn("projects/shop-api/notes/x.md", self.errors())
 
+    def test_a_page_recreated_before_the_delete_commit_is_reported(self) -> None:
+        self.write_note()
+        page = self.fx.project_dir() / "notes" / "x.md"
+
+        def recreate(*args: Any, **kwargs: Any) -> CommitResult:
+            page.write_text(NOTE_TEXT, encoding="utf-8")
+            return REAL_COMMIT_PATHS(*args, **kwargs)
+
+        with mock.patch("aiml.cli.gitrepo.commit_paths", side_effect=recreate):
+            code, out, err = run_main("page", "delete", "notes/x.md")
+        self.assertEqual((code, out), (0, "deleted notes/x.md\n"))
+        self.assertEqual(err, "aiml: committed content differs from what was written: projects/shop-api/notes/x.md\n")
+        self.assertIn("projects/shop-api/notes/x.md", self.errors())
+
+    def test_a_partial_commit_still_checks_the_committed_content(self) -> None:
+        page = self.fx.project_dir() / "notes" / "x.md"
+
+        def tamper_partial(*args: Any, **kwargs: Any) -> CommitResult:
+            page.write_text("---\ntitle: X\n---\n\nswapped\n", encoding="utf-8")
+            REAL_COMMIT_PATHS(*args, **kwargs)
+            return CommitResult(True, "partial")
+
+        with mock.patch("aiml.cli.gitrepo.commit_paths", side_effect=tamper_partial):
+            code, _, err = self.write_note()
+        self.assertEqual(code, 0)
+        self.assertEqual(err.splitlines(), [
+            f"aiml: not committed (partial): projects/shop-api/notes/x.md, projects/shop-api/log-{self.log_month()}.md",
+            "aiml: committed content differs from what was written: projects/shop-api/notes/x.md",
+        ])
+
     def test_unchanged_content_is_not_reported(self) -> None:
         self.write_note()
         code, out, err = self.write_note()
@@ -329,6 +361,36 @@ class CommitFilesTests(unittest.TestCase):
 
     def log_month(self) -> str:
         return sorted(self.fx.project_dir().glob("log-*.md"))[0].name[len("log-"):-len(".md")]
+
+
+class NestedMemoryRootTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.home = support.isolate_environment(self)
+        self.repo = support.make_git_repo(self.home / "outer")
+        self.paths = support.make_memory_root(self.repo / "memory", git=False)
+        self.config = support.make_config(self.paths.root, capture_roots=(self.home / "work",))
+        support.write_config_file(self.home / "config.json", self.config)
+        work = self.home / "work" / "shop-api"
+        work.mkdir(parents=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(str(work))
+        self.project = self.paths.project_dir("shop-api")
+
+    def test_a_removed_pinned_page_is_protected_and_writes_are_checked(self) -> None:
+        target = self.project / "decisions" / "core.md"
+        target.parent.mkdir(parents=True)
+        target.write_text(PINNED_TEXT, encoding="utf-8")
+        result = REAL_COMMIT_PATHS(self.repo, [target], "test: seed", self.paths.commit_lock(), Redactor(),
+                                   timeout=10.0)
+        self.assertTrue(result.committed)
+        target.unlink()
+        code, out, _ = run_main("page", "write", "decisions/core.md", stdin=NOTE_TEXT)
+        self.assertEqual(code, 2)
+        self.assertTrue(out.startswith("proposed decisions/core.md as decisions--core: protected page"))
+        self.assertEqual(support.git_log(self.repo)[0], "pending(shop-api): propose decisions/core.md")
+        code, out, err = run_main("page", "write", "notes/x.md", stdin=NOTE_TEXT)
+        self.assertEqual((code, out, err), (0, "written notes/x.md\n", ""))
+        self.assertEqual(support.git_log(self.repo)[0], "page(shop-api): write notes/x.md")
 
 
 class NoRepositoryTests(unittest.TestCase):

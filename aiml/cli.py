@@ -380,12 +380,17 @@ def _commit_problem(result: gitrepo.CommitResult, names: str) -> Optional[str]:
     return None
 
 
-def _mismatched(repo_root: Path, written: Mapping[Path, str]) -> List[str]:
+def _mismatched(repo_root: Path, written: Mapping[Path, Optional[str]], skipped: Sequence[str]) -> List[str]:
     found: List[str] = []
     for file, text in written.items():
         name = _repo_name(repo_root, file)
+        if name in skipped:
+            continue
         entry = gitrepo.committed_blobs(repo_root, name, COMMIT_TIMEOUT_SECONDS).get(name)
-        if entry is None or entry[0] not in _REGULAR_FILE_MODES:
+        if text is None:
+            if entry is not None:
+                found.append(name)
+        elif entry is None or entry[0] not in _REGULAR_FILE_MODES:
             found.append(name)
         elif _blob_id(text.encode("utf-8"), len(entry[1])) != entry[1]:
             found.append(name)
@@ -398,7 +403,7 @@ def _report_commit(paths: MemoryPaths, line: str, detail: str) -> None:
 
 
 def _commit_files(config: Config, paths: MemoryPaths, files: Sequence[Path], message: str,
-                  written: Optional[Mapping[Path, str]] = None) -> None:
+                  written: Optional[Mapping[Path, Optional[str]]] = None) -> None:
     repo_root = gitrepo.find_git_root(paths.root)
     if repo_root is None:
         sys.stderr.write("aiml: not committed (memory root is not in a git repository)\n")
@@ -412,11 +417,10 @@ def _commit_files(config: Config, paths: MemoryPaths, files: Sequence[Path], mes
     problem = _commit_problem(result, names)
     if problem is not None:
         _report_commit(paths, problem, message)
-        return
-    if not written:
+    if not written or not (result.committed or result.reason == "nothing"):
         return
     try:
-        mismatched = _mismatched(repo_root, written)
+        mismatched = _mismatched(repo_root, written, result.skipped_files)
     except gitrepo.GitError as error:
         _report_commit(paths, "could not check the committed content: " + names, str(error))
         return
@@ -509,7 +513,8 @@ def _page_delete(config: Config, paths: MemoryPaths, key: str, parsed: argparse.
     if outcome.status == "proposed":
         return _proposed(config, paths, key, path, Path(outcome.path).stem)
     project = paths.project_dir(key)
-    _commit_files(config, paths, [project / path, project / f"log-{now[:7]}.md"], f"page({key}): delete {path}")
+    _commit_files(config, paths, [project / path, project / f"log-{now[:7]}.md"], f"page({key}): delete {path}",
+                  {project / path: None})
     sys.stdout.write(f"deleted {path}\n")
     return 0
 
