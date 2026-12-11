@@ -939,6 +939,25 @@ class CommittedContentTests(unittest.TestCase):
         case_insensitive = (self.fx.project_dir() / "_rules").exists()
         self.assertEqual(self._count(), 2 if case_insensitive else 0)
 
+    def test_a_case_variant_replacing_a_committed_rule_is_counted_once(self) -> None:
+        committed = self.fx.put("_rules/use-utc.md", page_text("Use UTC"))
+        self.fx.commit("_rules/use-utc.md")
+        if not (self.fx.project_dir() / "_rules" / "USE-UTC.md").exists():
+            self.skipTest("needs a case-insensitive file system")
+        os.rename(str(committed), str(committed.parent / "USE-UTC.md"))
+        (committed.parent / "USE-UTC.md").write_text(page_text("Replaced"), encoding="utf-8")
+        self.assertEqual(self._brief(), [])
+        self.assertEqual(self._count(), 1)
+
+    def test_a_case_variant_with_the_committed_bytes_is_counted_once(self) -> None:
+        committed = self.fx.put("_rules/use-utc.md", page_text("Use UTC"))
+        self.fx.commit("_rules/use-utc.md")
+        if not (self.fx.project_dir() / "_rules" / "USE-UTC.md").exists():
+            self.skipTest("needs a case-insensitive file system")
+        os.rename(str(committed), str(committed.parent / "USE-UTC.md"))
+        self.assertEqual(self._brief(), [])
+        self.assertEqual(self._count(), 1)
+
     def test_ignored_and_excluded_files_are_not_injected(self) -> None:
         with (self.fx.root / ".gitignore").open("a", encoding="utf-8") as handle:
             handle.write("projects/shop-api/_rules/ignored.md\n")

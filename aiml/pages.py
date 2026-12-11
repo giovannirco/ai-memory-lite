@@ -497,8 +497,13 @@ def count_unapproved(paths: MemoryPaths, project_key: str,
             page = _parsed_bytes(path, data) if data is not None else None
             if page is not None and page.pinned() and not _matches_head(path, data, committed):
                 unapproved.add(path)
+    listed = {folder: set(_folder_names(project, folder)) for folder in PROTECTED_FOLDERS}
+    counted = {path.casefold() for path in unapproved}
     for path in committed:
         if _top_folder(path) in PROTECTED_FOLDERS and "/" in path and path not in unapproved:
+            folder, name = path.split("/", 1)
+            if name not in listed[folder] and path.casefold() in counted:
+                continue
             if not _matches_head(path, _read_listed(project, path), committed):
                 unapproved.add(path)
     return len(unapproved)
