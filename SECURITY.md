@@ -33,7 +33,7 @@ distillation) will add rows to each section below.
 | Its own files under the memory root | Every hook call and every command | Raw events, session state, handoffs, health state, the error log. |
 | Pages and proposals under `projects/<key>/` (`_rules/`, `_slots/`, `decisions/`, `gotchas/`, `procedures/`, `concepts/`, `notes/`, `sessions/`, `_pending/`) | Session start and after a compaction (the brief), and the `page`, `pending`, `search` and `recent` commands | Pages to inject, show, search or change. A page folder, `_pending/` folder, project folder or page file that is a symbolic link is skipped by readers and refused by writers; a file that cannot be read or parsed is skipped by the brief, search and the lists. |
 | The memory repository's `HEAD` tree, through `git ls-tree` and `git cat-file` | Session start and after a compaction, `recent`, `page write` and `page delete`, and after each commit made by the `page` and `pending` commands | Which pages are committed and with which content, and whether a commit recorded the bytes written (section 4). |
-| Raw event files `local/raw/<key>/*.jsonl` | `aiml search` only | Full-text search over captured events. Files are read newest first (by modification time, then name) until 16 MiB have been read; the file that crosses that budget is still read whole. A raw file or folder that is a symbolic link is skipped. |
+| Raw event files `local/raw/<key>/*.jsonl` | `aiml search` (besides the hook reads above) | Full-text search over captured events. Search reads files newest first (by modification time, then name) until 16 MiB have been read; the file that crosses that budget is still read whole. A raw file or folder that is a symbolic link is skipped. |
 | Claude Code's built-in memory: `*.md` files under `~/.claude/projects/<encoded repository path>/memory/`, or under `native_memory_dir` from the config | `aiml search` only, and only when the project searched is the project of the current folder | Search. Only regular files of at most 262,144 bytes are read, none reached through a symbolic link. A file matches through its text and its path relative to that folder, not through its absolute path. Nothing there is ever written. |
 | `~/.claude/settings.json`, `~/.claude/ai-memory-lite/install.json` (manifest), `~/.claude/ai-memory-lite/settings.backup.json` and any file the installer would overwrite or delete | `install` and `uninstall` only | To plan the change and to check that nothing changed between planning and applying. |
 | The names and modification times of `~/.claude/projects/<folder>/*.jsonl`, only for folders whose name matches a capture root | Session start (for the coverage health line) and `aiml status` | To count recent Claude Code sessions in captured folders that left no captured events. The contents of these transcript files are never opened. |
@@ -56,7 +56,7 @@ The memory root (`memory_root` in the config) has this layout:
 | `projects/<key>/_meta.md` | Project title, how the project was identified, creation time | Committed |
 | `projects/<key>/sessions/<date>-<id8>.md` | Rule-based session page: frontmatter (title, session id, agent, start, last activity, end) and sections for prompts, files touched, tool counts and the last reply | Committed |
 | `projects/<key>/handoffs/open/*.md`, `projects/<key>/handoffs/claimed/*.md` | Handoff notes, open and already delivered | Committed |
-| `projects/<key>/decisions/`, `gotchas/`, `procedures/`, `concepts/`, `notes/` (`<slug>.md`) | Pages written by `page write`, or by `pending approve` when the page is pinned | Committed |
+| `projects/<key>/decisions/`, `gotchas/`, `procedures/`, `concepts/`, `notes/` (`<slug>.md`) | Pages written by `page write`, or by `pending approve` for an approved proposal (pinned pages, and any page proposed with `page propose`) | Committed |
 | `projects/<key>/_rules/<slug>.md`, `projects/<key>/_slots/<slug>.md` | Rules and slots, written only by `pending approve` | Committed |
 | `projects/<key>/_pending/<id>.md` | Proposals waiting for approval | Committed |
 | `projects/<key>/log-YYYY-MM.md` | One line per page written, deleted or approved: time, action and title (redacted, on one line) | Committed |
@@ -211,7 +211,7 @@ month's log file; a protected write or delete and `page propose` the one pending
 each approved target, each removed pending file and the log file; `pending reject` each removed pending
 file.
 
-When `git_sign_commits` is `true`, `git commit` starts the signing program configured in git.
+When `git_sign_commits` is `true`, `git commit` and `git commit-tree -S` start the signing program configured in git.
 
 ## 5. What it never does
 
@@ -271,10 +271,12 @@ starts with `reload context`. Nothing is injected on any other event.
 - `page write`, `page delete` and `page propose` with `--file`, or with a `--project` that is not the
   project of the current folder, refuse to run unless standard input is a terminal; they exit 2 with
   `aiml: page --file and other projects need a terminal` and read nothing. `page read`, `search`,
-  `recent` and `pending list` and `show` are not gated.
+  `recent` and `pending list` and `show` are not gated, for any project (section 9).
 - The commands print stored text only inside the same markers: `handoff list` and `claim`, `page read`,
   `pending list` and `show` and the blocks `pending approve` and `reject` show, `search` (also with
-  `--json`) and `recent`. Only the fixed results `[]`, `no results` and `no pages` are printed bare.
+  `--json`) and `recent`. Outside the markers the commands print only fixed text with validated paths, ids and numbers filled in
+  (for example `[]`, `no results`, `no pages`, `written <path>`, `proposed <path> as <id>: ...`,
+  `approved <n>`, the `<id>: +N -M lines` counts and the `y/N` question).
   `search`, `recent` and the `pending` commands first strip control and invisible characters from every
   stored field (C0 controls other than tab and newline, C1 controls, DEL, ESC, the Unicode categories
   `Cf`, `Co`, `Cn`, `Zl` and `Zp`, and default-ignorable code points); `search` caps each snippet at 400
@@ -481,11 +483,17 @@ up in that project's recent titles and in search, and it can delete such a page 
 It can also create proposals for protected pages; they reach a session only after a person approves them
 at a terminal. The text is redacted, and hidden characters are refused in proposals only.
 
+**Reads cross projects without a prompt.** `page read`, `search`, `recent`, `pending list` and
+`pending show` accept any project's `--project` without a terminal, so the agent can read every
+project's pages, proposals and raw session text in the memory root (always inside the markers). Only
+Claude Code's built-in memory is limited to the project of the current folder.
+
 **A pseudo-terminal defeats the terminal check.** An agent can run `install --yes`, `uninstall --yes`,
 a `handoff` or `page` command with `--file` or another project, or `pending approve` and
 `pending reject`, inside a wrapper that provides a terminal on standard input and standard output, such
 as `script`. That command line is not covered by the allow rule, so Claude Code asks for permission
-before it runs; for `pending approve`, a person also has to see the prompt for what it is.
+before it runs. That permission prompt is the only human step: the wrapper can answer the approve
+question itself.
 
 **Standard input redirection sidesteps the `--file` gate.** `aiml handoff create < some-file` and
 `aiml page write notes/x.md < some-file` read a file through standard input, which needs no terminal; the
