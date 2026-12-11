@@ -6,7 +6,7 @@ import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 DIR_MODE = 0o700
 FILE_MODE = 0o600
@@ -177,17 +177,25 @@ def write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
 
 
 def update_json(path: Path, changes: Dict[str, Any]) -> Dict[str, Any]:
+    return modify_json(path, lambda data: _merge(data, changes))
+
+
+def _merge(data: Dict[str, Any], changes: Dict[str, Any]) -> Dict[str, Any]:
+    for key, value in changes.items():
+        if value is None:
+            data.pop(key, None)
+            continue
+        data[key] = value
+    return data
+
+
+def modify_json(path: Path, change: Callable[[Dict[str, Any]], Dict[str, Any]]) -> Dict[str, Any]:
     ensure_dir(path.parent)
     lock_path = confine(path.parent, path.parent / f"{path.name}.lock")
     fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, FILE_MODE)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        data = read_json(path, {})
-        for key, value in changes.items():
-            if value is None:
-                data.pop(key, None)
-                continue
-            data[key] = value
+        data = change(read_json(path, {}))
         write_json_atomic(path, data)
         return data
     finally:

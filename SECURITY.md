@@ -50,9 +50,9 @@ The memory root (`memory_root` in the config) has this layout:
 | `projects/<key>/sessions/<date>-<id8>.md` | Rule-based session page: frontmatter (title, session id, agent, start, last activity, end) and sections for prompts, files touched, tool counts and the last reply | Committed |
 | `projects/<key>/handoffs/open/*.md`, `projects/<key>/handoffs/claimed/*.md` | Handoff notes, open and already delivered | Committed |
 | `local/raw/<key>/<session-id>.jsonl` | One redacted JSON line per event | Ignored (`local/`), never committed |
-| `local/state/sessions/<session-id>.json` and `.json.lock` | Per-session state: project key, repository root, commit times | Ignored |
+| `local/state/sessions/<session-id>.json` and `.json.lock` | Per-session state: project key, repository root, last commit time, whether the brief was shown | Ignored |
 | `local/state/errors.log` | One line per error: UTC time, where, error type, message capped at 300 characters and redacted with the built-in patterns only (the config's `redact_extra_patterns` and `redact_allowlist` are not applied here) | Ignored |
-| `local/state/health.json` and `.json.lock`, `skipped-sessions.txt` | Errors already shown, coverage baseline, sessions excluded by a marker | Ignored |
+| `local/state/health.json` and `.json.lock`, `skipped-sessions.txt` | Errors already shown, coverage baseline, capture commits missed in a row, sessions excluded by a marker | Ignored |
 | `local/state/commit.lock`, `commit-pending.json` | Commit lock; record of a git write left running after a timeout | Ignored |
 
 The tool creates files with mode 0600 and directories with mode 0700. Directories that already exist,
@@ -114,6 +114,9 @@ with an argument list and no shell, standard input from `/dev/null`, and:
   `GIT_CONFIG_VALUE_*` removed;
 - a time budget. A hook has 2 seconds in total; a commit gets what is left minus a 0.7 second margin and
   is skipped when less than 0.6 seconds would remain. Commands from the command line get 1.5 seconds.
+  Commits that time out or are skipped this way are counted per memory root, across sessions, in
+  `local/state/health.json`; the third in a row logs one error, and a commit, or a commit with nothing
+  to do, resets the count.
 
 The git subcommands it runs are:
 

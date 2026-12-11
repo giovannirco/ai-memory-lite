@@ -23,7 +23,7 @@ from aiml.storage import MemoryPaths, confine, ensure_dir, ensure_memory_root, r
 RECAP_MAX_CHARS = 8000
 COMMIT_STOP_MARGIN_SECONDS = 0.7
 COMMIT_MIN_SECONDS = 0.6
-COMMIT_TIMEOUTS_REPORTED_AT = 3
+COMMIT_MISSES_REPORTED_AT = 3
 
 _RELOAD_CONTEXT = re.compile(r"^\s*reload context(?!\w)", re.IGNORECASE)
 
@@ -96,6 +96,7 @@ def _commit_capture(event: Event, key: str, state_file: Path, config: Config, pa
     redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
     remaining = deadline - time.monotonic()
     if remaining - COMMIT_STOP_MARGIN_SECONDS < COMMIT_MIN_SECONDS:
+        _count_commit_miss(paths)
         return
     try:
         result = gitrepo.commit_paths(repo_root=repo_root,
@@ -116,27 +117,21 @@ def _commit_capture(event: Event, key: str, state_file: Path, config: Config, pa
                                                        + ", ".join(result.unstaged_files)))
 
 
-def _timeout_count(state: Dict[str, Any]) -> int:
-    value = state.get("commit_timeouts", 0)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return 0
-    return value
+def _count_commit_miss(paths: MemoryPaths) -> None:
+    if health.record_commit_miss(paths) == COMMIT_MISSES_REPORTED_AT:
+        health.log_error(paths, "commit", RuntimeError("the capture commit has not run %d times in a row"
+                                                       % COMMIT_MISSES_REPORTED_AT))
 
 
 def _record_commit_result(event: Event, result: gitrepo.CommitResult, state_file: Path, paths: MemoryPaths) -> None:
     if result.reason == "timeout":
-        count = _timeout_count(read_json(state_file, {})) + 1
-        update_json(state_file, {"commit_timeouts": count})
-        if count == COMMIT_TIMEOUTS_REPORTED_AT:
-            health.log_error(paths, "commit", RuntimeError("the capture commit timed out %d times in a row"
-                                                           % COMMIT_TIMEOUTS_REPORTED_AT))
+        _count_commit_miss(paths)
         return
     if result.reason not in ("committed", "partial", "nothing"):
         return
-    changes: Dict[str, Any] = {"commit_timeouts": 0}
+    health.reset_commit_misses(paths)
     if event.kind is not EventKind.SESSION_START and result.reason != "partial":
-        changes["last_commit_ts"] = event.ts
-    update_json(state_file, changes)
+        update_json(state_file, {"last_commit_ts": event.ts})
 
 
 def _excluded_by_marker(cwd: Path) -> bool:

@@ -10,8 +10,8 @@ from aiml import capture, gitrepo
 from aiml.config import Config
 from aiml.event import parse_ts, utc_now
 from aiml.redact import Redactor
-from aiml.storage import (ConfinementError, MemoryPaths, append_bytes, append_line, ensure_dir, read_json, update_json,
-                          write_json_atomic)
+from aiml.storage import (ConfinementError, MemoryPaths, append_bytes, append_line, ensure_dir, modify_json, read_json,
+                          update_json, write_json_atomic)
 
 COVERAGE_WINDOW_DAYS = 7
 COVERAGE_SETTLE_MINUTES = 10
@@ -28,6 +28,7 @@ _OPEN_FOLDER_LINE = "ai-memory-lite: the memory folder can be read by other user
 _OPEN_GIT_FOLDER_LINE = ("ai-memory-lite: the git folder of the memory repository can be read by other users. "
                          "Run chmod 700 on it.")
 _GROUP_AND_OTHER_BITS = 0o077
+_COMMIT_MISSES = "commit_misses"
 
 
 class HealthStateError(ValueError):
@@ -102,6 +103,28 @@ def mark_errors_seen(paths: MemoryPaths) -> None:
         _replace_damaged_state(paths, {"errors_seen": _error_line_count(paths)})
     except (OSError, ValueError):
         return
+
+
+def _miss_count(data: Dict[str, Any]) -> int:
+    value = data.get(_COMMIT_MISSES, 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _add_miss(data: Dict[str, Any]) -> Dict[str, Any]:
+    data[_COMMIT_MISSES] = _miss_count(data) + 1
+    return data
+
+
+def record_commit_miss(paths: MemoryPaths) -> int:
+    ensure_dir(paths.state_dir())
+    return _miss_count(modify_json(paths.health_file(), _add_miss))
+
+
+def reset_commit_misses(paths: MemoryPaths) -> None:
+    ensure_dir(paths.state_dir())
+    update_json(paths.health_file(), {_COMMIT_MISSES: 0})
 
 
 def _skipped_lines(paths: MemoryPaths) -> List[bytes]:

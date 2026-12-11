@@ -211,6 +211,9 @@ class FinishEventTests(MemoryCase):
         self.assertEqual(git_staged(self.root), [])
         self.assertEqual(self.state()["last_commit_ts"], "2026-12-10T14:03:00Z")
 
+    def misses(self) -> Any:
+        return json.loads(self.paths.health_file().read_text(encoding="utf-8")).get("commit_misses")
+
     def test_three_timeouts_in_a_row_log_one_error_and_a_commit_resets_the_count(self) -> None:
         timeout = CommitResult(committed=False, reason="timeout")
         done = CommitResult(committed=True, reason="committed")
@@ -223,11 +226,31 @@ class FinishEventTests(MemoryCase):
             self.assertEqual(health.read_new_errors(self.paths), 1)
             self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:05:00Z", text="d")
         self.assertEqual(health.read_new_errors(self.paths), 1)
-        self.assertEqual(self.state()["commit_timeouts"], 4)
-        self.assertIn("timed out 3 times in a row", self.paths.errors_log().read_text(encoding="utf-8"))
+        self.assertEqual(self.misses(), 4)
+        self.assertNotIn("commit_timeouts", self.state())
+        self.assertIn("the capture commit has not run 3 times in a row",
+                      self.paths.errors_log().read_text(encoding="utf-8"))
         with mock.patch("aiml.hooks.gitrepo.commit_paths", return_value=done):
             self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:06:00Z", text="e")
-        self.assertEqual(self.state()["commit_timeouts"], 0)
+        self.assertEqual(self.misses(), 0)
+
+    def test_skips_and_timeouts_of_different_sessions_add_up_and_nothing_resets(self) -> None:
+        timeout = CommitResult(committed=False, reason="timeout")
+        nothing = CommitResult(committed=False, reason="nothing")
+        with mock.patch("aiml.hooks.gitrepo.commit_paths", return_value=timeout):
+            self.run_event(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="one")
+            self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="a")
+        self.run_event(EventKind.USER_PROMPT, "2026-12-10T14:03:00Z", session_id="sess-0002", text="two")
+        self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:04:00Z", session_id="sess-0002", budget=1.0,
+                       text="b")
+        self.assertEqual((self.misses(), health.read_new_errors(self.paths)), (2, 0))
+        self.run_event(EventKind.SESSION_END, "2026-12-10T14:05:00Z", budget=0.5, source="logout")
+        self.assertEqual((self.misses(), health.read_new_errors(self.paths)), (3, 1))
+        self.assertIn("the capture commit has not run 3 times in a row",
+                      self.paths.errors_log().read_text(encoding="utf-8"))
+        with mock.patch("aiml.hooks.gitrepo.commit_paths", return_value=nothing):
+            self.run_event(EventKind.SESSION_END, "2026-12-10T14:06:00Z", session_id="sess-0002", source="logout")
+        self.assertEqual(self.misses(), 0)
 
     def test_a_partial_commit_keeps_the_next_stop_due(self) -> None:
         partial = CommitResult(committed=True, reason="partial")
@@ -245,13 +268,13 @@ class FinishEventTests(MemoryCase):
         self.assertEqual(git_commit_count(self.root), 1)
         self.assertEqual(self.state()["last_commit_ts"], "2026-12-10T14:02:00Z")
 
-    def test_a_malformed_timeout_count_is_treated_as_zero(self) -> None:
+    def test_a_malformed_miss_count_is_treated_as_zero(self) -> None:
         timeout = CommitResult(committed=False, reason="timeout")
         self.run_event(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="one")
-        update_json(self.paths.session_state_file(SID), {"commit_timeouts": "many"})
+        update_json(self.paths.health_file(), {"commit_misses": "many"})
         with mock.patch("aiml.hooks.gitrepo.commit_paths", return_value=timeout):
             self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:02:00Z", text="a")
-        self.assertEqual(self.state()["commit_timeouts"], 1)
+        self.assertEqual(self.misses(), 1)
 
     def test_files_unstaged_after_a_write_left_running_are_logged_once(self) -> None:
         done = CommitResult(committed=True, reason="committed", unstaged_files=("projects/api/sessions/x.md",))
