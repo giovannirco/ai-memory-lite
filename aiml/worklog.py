@@ -12,6 +12,7 @@ from pathlib import Path, PurePath
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
+from aiml import gitrepo
 from aiml.capture import list_project_keys, list_session_ids, read_events
 from aiml.config import Config
 from aiml.event import SESSION_ID_PATTERN, Event, EventKind, event_to_json, parse_ts
@@ -195,6 +196,13 @@ def stop_check(state: Dict[str, Any], events: Sequence[Event], config: Config, n
         f'Run the memory-worklog skill now in the background with arguments "--project {project_key} '
         f'--session {session_id}", then continue or finish as you were.'
     )
+
+
+def worklog_commit_lock(paths: MemoryPaths, config: Config) -> Path:
+    root = config.worklog_root
+    if root is not None and gitrepo.find_git_root(root) == gitrepo.find_git_root(paths.root):
+        return paths.commit_lock()
+    return confine(paths.root, paths.state_dir() / "worklog" / "commit.lock")
 
 
 def _last_block(value: Any) -> Optional[datetime]:

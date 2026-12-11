@@ -10,10 +10,11 @@ import stat
 import sys
 import time
 import unicodedata
+from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from aiml import gitrepo, health, pages
+from aiml import gitrepo, health, pages, worklog
 from aiml.adapters.base import ForeignHooksError, InstallChange, InstallError, apply_changes, get_adapter
 from aiml.adapters.claude_code import is_memory_hook_command
 from aiml.brief import IGNORABLE_CODE_POINTS, escape_untrusted, wrap_untrusted
@@ -27,6 +28,7 @@ from aiml.pages import Page, PageError
 from aiml.redact import Redactor
 from aiml.search.engine import SearchHit, search
 from aiml.storage import ConfinementError, MemoryPaths, ensure_memory_root
+from aiml.worklog import WorklogError
 
 HOOK_DEADLINE_SECONDS = 2.0
 _EMPTY_RESULT = "{}"
@@ -39,6 +41,8 @@ _LOCAL_SETTINGS_NAME = "settings.local.json"
 _TEXT_MAX_BYTES = 65536
 _HANDOFF_SUFFIX = ".md"
 _PAGE_NEEDS_TERMINAL = "page --file and other projects need a terminal"
+_WORKLOG_NEEDS_TERMINAL = "worklog --file needs a terminal"
+_WORKLOG_NOT_CONFIGURED = "work log is not configured (set worklog_root)"
 _FRONTMATTER_LINE = re.compile(r"^line (\d+):")
 COMMIT_TIMEOUT_SECONDS = 10.0
 LOCK_RETRY_SECONDS = 5.0
@@ -896,6 +900,106 @@ def _run_recent(config: Config, parsed: argparse.Namespace) -> int:
     return 0
 
 
+def _report_worklog_commit(paths: MemoryPaths, line: str, detail: str) -> None:
+    health.log_error(paths, "cli:worklog", RuntimeError(line + ": " + detail))
+    sys.stderr.write("aiml: " + line + "\n")
+
+
+def _commit_worklog_files(config: Config, paths: MemoryPaths, files: Sequence[Path], message: str) -> None:
+    repo_root = gitrepo.find_git_root(config.worklog_root) if config.worklog_root is not None else None
+    if repo_root is None:
+        return
+    names = ", ".join(_repo_name(repo_root, file) for file in files)
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    deadline = time.monotonic() + LOCK_RETRY_SECONDS
+    try:
+        lock_file = worklog.worklog_commit_lock(paths, config)
+        while True:
+            result = gitrepo.commit_paths(repo_root=repo_root, pathspecs=list(files), message=message,
+                                          lock_file=lock_file, redactor=redactor, sign=config.git_sign_commits,
+                                          timeout=COMMIT_TIMEOUT_SECONDS)
+            if result.reason != "locked" or time.monotonic() >= deadline:
+                break
+            time.sleep(LOCK_RETRY_INTERVAL_SECONDS)
+    except (gitrepo.GitError, OSError) as error:
+        _report_worklog_commit(paths, f"not committed (git error): {names}", str(error))
+        return
+    if not (result.committed or result.reason == "nothing"):
+        _report_worklog_commit(paths, f"not committed ({result.reason}): {names}", message)
+    if result.skipped_files:
+        _report_worklog_commit(paths, "not committed, secret scan matched " + ", ".join(result.skipped_files),
+                               message)
+    if result.unstaged_files:
+        _report_worklog_commit(paths, "unstaged after an interrupted commit: " + ", ".join(result.unstaged_files),
+                               message)
+
+
+def _worklog_date(value: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError as error:
+        raise _UserError(f"invalid --date {value!r}, expected YYYY-MM-DD") from error
+
+
+def _clean_context_value(value: Any) -> Any:
+    return escape_untrusted(_printable(value)) if isinstance(value, str) else value
+
+
+def _worklog_context(args: argparse.Namespace, config: Config) -> int:
+    key = _project_key(args.project)
+    session_id = _session_id(args.session)
+    paths = MemoryPaths(config.memory_root)
+    context = worklog.task_context(paths, config, key, session_id)
+    if not context:
+        raise _UserError(_WORKLOG_NOT_CONFIGURED)
+    context["task_text"] = _clean_context_value(context["task_text"])
+    context["events_since"] = [{name: _clean_context_value(value) for name, value in event.items()}
+                               for event in context["events_since"]]
+    block = json.dumps(context, indent=2, sort_keys=True, ensure_ascii=False)
+    sys.stdout.write(wrap_untrusted(block) + "\n")
+    return 0
+
+
+def _worklog_write(args: argparse.Namespace, config: Config) -> int:
+    if args.file is not None and not sys.stdin.isatty():
+        sys.stderr.write("aiml: " + _WORKLOG_NEEDS_TERMINAL + "\n")
+        return 2
+    root = config.worklog_root
+    if root is None:
+        raise _UserError(_WORKLOG_NOT_CONFIGURED)
+    key = _project_key(args.project)
+    session_id = _session_id(args.session)
+    day = _worklog_date(args.date) if args.date is not None else None
+    text = _read_text(args.file, "task text")
+    paths = MemoryPaths(config.memory_root)
+    task_path = worklog.write_task(paths, config, key, session_id, args.slug, text, utc_now(), day=day)
+    _commit_worklog_files(config, paths, [task_path], "worklog: " + task_path.stem)
+    sys.stdout.write(task_path.relative_to(root).as_posix() + "\n")
+    return 0
+
+
+def _worklog_day(args: argparse.Namespace, config: Config) -> int:
+    if config.worklog_root is None:
+        raise _UserError(_WORKLOG_NOT_CONFIGURED)
+    day = _worklog_date(args.date) if args.date is not None else worklog.local_day(utc_now(), config.timezone)
+    paths = MemoryPaths(config.memory_root)
+    path = worklog.write_day_file(paths, config, day)
+    if path is None:
+        sys.stdout.write(f"no captured sessions on {day.isoformat()}\n")
+        return 0
+    _commit_worklog_files(config, paths, [path], "worklog: " + day.isoformat())
+    sys.stdout.write(str(path) + "\n")
+    return 0
+
+
+def _run_worklog(config: Config, parsed: argparse.Namespace) -> int:
+    if parsed.action == "context":
+        return _worklog_context(parsed, config)
+    if parsed.action == "write":
+        return _worklog_write(parsed, config)
+    return _worklog_day(parsed, config)
+
+
 def _print_changes(changes: Sequence[InstallChange]) -> None:
     for change in changes:
         sys.stdout.write(change.description + "\n")
@@ -993,6 +1097,19 @@ def _build_parser() -> argparse.ArgumentParser:
     recent = commands.add_parser("recent")
     recent.add_argument("--project")
     recent.add_argument("--limit", type=int, default=10)
+    worklog_command = commands.add_parser("worklog")
+    worklog_actions = worklog_command.add_subparsers(dest="action", required=True)
+    worklog_context = worklog_actions.add_parser("context")
+    worklog_context.add_argument("--project")
+    worklog_context.add_argument("--session", required=True)
+    worklog_write = worklog_actions.add_parser("write")
+    worklog_write.add_argument("--project")
+    worklog_write.add_argument("--session", required=True)
+    worklog_write.add_argument("--slug", required=True)
+    worklog_write.add_argument("--file")
+    worklog_write.add_argument("--date")
+    worklog_day = worklog_actions.add_parser("day")
+    worklog_day.add_argument("--date")
     for name in ("install", "uninstall"):
         command = commands.add_parser(name)
         command.add_argument("--agent", required=True, choices=[_AGENT])
@@ -1024,8 +1141,11 @@ def _run_command(parsed: argparse.Namespace) -> int:
             return _run_search(config, parsed)
         if parsed.command == "recent":
             return _run_recent(config, parsed)
+        if parsed.command == "worklog":
+            return _run_worklog(config, parsed)
         return _run_install(config, parsed.command == "uninstall", parsed.yes)
-    except (_UserError, HandoffError, InstallError, ConfinementError, PageError, FrontmatterError, OSError) as error:
+    except (_UserError, HandoffError, InstallError, ConfinementError, PageError, FrontmatterError, WorklogError,
+            OSError) as error:
         return _fail(str(error))
 
 
