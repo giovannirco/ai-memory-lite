@@ -56,14 +56,14 @@ The memory root (`memory_root` in the config) has this layout:
 | `local/state/commit.lock`, `commit-pending.json` | Commit lock; record of a git write left running after a timeout | Ignored |
 
 The tool creates files with mode 0600 and directories with mode 0700. Directories that already exist,
-such as the memory root you create yourself, keep their mode. Every path under the memory root passes
-through `storage.confine`, which resolves symbolic links and refuses anything outside the root: paths
-built from a project key, a session id or a handoff id (everything under `projects/`, `local/raw/` and
-`local/state/sessions/`), and the fixed files `.gitignore`, `local/state/errors.log`, `health.json` and
-its lock, `skipped-sessions.txt`, `commit.lock` and `commit-pending.json`. Keys and ids must be single
-path components. If `local` or `local/state` is a symbolic link out of the root, hooks write nothing
+such as the memory root you create yourself, keep their mode. These paths pass through
+`storage.confine`, which resolves symbolic links and refuses anything outside the root: paths built
+from a project key, a session id or a handoff id (everything under `projects/`, `local/raw/` and
+`local/state/sessions/`), the folders `projects/`, `local/`, `local/raw/` and `local/state/`, and the
+fixed files `.gitignore`, `local/state/errors.log`, `health.json` and its lock, `skipped-sessions.txt`,
+`commit.lock` and `commit-pending.json`. Keys and ids must be single path components. If `local` or `local/state` is a symbolic link out of the root, hooks write nothing
 there and still exit 0, and `aiml status` reports `state_folder_unsafe: yes`. Project folders that are
-symbolic links are not listed.
+symbolic links are not listed, and pruning old raw files never follows a linked folder in `local/raw/`.
 
 Git itself writes inside the repository's `.git` folder (objects, index, refs) when the tool commits.
 Those files are created by git, not by the tool, so their modes follow the user's umask (typically 0644
@@ -331,6 +331,10 @@ its current folder, and list, claim or cancel that project's handoffs; the text 
 else is filtered, and the next session start in that project injects it inside the untrusted-history
 markers. `--file` and another project's `--project` need a terminal, so the agent's Bash tool cannot use
 them; like `install`, they can be reached through a wrapper that provides a pseudo-terminal (below).
+The check compares `--project` with the project of the current folder, and the agent chooses that
+folder: by changing into another repository, or into a folder whose name or `.ai-memory-lite.json`
+marker gives the other project's key, it can still pipe text into, list, claim or cancel that project's
+handoffs without a terminal. The terminal check stops `--file` reads; it does not keep projects apart.
 
 **A pseudo-terminal defeats the terminal check.** An agent can run `install --yes`, `uninstall --yes`
 or a `handoff` command with `--file` or another project inside a wrapper that provides a terminal, such
