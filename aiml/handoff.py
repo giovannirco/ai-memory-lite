@@ -259,7 +259,7 @@ def list_open(paths: MemoryPaths, project_key: str) -> List[Handoff]:
     return handoffs
 
 
-def select_for_session(paths: MemoryPaths, project_key: str, session_id: str, now: datetime) -> Optional[Handoff]:
+def select_for_session(paths: MemoryPaths, project_key: str, session_id: str, now: datetime) -> List[Handoff]:
     window = timedelta(minutes=HANDOFF_ACTIVE_WINDOW_MINUTES)
     candidates = [
         handoff for handoff in list_open(paths, project_key)
@@ -268,7 +268,7 @@ def select_for_session(paths: MemoryPaths, project_key: str, session_id: str, no
     ]
     candidates.sort(key=lambda handoff: handoff.updated, reverse=True)
     candidates.sort(key=lambda handoff: handoff.kind != "manual")
-    return candidates[0] if candidates else None
+    return candidates
 
 
 def claim(paths: MemoryPaths, handoff: Handoff) -> bool:

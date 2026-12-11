@@ -577,8 +577,9 @@ own files.
 
 **Some failures are reported only as skips.** An entry in `handoffs/open/` that is not a regular file
 or cannot be read is skipped and logged, and the brief and `handoff list` go on with the rest; a failed
-handoff selection or claim in the brief is logged and the brief goes out without the handoff. A file
-that is read but is not UTF-8, cannot be parsed, or whose id does not match its file name is still
+handoff selection is logged and the brief goes out without a handoff; when a handoff is left out of the
+brief or its claim fails (a failure is logged), the brief tries the next one, up to three, and otherwise
+goes out without a handoff. A file that is read but is not UTF-8, cannot be parsed, or whose id does not match its file name is still
 skipped without an error: it is never shown. The same goes for pages and proposals: a page file that
 cannot be read or parsed is left out of the brief, search, `recent` and the lists without an error, and
 a hook logs an error only when a whole page reader or the git check fails. A file in `_pending/` that

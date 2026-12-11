@@ -27,6 +27,7 @@ COMMIT_MIN_SECONDS = 0.6
 COMMIT_MISSES_REPORTED_AT = 3
 PAGES_GIT_TIMEOUT_SECONDS = 0.8
 RECENT_TITLES_SHOWN = 10
+HANDOFF_ATTEMPTS = 3
 
 Committed = Dict[str, Tuple[str, str]]
 
@@ -246,10 +247,10 @@ def _rewrite(paths: MemoryPaths, identity: ProjectIdentity, event: Event) -> Lis
 def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], state_file: Path, config: Config,
            now: datetime) -> str:
     try:
-        candidate = select_for_session(paths, key, event.session_id, now)
+        candidates = select_for_session(paths, key, event.session_id, now)[:HANDOFF_ATTEMPTS]
     except (OSError, ValueError, HandoffError) as error:
         health.log_error(paths, "hook:handoff", error)
-        candidate = None
+        candidates = []
     committed = _committed_pages(paths, key)
     unapproved = _unapproved_lines(paths, key, committed)
     pinned = _pinned_pages(paths, key, now, committed)
@@ -257,14 +258,17 @@ def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], st
     pending_count = _pending_count(paths, key)
     lines = tuple(health.health_lines(paths, config, _has_remote(config.memory_root),
                                       _has_remote(config.worklog_root))) + unapproved
-    inputs = BriefInputs(lines, candidate, pinned, titles, _distill_queue_len(paths), pending_count,
+    inputs = BriefInputs(lines, None, pinned, titles, _distill_queue_len(paths), pending_count,
                          _brief_instructions(paths, state))
-    text = compose_brief(inputs, config.brief_max_chars)
+    with_handoff = [(candidate, compose_brief(dataclasses.replace(inputs, handoff=candidate), config.brief_max_chars))
+                    for candidate in candidates]
+    without_handoff = compose_brief(inputs, config.brief_max_chars)
     health.mark_errors_seen(paths)
     update_json(state_file, {"brief_shown": True})
-    if candidate is not None and brief_includes_handoff(text) and not _claim(paths, candidate):
-        text = compose_brief(dataclasses.replace(inputs, handoff=None), config.brief_max_chars)
-    return text
+    for candidate, text in with_handoff:
+        if brief_includes_handoff(text) and _claim(paths, candidate):
+            return text
+    return without_handoff
 
 
 def _claim(paths: MemoryPaths, handoff: Handoff) -> bool:

@@ -211,6 +211,27 @@ class HandleEventTests(MemoryCase):
         self.assertIn("claimed/ is read-only", self.paths.errors_log().read_text(encoding="utf-8"))
         self.assertEqual(len(list_open(self.paths, "api")), 1)
 
+    def test_a_lost_claim_falls_through_to_the_next_handoff(self) -> None:
+        write_open(self.paths, waiting("newer", "2026-12-10T13:30:00Z", "Session focused on: the newer one"))
+        write_open(self.paths, waiting("older", "2026-12-10T13:00:00Z", "Session focused on: the older one"))
+        real_claim = hooks.claim
+
+        def lose_the_newer(paths: Any, handoff: Handoff) -> bool:
+            return False if handoff.id == "auto-newer" else real_claim(paths, handoff)
+
+        with mock.patch("aiml.hooks.claim", side_effect=lose_the_newer):
+            result = self.send(EventKind.SESSION_START, source="startup")
+        self.assertIn("the older one", result.inject)
+        self.assertNotIn("the newer one", result.inject)
+        self.assertEqual([handoff.id for handoff in list_open(self.paths, "api")], ["auto-newer"])
+
+    def test_the_fall_through_tries_a_bounded_number_of_handoffs(self) -> None:
+        for number in range(hooks.HANDOFF_ATTEMPTS + 2):
+            write_open(self.paths, waiting(f"other{number}", f"2026-12-10T13:{number:02d}:00Z"))
+        with mock.patch("aiml.hooks.claim", return_value=False) as claim:
+            self.assertIsNone(self.send(EventKind.SESSION_START, source="startup").inject)
+        self.assertEqual(claim.call_count, hooks.HANDOFF_ATTEMPTS)
+
     def test_lost_claim_injects_no_handoff(self) -> None:
         write_open(self.paths, waiting())
         with mock.patch("aiml.hooks.claim", return_value=False):

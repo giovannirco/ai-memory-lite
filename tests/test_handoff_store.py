@@ -119,28 +119,30 @@ class StoreTests(MemoryCase):
     def test_select_prefers_manual_then_newest(self) -> None:
         write_open(self.paths, make("auto-old", updated="2026-12-10T12:00:00Z"))
         write_open(self.paths, make("auto-new", updated="2026-12-10T14:00:00Z"))
-        self.assertEqual(select_for_session(self.paths, "api", "me", NOW).id, "auto-new")
+        self.assertEqual(select_for_session(self.paths, "api", "me", NOW)[0].id, "auto-new")
         write_open(self.paths, make("manual-20261210T110000Z-other", kind="manual", updated="2026-12-10T11:00:00Z"))
-        self.assertEqual(select_for_session(self.paths, "api", "me", NOW).id, "manual-20261210T110000Z-other")
+        self.assertEqual(select_for_session(self.paths, "api", "me", NOW)[0].id, "manual-20261210T110000Z-other")
+        self.assertEqual([handoff.id for handoff in select_for_session(self.paths, "api", "me", NOW)],
+                         ["manual-20261210T110000Z-other", "auto-new", "auto-old"])
 
     def test_resumed_session_never_gets_its_own_handoff(self) -> None:
         write_open(self.paths, make("auto-me", session_id="me"))
         write_open(self.paths, make("manual-20261210T110000Z-me", kind="manual", session_id="me"))
-        self.assertIsNone(select_for_session(self.paths, "api", "me", NOW))
+        self.assertEqual(select_for_session(self.paths, "api", "me", NOW), [])
 
     def test_active_parallel_session_is_skipped(self) -> None:
         write_open(self.paths, make("auto-live", updated="2026-12-10T14:55:00Z"))
-        self.assertIsNone(select_for_session(self.paths, "api", "me", NOW))
+        self.assertEqual(select_for_session(self.paths, "api", "me", NOW), [])
         write_open(self.paths, make("auto-idle", updated="2026-12-10T14:50:00Z"))
-        self.assertEqual(select_for_session(self.paths, "api", "me", NOW).id, "auto-idle")
+        self.assertEqual(select_for_session(self.paths, "api", "me", NOW)[0].id, "auto-idle")
 
     def test_recent_manual_handoff_is_not_skipped(self) -> None:
         write_open(self.paths, make("manual-20261210T145900Z-other", kind="manual", updated="2026-12-10T14:59:00Z"))
-        self.assertIsNotNone(select_for_session(self.paths, "api", "me", NOW))
+        self.assertEqual(len(select_for_session(self.paths, "api", "me", NOW)), 1)
 
     def test_other_projects_are_never_selected(self) -> None:
         write_open(self.paths, dataclasses.replace(make("auto-web"), project_key="web"))
-        self.assertIsNone(select_for_session(self.paths, "api", "me", NOW))
+        self.assertEqual(select_for_session(self.paths, "api", "me", NOW), [])
 
     def test_claim_moves_the_file_once(self) -> None:
         handoff = make("auto-abc")
@@ -196,4 +198,4 @@ class StoreTests(MemoryCase):
         (folder / "ok.md").write_text(render_handoff(make("../victim")), encoding="utf-8")
         (folder / "other.md").write_text(render_handoff(make("auto-abc")), encoding="utf-8")
         self.assertEqual(list_open(self.paths, "api"), [])
-        self.assertIsNone(select_for_session(self.paths, "api", "me", NOW))
+        self.assertEqual(select_for_session(self.paths, "api", "me", NOW), [])
