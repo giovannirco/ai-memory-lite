@@ -44,7 +44,7 @@ _PROTECTED_DELETE_REASON = "direct delete of a protected page"
 _DATE_ONLY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _PENDING_ID_PATTERN = re.compile(r"^[a-z0-9_][a-z0-9._-]*$")
 _ALLOWED_CONTROLS = ("\t", "\n")
-_RESERVED_PROJECT_KEYS = tuple(KIND_BY_FOLDER) + (_PENDING_FOLDER,)
+_RESERVED_PROJECT_KEYS = PROTECTED_FOLDERS + (_PENDING_FOLDER,)
 
 
 class PageError(Exception):

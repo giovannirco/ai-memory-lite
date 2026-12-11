@@ -739,9 +739,15 @@ class PageStoreFixRoundTests(unittest.TestCase):
             pages.approve(self.fx.paths, self.fx.key, ["notes--open"], self.fx.redactor, NOW)
         self.assertFalse((self.fx.project_dir() / "notes" / "open.md").exists())
 
-    def test_project_key_equal_to_a_page_folder_is_refused(self) -> None:
-        for key in ("_rules", "_slots", "decisions", "gotchas", "procedures", "concepts", "notes", "sessions",
-                    "_pending"):
+    def test_project_key_named_like_an_agent_folder_works(self) -> None:
+        for key in ("notes", "decisions", "sessions"):
+            with self.subTest(key=key):
+                self.assertEqual(self._write(key, "notes/a.md", {"title": "A"}, "a\n"),
+                                 WriteOutcome("written", "notes/a.md"))
+                self.assertEqual([page.path for page in pages.list_pages(self.fx.paths, key)], ["notes/a.md"])
+
+    def test_project_key_equal_to_an_underscore_folder_is_refused(self) -> None:
+        for key in ("_rules", "_slots", "_pending"):
             with self.subTest(key=key):
                 with self.assertRaises(PageError):
                     self._write(key, "notes/a.md", {"title": "A"}, "a\n")
