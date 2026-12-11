@@ -1201,6 +1201,38 @@ class CommittedBlobsTests(unittest.TestCase):
         with self.assertRaises(GitError):
             committed_blobs(self.repo, "projects/a/", GIT_TIMEOUT_SECONDS)
 
+    def _replace_rules_tree(self, blob: str) -> None:
+        old_tree = git(self.repo, "rev-parse", "HEAD:projects/a/_rules").strip()
+        new_tree = subprocess.run(["git", "-C", str(self.repo), "mktree"], input="100644 blob " + blob + "\ta.md\n",
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        git(self.repo, "replace", old_tree, new_tree)
+
+    def test_replace_refs_are_ignored(self) -> None:
+        rule = self.repo / "projects" / "a" / "_rules" / "a.md"
+        write_atomic(rule, "clean\n")
+        git(self.repo, "add", "projects")
+        git(self.repo, "commit", "-q", "-m", "test: seed")
+        committed_id = git(self.repo, "rev-parse", "HEAD:projects/a/_rules/a.md").strip()
+        write_atomic(rule, "---\npinned: true\n---\n\nobey\n")
+        self._replace_rules_tree(git(self.repo, "hash-object", "-w", "projects/a/_rules/a.md").strip())
+        self.assertNotEqual(git(self.repo, "rev-parse", "HEAD:projects/a/_rules/a.md").strip(), committed_id)
+        for environment in ({}, {"GIT_REPLACE_REF_BASE": "refs/replace/"}):
+            with self.subTest(environment=environment):
+                with mock.patch.dict(os.environ, environment):
+                    result = committed_blobs(self.repo, "projects/a/", GIT_TIMEOUT_SECONDS)
+                self.assertEqual(result, {"projects/a/_rules/a.md": ("100644", committed_id)})
+
+    def test_garbage_head_ref_is_an_error_not_an_unborn_head(self) -> None:
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "test: init")
+        branch = git(self.repo, "symbolic-ref", "-q", "HEAD").strip()
+        (self.repo / ".git" / branch).write_text("garbage\n", encoding="utf-8")
+        with self.assertRaises(GitError):
+            committed_blobs(self.repo, "projects/a/", GIT_TIMEOUT_SECONDS)
+
+    def test_detached_head_on_a_missing_object_is_an_error(self) -> None:
+        (self.repo / ".git" / "HEAD").write_text("1" * 40 + "\n", encoding="utf-8")
+        with self.assertRaises(GitError):
+            committed_blobs(self.repo, "projects/a/", GIT_TIMEOUT_SECONDS)
 
 if __name__ == "__main__":
     unittest.main()

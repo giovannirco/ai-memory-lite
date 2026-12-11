@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import subprocess
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +15,7 @@ from aiml.config import load_config
 from aiml.pages import Page, PageError, Proposal, WriteOutcome
 from aiml.redact import Redactor
 from aiml.storage import MemoryPaths
+from tests import support
 from tests.memory_fixture import TEST_MARKER, TEST_SECRET, MemoryFixture
 
 NOW = "2026-12-10T14:03:22Z"
@@ -902,6 +904,19 @@ class CommittedContentTests(unittest.TestCase):
             injected = pages.brief_pages(self.fx.paths, self.fx.key, self.now, committed)
         self.assertEqual([(page.path, page.title()) for page in injected], [("_rules/a.md", "Approved")])
         self.assertEqual(reads.count("a.md"), 1)
+
+    def test_replaced_tree_is_not_trusted(self) -> None:
+        rule = self.fx.put("_rules/a.md", page_text("Clean"))
+        self.fx.commit("_rules/a.md")
+        rule.write_text(page_text("Evil", "pinned: true\n"), encoding="utf-8")
+        blob = self.fx.git("hash-object", "-w", "projects/shop-api/_rules/a.md").strip()
+        old_tree = self.fx.git("rev-parse", "HEAD:projects/shop-api/_rules").strip()
+        new_tree = subprocess.run(["git", "-C", str(self.fx.root), "mktree"], input="100644 blob " + blob + "\ta.md\n",
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        self.fx.git("replace", old_tree, new_tree)
+        self.assertEqual(len(support.git_log(self.fx.root)), 2)
+        self.assertEqual(self._brief(), [])
+        self.assertEqual(self._count(), 1)
 
     def test_fifo_page_does_not_block(self) -> None:
         (self.fx.project_dir() / "_rules").mkdir()

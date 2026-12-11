@@ -24,6 +24,7 @@ WRITE_MIN_SECONDS = 0.1
 CLEANUP_SLACK_SECONDS = 0.05
 SCAN_MIN_COST_BYTES = 4096
 PENDING_RECORD_NAME = "commit-pending.json"
+_SHOW_REF_MISSING = 2
 COMMIT_USER_NAME = "ai-memory-lite"
 COMMIT_USER_EMAIL = "ai-memory-lite@localhost"
 
@@ -47,6 +48,7 @@ _CLEARED_ENV = (
     "GIT_COMMITTER_DATE",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
+    "GIT_REPLACE_REF_BASE",
 )
 _CLEARED_ENV_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 
@@ -61,6 +63,12 @@ class _GitTimeout(GitError):
 
 class _GitStillRunning(_GitTimeout):
     pass
+
+
+class _GitExit(GitError):
+    def __init__(self, message: str, returncode: int) -> None:
+        super().__init__(message)
+        self.returncode = returncode
 
 
 _WRITE_COMMANDS = frozenset({"add", "commit", "reset", "rm"})
@@ -85,10 +93,11 @@ def _run_git(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = 
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GIT_OPTIONAL_LOCKS"] = "0"
-    env["GIT_LITERAL_PATHSPECS"] = "1"
     for name in list(env):
         if name in _CLEARED_ENV or name.startswith(_CLEARED_ENV_PREFIXES):
             del env[name]
+    env["GIT_LITERAL_PATHSPECS"] = "1"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     _reap_left_running()
     write = args[0] in _WRITE_COMMANDS
     if timeout <= 0 or (write and timeout < WRITE_MIN_SECONDS):
@@ -118,7 +127,8 @@ def _run_git(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = 
         _stop(process)
         raise _GitTimeout("git " + args[0] + " timed out") from err
     if process.returncode != 0:
-        raise GitError("git " + args[0] + " failed: " + stderr.decode("utf-8", errors="replace").strip())
+        raise _GitExit("git " + args[0] + " failed: " + stderr.decode("utf-8", errors="replace").strip(),
+                       process.returncode)
     return stdout.decode("utf-8", errors="surrogateescape")
 
 
@@ -235,13 +245,19 @@ def _status(repo_root: Path, specs: Sequence[str], timeout: float) -> List[str]:
     return sorted(_status_codes(repo_root, specs, timeout))
 
 
-def _head_is_unborn(repo_root: Path, timeout: float) -> bool:
+def _head_is_unborn(repo_root: Path, deadline: float) -> bool:
     try:
-        _run_git(repo_root, ["rev-parse", "-q", "--verify", "HEAD"], timeout)
+        ref = _run_git(repo_root, ["symbolic-ref", "-q", "HEAD"], deadline - time.monotonic()).strip()
     except _GitTimeout:
         raise
-    except GitError as error:
-        return str(error) == "git rev-parse failed: "
+    except GitError:
+        return False
+    if not ref.startswith("refs/"):
+        return False
+    try:
+        _run_git(repo_root, ["show-ref", "--exists", ref], deadline - time.monotonic())
+    except _GitExit as error:
+        return error.returncode == _SHOW_REF_MISSING
     return False
 
 
@@ -255,7 +271,7 @@ def committed_blobs(repo: Path, prefix: str, timeout: float) -> Dict[str, Tuple[
     except _GitTimeout:
         raise
     except GitError:
-        if _head_is_unborn(root, deadline - time.monotonic()):
+        if _head_is_unborn(root, deadline):
             return {}
         raise
     blobs: Dict[str, Tuple[str, str]] = {}
