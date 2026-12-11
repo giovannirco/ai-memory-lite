@@ -117,7 +117,8 @@ def _run_hook(agent: str, event_name: str) -> int:
             adapter = get_adapter(agent)
             empty = adapter.render(event_name, HookResult())
             event = adapter.parse(event_name, json.loads(sys.stdin.read()), utc_now())
-            output = empty if event is None else adapter.render(event_name, handle_event(event, config))
+            result = None if event is None else handle_event(event, config, deadline - time.monotonic())
+            output = empty if result is None else adapter.render(event_name, result)
         except (Exception, _Deadline) as error:
             event = None
             output = empty

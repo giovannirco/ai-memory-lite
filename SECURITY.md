@@ -162,7 +162,9 @@ The git subcommands it runs are:
   compaction, run it on the project folder before printing, to check which pages are committed and
   unmodified. Its git calls share one 0.8 second deadline, so the whole check returns within about 1.3
   seconds even when git has to be stopped (see below); when it fails or overruns, the output goes out without pages and the
-  error is logged. `recent` runs it on the project folder, `page write` and `page delete` on the target
+  error is logged. Before the check and before each page reader, the hook skips the rest of the page
+  work and logs it when less than 0.6 seconds of its 2 seconds are left, so the handoff and the tool lines
+  still go out. `recent` runs it on the project folder, `page write` and `page delete` on the target
   page, and the `page` and `pending` commands on each file they committed;
 - `cat-file blob <id>` (read only), to read the committed copy of a page before `page write` or
   `page delete` decides whether it is protected;

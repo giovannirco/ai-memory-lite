@@ -28,6 +28,7 @@ COMMIT_MISSES_REPORTED_AT = 3
 PAGES_GIT_TIMEOUT_SECONDS = 0.8
 RECENT_TITLES_SHOWN = 10
 HANDOFF_ATTEMPTS = 3
+PAGES_MIN_SECONDS = 0.6
 
 Committed = Dict[str, Tuple[str, str]]
 
@@ -40,7 +41,8 @@ class HookResult:
     block_stop_reason: Optional[str] = None
 
 
-def handle_event(event: Event, config: Config) -> HookResult:
+def handle_event(event: Event, config: Config, budget_seconds: Optional[float] = None) -> HookResult:
+    deadline = None if budget_seconds is None else time.monotonic() + budget_seconds
     paths = MemoryPaths(config.memory_root)
     state_file = paths.session_state_file(event.session_id)
     state = read_json(state_file, {})
@@ -65,7 +67,7 @@ def handle_event(event: Event, config: Config) -> HookResult:
     now = parse_ts(event.ts)
     redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
     clean = capture.sanitize_event(event, redactor)
-    result = _route(clean, ignored, identity, state, state_file, config, paths, now)
+    result = _route(clean, ignored, identity, state, state_file, config, paths, now, deadline)
     return HookResult(inject=result.inject or None, block_stop_reason=result.block_stop_reason)
 
 
@@ -184,14 +186,14 @@ def _stored_identity(state: Dict[str, Any], resolved: Optional[ProjectIdentity])
 
 
 def _route(event: Event, ignored: bool, identity: ProjectIdentity, state: Dict[str, Any], state_file: Path,
-           config: Config, paths: MemoryPaths, now: datetime) -> HookResult:
+           config: Config, paths: MemoryPaths, now: datetime, deadline: Optional[float] = None) -> HookResult:
     key = identity.key
     if event.kind is EventKind.SESSION_START:
         capture.append_event(paths, key, event)
         _prune(paths, config, now)
         if event.source == "compact":
-            return HookResult(inject=_compact_text(paths, key, event, now))
-        return HookResult(inject=_brief(paths, key, event, state, state_file, config, now))
+            return HookResult(inject=_compact_text(paths, key, event, now, deadline))
+        return HookResult(inject=_brief(paths, key, event, state, state_file, config, now, deadline))
     if event.kind is EventKind.USER_PROMPT:
         capture.append_event(paths, key, event)
         if _RELOAD_CONTEXT.match(event.text or "") is None:
@@ -245,16 +247,18 @@ def _rewrite(paths: MemoryPaths, identity: ProjectIdentity, event: Event) -> Lis
 
 
 def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], state_file: Path, config: Config,
-           now: datetime) -> str:
+           now: datetime, deadline: Optional[float] = None) -> str:
     try:
         candidates = select_for_session(paths, key, event.session_id, now)[:HANDOFF_ATTEMPTS]
     except (OSError, ValueError, HandoffError) as error:
         health.log_error(paths, "hook:handoff", error)
         candidates = []
-    committed = _committed_pages(paths, key)
-    unapproved = _unapproved_lines(paths, key, committed)
-    pinned = _pinned_pages(paths, key, now, committed)
-    titles = _recent_titles(paths, key, now, committed)
+    skipped: List[str] = []
+    committed = _committed_pages(paths, key) if _page_time(deadline, skipped, "git") else None
+    unapproved = _unapproved_lines(paths, key, committed) if _page_time(deadline, skipped, "unapproved") else ()
+    pinned = _pinned_pages(paths, key, now, committed) if _page_time(deadline, skipped, "pinned") else ()
+    titles = _recent_titles(paths, key, now, committed) if _page_time(deadline, skipped, "titles") else ()
+    _log_skipped(paths, skipped)
     pending_count = _pending_count(paths, key)
     lines = tuple(health.health_lines(paths, config, _has_remote(config.memory_root),
                                       _has_remote(config.worklog_root)))
@@ -280,11 +284,13 @@ def _claim(paths: MemoryPaths, handoff: Handoff) -> bool:
         return False
 
 
-def _compact_text(paths: MemoryPaths, key: str, event: Event, now: datetime) -> str:
+def _compact_text(paths: MemoryPaths, key: str, event: Event, now: datetime, deadline: Optional[float] = None) -> str:
     events = capture.read_events(paths, key, event.session_id)
-    committed = _committed_pages(paths, key)
-    pinned = _pinned_pages(paths, key, now, committed)
-    lines = _unapproved_lines(paths, key, committed)
+    skipped: List[str] = []
+    committed = _committed_pages(paths, key) if _page_time(deadline, skipped, "git") else None
+    pinned = _pinned_pages(paths, key, now, committed) if _page_time(deadline, skipped, "pinned") else ()
+    lines = _unapproved_lines(paths, key, committed) if _page_time(deadline, skipped, "unapproved") else ()
+    _log_skipped(paths, skipped)
     recap = compose_recap(events, RECAP_MAX_CHARS if not pinned else INJECTION_HARD_CAP // 2)
     if not pinned and not lines:
         return recap
@@ -300,6 +306,19 @@ def _has_remote(path: Optional[Path]) -> bool:
     if root is None:
         return False
     return gitrepo.has_remote(root)
+
+
+def _page_time(deadline: Optional[float], skipped: List[str], step: str) -> bool:
+    if deadline is None or deadline - time.monotonic() >= PAGES_MIN_SECONDS:
+        return True
+    skipped.append(step)
+    return False
+
+
+def _log_skipped(paths: MemoryPaths, skipped: List[str]) -> None:
+    if skipped:
+        health.log_error(paths, "hooks.pages", RuntimeError("page reads skipped near the hook deadline: "
+                                                            + ", ".join(skipped)))
 
 
 def _committed_pages(paths: MemoryPaths, project_key: str) -> Optional[Committed]:

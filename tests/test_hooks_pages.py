@@ -130,6 +130,36 @@ class BriefPagesFailureTests(unittest.TestCase):
     def pending_line(self, count: int) -> str:
         return compose_brief(BriefInputs((), None, (), (), 0, count, ()), 4000)
 
+    def _start_with_budget(self, budget: float, source: str = "startup") -> str:
+        event = Event(kind=EventKind.SESSION_START, agent="claude-code", session_id="s-one", cwd=str(self.fx.work),
+                      ts="2026-12-10T14:00:00Z", source=source)
+        return hooks.handle_event(event, self.fx.config, budget).inject or ""
+
+    def test_little_time_left_skips_the_pages_and_keeps_the_handoff_and_the_tool_lines(self) -> None:
+        with mock.patch("aiml.hooks.pages.brief_pages", side_effect=AssertionError("read")), \
+                mock.patch("aiml.hooks.pages.count_unapproved", side_effect=AssertionError("read")), \
+                mock.patch("aiml.hooks.pages.recent_titles", side_effect=AssertionError("read")):
+            text = self._start_with_budget(0.0)
+        self.assertIn("Carry on with the export job", text)
+        self.assertIn(self.pending_line(1), text)
+        self.assertNotIn(RULE_BODY, text)
+        self.assertIn("hooks.pages", self.errors())
+        self.assertIn("page reads skipped", self.errors())
+
+    def test_little_time_left_after_compaction_keeps_the_recap(self) -> None:
+        start(self.fx, "startup")
+        hooks.handle_event(Event(kind=EventKind.USER_PROMPT, agent="claude-code", session_id="s-one",
+                                 cwd=str(self.fx.work), ts="2026-12-10T14:01:00Z", text=PROMPT), self.fx.config)
+        text = self._start_with_budget(0.0, "compact")
+        self.assertIn(PROMPT, text)
+        self.assertNotIn(RULE_BODY, text)
+        self.assertIn("page reads skipped", self.errors())
+
+    def test_enough_time_reads_the_pages(self) -> None:
+        text = self._start_with_budget(10.0)
+        self.assertIn(RULE_BODY, text)
+        self.assertNotIn("page reads skipped", self.errors())
+
     def test_a_git_failure_drops_the_pages_and_keeps_the_handoff_and_the_tool_lines(self) -> None:
         with mock.patch("aiml.hooks.gitrepo.committed_blobs", side_effect=gitrepo.GitError("timed out")) as blobs:
             text = start(self.fx, "startup")
