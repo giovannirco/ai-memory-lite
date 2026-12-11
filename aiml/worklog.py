@@ -118,7 +118,10 @@ def task_context(paths: MemoryPaths, config: Config, project_key: str, session_i
     link = state.get("worklog_task")
     linked = _read_task_file(config.worklog_root, link) if isinstance(link, str) else None
     if linked is not None:
-        _, body = parse_frontmatter(linked)
+        try:
+            _, body = parse_frontmatter(linked)
+        except FrontmatterError as error:
+            raise WorklogError(f"task file {link} has a broken frontmatter block: {error}") from error
         task_path = link
         task_text = body.strip() + "\n"
     update_json(state_file, {"worklog_context_events": len(events)})
@@ -151,6 +154,7 @@ def write_task(paths: MemoryPaths, config: Config, project_key: str, session_id:
     target_day = day if day is not None else local_day(now, config.timezone)
     folder = confine(config.worklog_root, day_dir(config.worklog_root, target_day))
     day_link = target_day.strftime("%Y/%m/%d")
+    _refuse_symlinked_folders(config.worklog_root, day_link)
     state_file = paths.session_state_file(session_id)
     name, meta = _choose_task_file(config.worklog_root, folder, day_link, read_json(state_file, {}), project_key,
                                    session_id, slug)
@@ -229,6 +233,18 @@ def _choose_task_file(worklog_root: Path, folder: Path, day_link: str, state: Di
         if not os.path.lexists(str(folder / name)):
             return name, {}
     raise WorklogError(f"task files {slug}.md and its session variant already belong to other sessions")
+
+
+def _refuse_symlinked_folders(worklog_root: Path, day_link: str) -> None:
+    current = worklog_root
+    for part in day_link.split("/"):
+        current = current / part
+        try:
+            mode = os.lstat(str(current)).st_mode
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(mode):
+            raise WorklogError(f"work log folder {current} is a symlink")
 
 
 def _markdown_names(folder: Path) -> List[str]:

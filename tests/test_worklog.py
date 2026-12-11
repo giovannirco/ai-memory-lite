@@ -312,6 +312,15 @@ class TaskContextTests(WorklogCase):
             context = worklog.task_context(self.paths, self.config, "api", "s1")
             self.assertEqual((context["task_path"], context["task_text"]), (None, ""), link)
 
+    def test_broken_linked_task_file_raises_worklog_error(self) -> None:
+        add_events(self.paths, "api", api_session())
+        written = worklog.write_task(self.paths, self.config, "api", "s1", "fix-login", BODY, NOW)
+        written.write_text("---\nproject: api\n# hand edit lost closing fence\n", encoding="utf-8")
+        with self.assertRaises(worklog.WorklogError) as caught:
+            worklog.task_context(self.paths, self.config, "api", "s1")
+        self.assertIn("2026/03/10/fix-login.md", str(caught.exception))
+        self.assertIsNotNone(caught.exception.__cause__)
+
     def test_invalid_seen_count_is_treated_as_zero(self) -> None:
         add_events(self.paths, "api", api_session())
         state_file = self.paths.session_state_file("s1")
@@ -435,6 +444,14 @@ class WriteTaskTests(WorklogCase):
             self.write(session_id="s9")
         self.assertEqual(str(caught.exception), "no captured events for session s9 in project api")
         self.assertFalse(self.day_folder.exists())
+
+    def test_symlinked_day_folder_inside_the_root_is_refused(self) -> None:
+        month = self.day_folder.parent
+        (month / "09").mkdir(parents=True)
+        os.symlink(str(month / "09"), str(self.day_folder))
+        with self.assertRaises(worklog.WorklogError):
+            self.write()
+        self.assertEqual(list((month / "09").iterdir()), [])
 
     def test_scan_skips_entries_that_are_not_regular_files(self) -> None:
         outside = self.base / "outside.md"
