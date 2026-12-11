@@ -7,6 +7,7 @@ import json
 import os
 import re
 import signal
+import stat
 import sys
 import time
 from pathlib import Path
@@ -408,15 +409,18 @@ def _commit_files(config: Config, paths: MemoryPaths, contents: Mapping[Path, Op
     names = ", ".join(_repo_name(repo_root, file) for file in contents)
     try:
         result = _commit_with_retries(config, paths, repo_root, contents, message)
-    except gitrepo.GitError as error:
+    except (gitrepo.GitError, OSError) as error:
         _report_commit(paths, f"not committed (git error): {names}", str(error))
+        return
+    if result.reason == "index-stale" and not result.committed:
+        _report_commit(paths, "the git index was not updated: " + names, message)
         return
     if not (result.committed or result.reason == "nothing"):
         _report_commit(paths, f"not committed ({result.reason}): {names}", message)
         return
     try:
         mismatched = _mismatched(repo_root, contents, result.skipped_files)
-    except gitrepo.GitError as error:
+    except (gitrepo.GitError, OSError) as error:
         _report_commit(paths, "could not check the committed content: " + names, str(error))
         return
     if result.reason == "partial":
@@ -479,10 +483,7 @@ def _submitted_page(path: str, file: Optional[str]) -> Page:
 
 def _page_text(paths: MemoryPaths, key: str, path: str) -> str:
     pages.read_page(paths, key, path)
-    target = paths.project_dir(key) / path
-    descriptor = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with open(descriptor, "rb") as handle:
-        data = handle.read()
+    data = _read_regular_file(paths.project_dir(key) / path)
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -493,9 +494,22 @@ def _pending_contents(paths: MemoryPaths, key: str, proposal_id: str, text: str)
     return {paths.project_dir(key) / _PENDING_FOLDER / f"{proposal_id}.md": text.encode("utf-8")}
 
 
+def _read_regular_file(path: Path) -> bytes:
+    descriptor = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with open(descriptor, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError(f"not a regular file: {path.name}")
+        return handle.read()
+
+
 def _log_contents(paths: MemoryPaths, key: str, now: str) -> Dict[Path, Optional[bytes]]:
     log_file = paths.project_dir(key) / f"log-{now[:7]}.md"
-    return {log_file: log_file.read_bytes()}
+    try:
+        return {log_file: _read_regular_file(log_file)}
+    except OSError as error:
+        repo_root = gitrepo.find_git_root(paths.root) or paths.root
+        _report_commit(paths, "not committed (log unreadable): " + _repo_name(repo_root, log_file), str(error))
+        return {}
 
 
 def _proposed(config: Config, paths: MemoryPaths, key: str, path: str, proposal_id: str, text: str) -> int:

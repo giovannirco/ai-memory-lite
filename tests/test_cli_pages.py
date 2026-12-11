@@ -379,6 +379,68 @@ class CommitFilesTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(err, "aiml: not committed (partial): projects/shop-api/notes/x.md\n")
 
+    def test_a_read_only_git_folder_is_reported_not_raised(self) -> None:
+        git_dir = self.fx.root / ".git"
+        git_dir.chmod(0o555)
+        self.addCleanup(git_dir.chmod, 0o755)
+        code, out, err = self.write_note()
+        self.assertEqual((code, out), (0, "written notes/x.md\n"))
+        self.assertEqual(err, f"aiml: not committed (git error): projects/shop-api/notes/x.md, {self.log_name()}\n")
+        self.assertIn("Permission denied", self.errors())
+        self.assertTrue(self.page.exists())
+
+    def test_an_os_error_from_the_commit_is_reported_not_raised(self) -> None:
+        with mock.patch("aiml.cli.gitrepo.commit_contents", side_effect=PermissionError(13, "denied")):
+            code, out, err = self.write_note()
+        self.assertEqual((code, out), (0, "written notes/x.md\n"))
+        self.assertEqual(err, f"aiml: not committed (git error): projects/shop-api/notes/x.md, {self.log_name()}\n")
+        self.assertIn("denied", self.errors())
+
+    def test_a_held_branch_lock_is_retried(self) -> None:
+        self.write_note()
+        branch = self.fx.git("symbolic-ref", "-q", "HEAD").strip()
+        ref_lock = self.fx.root / ".git" / (branch + ".lock")
+        ref_lock.write_text("", encoding="utf-8")
+        released: List[bool] = []
+
+        def release(seconds: float) -> None:
+            if not released:
+                released.append(True)
+                ref_lock.unlink()
+
+        with mock.patch("aiml.cli.time.sleep", side_effect=release):
+            code, out, err = run_main("page", "write", "notes/x.md", stdin="---\ntitle: X\n---\n\nc\n")
+        self.assertEqual((code, out, err), (0, "written notes/x.md\n", ""))
+        self.assertEqual(released, [True])
+        self.assertEqual(self.head_text("notes/x.md"), "---\ntitle: X\n---\n\nc\n")
+
+    def test_an_index_left_stale_with_nothing_to_commit_is_reported(self) -> None:
+        with mock.patch("aiml.cli.gitrepo.commit_contents", return_value=CommitResult(False, "index-stale")):
+            code, _, err = self.write_note()
+        self.assertEqual(code, 0)
+        self.assertEqual(err, f"aiml: the git index was not updated: projects/shop-api/notes/x.md, {self.log_name()}\n")
+        self.assertIn("index", self.errors())
+
+    def test_a_log_that_is_not_a_regular_file_is_refused_without_blocking(self) -> None:
+        now = "2026-12-11T10:00:00Z"
+        log_file = self.fx.project_dir() / "log-2026-12.md"
+        self.fx.project_dir().mkdir(parents=True, exist_ok=True)
+        os.mkfifo(str(log_file))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cli._log_contents(self.fx.paths, self.fx.key, now), {})
+        self.assertEqual(err.getvalue(), "aiml: not committed (log unreadable): projects/shop-api/log-2026-12.md\n")
+        log_file.unlink()
+        target = self.fx.home / "elsewhere.md"
+        target.write_text("x\n", encoding="utf-8")
+        os.symlink(str(target), str(log_file))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli._log_contents(self.fx.paths, self.fx.key, now), {})
+        log_file.unlink()
+        log_file.write_bytes(b"## line\n")
+        self.assertEqual(cli._log_contents(self.fx.paths, self.fx.key, now), {log_file: b"## line\n"})
+        self.assertIn("log unreadable", self.errors())
+
     def test_a_stale_index_is_reported(self) -> None:
         def stale(*args: Any, **kwargs: Any) -> CommitResult:
             REAL_COMMIT_CONTENTS(*args, **kwargs)
