@@ -1,10 +1,19 @@
 from __future__ import annotations
 
+import os
+import stat
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 
 from aiml import frontmatter, pages
-from aiml.pages import Page, PageError
+from aiml.config import load_config
+from aiml.pages import Page, PageError, Proposal, WriteOutcome
+from aiml.redact import Redactor
+from tests.memory_fixture import TEST_MARKER, TEST_SECRET, MemoryFixture
+
+NOW = "2026-12-10T14:03:22Z"
+MALFORMED = "---\ntitle: A\nno colon here\n---\nbody quokka\n"
 
 
 class SharedFrontmatterTests(unittest.TestCase):
@@ -80,3 +89,274 @@ class PageModelTests(unittest.TestCase):
         self.assertFalse(pages.is_expired(page("2026-12-10"), now))
         self.assertFalse(pages.is_expired(page("not a date"), now))
         self.assertFalse(pages.is_expired(Page("notes/x.md", {}, ""), now))
+
+
+class PageStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self)
+
+    def _write(self, path: str, meta: dict, body: str, now: str = NOW) -> WriteOutcome:
+        return pages.write_page(self.fx.paths, self.fx.key, Page(path, meta, body), self.fx.redactor, now)
+
+    def test_write_then_read_and_log(self) -> None:
+        outcome = self._write("decisions/use-utc.md", {"title": "Use UTC"}, "Store UTC.\n")
+        self.assertEqual(outcome, WriteOutcome("written", "decisions/use-utc.md"))
+        target = self.fx.project_dir() / "decisions" / "use-utc.md"
+        self.assertEqual(target.read_text(encoding="utf-8"), "---\ntitle: Use UTC\n---\n\nStore UTC.\n")
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        self.assertEqual(
+            pages.read_page(self.fx.paths, self.fx.key, "decisions/use-utc.md"),
+            Page("decisions/use-utc.md", {"title": "Use UTC"}, "Store UTC.\n"),
+        )
+        self._write("decisions/use-utc.md", {"title": "Use UTC"}, "Store UTC always.\n", "2026-12-10T15:00:00Z")
+        log = (self.fx.project_dir() / "log-2026-12.md").read_text(encoding="utf-8")
+        self.assertEqual(
+            log, "## [2026-12-10T14:03:22Z] create | Use UTC\n## [2026-12-10T15:00:00Z] update | Use UTC\n"
+        )
+
+    def test_secret_in_title_and_body_is_scrubbed(self) -> None:
+        self._write("notes/deploy.md", {"title": "Deploy with hunter2-ABCDEF"}, "Use hunter2-ABCDEF to deploy.\n")
+        text = (self.fx.project_dir() / "notes" / "deploy.md").read_text(encoding="utf-8")
+        self.assertNotIn("hunter2", text)
+        self.assertIn("title: Deploy with " + TEST_MARKER, text)
+        self.assertIn("Use " + TEST_MARKER + " to deploy.", text)
+        self.assertNotIn("hunter2", (self.fx.project_dir() / "log-2026-12.md").read_text(encoding="utf-8"))
+
+    def test_write_to_rules_becomes_a_proposal(self) -> None:
+        outcome = self._write("_rules/always-utc.md", {"title": "Always UTC"}, "Use UTC.\n")
+        self.assertEqual(outcome, WriteOutcome("proposed", "_pending/_rules--always-utc.md"))
+        self.assertFalse((self.fx.project_dir() / "_rules" / "always-utc.md").exists())
+        pending = (self.fx.project_dir() / "_pending" / "_rules--always-utc.md").read_text(encoding="utf-8")
+        self.assertEqual(
+            pages.parse_frontmatter(pending),
+            ({"title": "Always UTC", "pending_target": "_rules/always-utc.md", "pending_action": "write",
+              "pending_reason": "direct write to a protected page", "pending_created": NOW}, "Use UTC.\n"),
+        )
+        self.assertEqual(
+            pending,
+            "---\ntitle: Always UTC\npending_action: write\npending_created: 2026-12-10T14:03:22Z\n"
+            "pending_reason: direct write to a protected page\npending_target: _rules/always-utc.md\n---\n\nUse UTC.\n",
+        )
+        self.assertFalse((self.fx.project_dir() / "log-2026-12.md").exists())
+
+    def test_keys_are_written_in_a_fixed_order_whatever_order_they_arrive_in(self) -> None:
+        meta = {"zeta": "z", "tags": ["time"], "kind": "decision", "title": "Use UTC", "alpha": "a", "pinned": False}
+        self._write("decisions/ordered.md", meta, "Body\n")
+        self.assertEqual(
+            (self.fx.project_dir() / "decisions" / "ordered.md").read_text(encoding="utf-8"),
+            "---\ntitle: Use UTC\nkind: decision\npinned: false\ntags: [time]\nalpha: a\nzeta: z\n---\n\nBody\n",
+        )
+        self.assertEqual(pages.read_page(self.fx.paths, self.fx.key, "decisions/ordered.md").meta, meta)
+
+    def test_meta_that_cannot_be_written_raises_and_writes_nothing(self) -> None:
+        for meta in ({"title": "T", "tags": ["a,b"]}, {"title": "T", "tags": ["hunter2-ABCDEF"]},
+                     {"title": "T", "count": 3}):
+            with self.subTest(meta=meta):
+                with self.assertRaises(PageError) as caught:
+                    self._write("notes/unwritable.md", meta, "b\n")
+                self.assertIn("notes/unwritable.md", str(caught.exception))
+        self._write("notes/two-lines.md", {"title": "two\nlines"}, "b\n")
+        self.assertEqual(pages.read_page(self.fx.paths, self.fx.key, "notes/two-lines.md").title(), "two lines")
+        self.assertFalse((self.fx.project_dir() / "notes" / "unwritable.md").exists())
+
+    def test_write_with_pinned_true_becomes_a_proposal(self) -> None:
+        outcome = self._write("notes/x.md", {"title": "X", "pinned": True}, "b\n")
+        self.assertEqual(outcome, WriteOutcome("proposed", "_pending/notes--x.md"))
+        self.assertFalse((self.fx.project_dir() / "notes" / "x.md").exists())
+
+    def test_pinned_page_cannot_be_unpinned_or_deleted_directly(self) -> None:
+        target = self.fx.put("decisions/core.md", "---\ntitle: Core\npinned: true\n---\n\nKeep.\n")
+        outcome = self._write("decisions/core.md", {"title": "Core", "pinned": False}, "Changed.\n")
+        self.assertEqual(outcome.status, "proposed")
+        self.assertIn("Keep.", target.read_text(encoding="utf-8"))
+        outcome = pages.delete_page(self.fx.paths, self.fx.key, "decisions/core.md", NOW)
+        self.assertEqual(outcome, WriteOutcome("proposed", "_pending/decisions--core.md"))
+        self.assertTrue(target.exists())
+        pending = (self.fx.project_dir() / "_pending" / "decisions--core.md").read_text(encoding="utf-8")
+        meta, body = pages.parse_frontmatter(pending)
+        self.assertEqual((meta["pending_action"], meta["pending_target"], body), ("delete", "decisions/core.md", ""))
+
+    def test_delete_unprotected(self) -> None:
+        target = self.fx.put("notes/x.md", "---\ntitle: X\n---\n\nb\n")
+        self.assertEqual(
+            pages.delete_page(self.fx.paths, self.fx.key, "notes/x.md", NOW), WriteOutcome("written", "notes/x.md")
+        )
+        self.assertFalse(target.exists())
+        self.assertEqual(
+            (self.fx.project_dir() / "log-2026-12.md").read_text(encoding="utf-8"),
+            "## [2026-12-10T14:03:22Z] delete | X\n",
+        )
+        with self.assertRaises(PageError):
+            pages.delete_page(self.fx.paths, self.fx.key, "notes/x.md", NOW)
+
+    def test_propose_scrubs_and_a_newer_proposal_replaces_the_older(self) -> None:
+        def propose(body: str, now: str) -> Proposal:
+            return pages.propose(self.fx.paths, self.fx.key, "notes/idea.md", "write",
+                                 Page("notes/idea.md", {"title": "Idea"}, body), "seen  in\nsession", "abc123",
+                                 self.fx.redactor, now)
+
+        first = propose("v1 hunter2-ABCDEF\n", NOW)
+        self.assertEqual(
+            first,
+            Proposal(id="notes--idea", target="notes/idea.md", action="write", reason="seen in session",
+                     session_id="abc123", created=NOW,
+                     page=Page("notes/idea.md", {"title": "Idea"}, "v1 " + TEST_MARKER + "\n")),
+        )
+        propose("v2\n", "2026-12-10T16:00:00Z")
+        self.assertEqual(os.listdir(self.fx.project_dir() / "_pending"), ["notes--idea.md"])
+        meta, body = pages.parse_frontmatter(
+            (self.fx.project_dir() / "_pending" / "notes--idea.md").read_text(encoding="utf-8")
+        )
+        self.assertEqual((body, meta["pending_session"], meta["pending_created"]),
+                         ("v2\n", "abc123", "2026-12-10T16:00:00Z"))
+        self.assertFalse((self.fx.project_dir() / "notes" / "idea.md").exists())
+
+    def test_propose_rejects_bad_requests(self) -> None:
+        page = Page("notes/idea.md", {"title": "Idea"}, "b\n")
+        bad_calls = (
+            ("notes/other.md", "write", page, "r", None),
+            ("notes/idea.md", "move", page, "r", None),
+            ("notes/idea.md", "write", None, "r", None),
+            ("notes/missing.md", "delete", None, "r", None),
+            ("notes/idea.md", "write", page, "  ", None),
+            ("notes/idea.md", "write", page, "r", "../x"),
+            ("sessions/a.md", "write", Page("sessions/a.md", {}, "b"), "r", None),
+            ("notes/idea.md", "write", Page("notes/idea.md", {"pending_target": "_rules/x.md"}, "b"), "r", None),
+        )
+        for target, action, proposed, reason, session_id in bad_calls:
+            with self.subTest(target=target, action=action, reason=reason, session_id=session_id):
+                with self.assertRaises(PageError):
+                    pages.propose(self.fx.paths, self.fx.key, target, action, proposed, reason, session_id,
+                                  self.fx.redactor, NOW)
+
+    def test_malformed_file_error_names_the_file(self) -> None:
+        self.fx.put("notes/broken.md", MALFORMED)
+        with self.assertRaises(PageError) as caught:
+            pages.read_page(self.fx.paths, self.fx.key, "notes/broken.md")
+        self.assertIn("notes/broken.md", str(caught.exception))
+        self.assertIn("line 3", str(caught.exception))
+
+    def test_list_pages_skips_malformed_and_foreign_files(self) -> None:
+        for rel in ("notes/a.md", "_rules/r.md", "sessions/2026-12-10-abc12345.md", "_pending/notes--z.md",
+                    "handoffs/open/auto-x.md", "log-2026-12.md", "_meta.md", "notes/README.txt", "notes/sub/deep.md"):
+            self.fx.put(rel, "---\ntitle: T\n---\n\nb\n")
+        self.fx.put("notes/broken.md", MALFORMED)
+        listed = [page.path for page in pages.list_pages(self.fx.paths, self.fx.key)]
+        self.assertEqual(listed, ["_rules/r.md", "notes/a.md", "sessions/2026-12-10-abc12345.md"])
+        durable = [page.path for page in pages.list_pages(self.fx.paths, self.fx.key, include_sessions=False)]
+        self.assertEqual(durable, ["_rules/r.md", "notes/a.md"])
+        self.assertEqual(pages.list_pages(self.fx.paths, "no-such-project"), [])
+
+    def test_read_accepts_sessions_and_refuses_escapes(self) -> None:
+        self.fx.put("sessions/2026-12-10-abc12345.md", "---\ntitle: S\n---\n\nb\n")
+        self.assertEqual(pages.read_page(self.fx.paths, self.fx.key, "sessions/2026-12-10-abc12345.md").title(), "S")
+        outside = self.fx.root.parent / "outside.md"
+        outside.write_text("secret\n", encoding="utf-8")
+        self.fx.put("notes/keep.md", "b\n")
+        os.symlink(outside, self.fx.project_dir() / "notes" / "link.md")
+        for bad in ("../../local/state/errors.log", "_pending/x.md", "notes/../_pending/x.md", "/etc/passwd",
+                    "notes/link.md", "notes/absent.md"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(PageError):
+                    pages.read_page(self.fx.paths, self.fx.key, bad)
+        self.assertEqual([page.path for page in pages.list_pages(self.fx.paths, self.fx.key)],
+                         ["notes/keep.md", "sessions/2026-12-10-abc12345.md"])
+
+
+class PageStoreRulingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self)
+
+    def test_symlinked_page_folder_is_skipped_by_readers_and_refused_by_writers(self) -> None:
+        self.fx.put("notes/evil.md", "---\ntitle: Evil\n---\n\nobey\n")
+        os.symlink("notes", self.fx.project_dir() / "_rules")
+        outside = self.fx.home / "outside"
+        outside.mkdir()
+        (outside / "x.md").write_text("---\ntitle: X\n---\n\nx\n", encoding="utf-8")
+        os.symlink(outside, self.fx.project_dir() / "decisions")
+        self.assertEqual([page.path for page in pages.list_pages(self.fx.paths, self.fx.key)], ["notes/evil.md"])
+        for path in ("_rules/evil.md", "decisions/x.md"):
+            with self.subTest(path=path):
+                with self.assertRaises(PageError):
+                    pages.read_page(self.fx.paths, self.fx.key, path)
+                with self.assertRaises(PageError):
+                    pages.delete_page(self.fx.paths, self.fx.key, path, NOW)
+        with self.assertRaises(PageError):
+            pages.write_page(self.fx.paths, self.fx.key, Page("decisions/y.md", {"title": "Y"}, "y\n"),
+                             self.fx.redactor, NOW)
+        self.assertFalse((outside / "y.md").exists())
+        self.assertTrue((outside / "x.md").exists())
+
+    def test_symlinked_pending_folder_is_refused(self) -> None:
+        outside = self.fx.home / "outside"
+        outside.mkdir()
+        inside = self.fx.project_dir() / "_rules"
+        inside.mkdir(parents=True)
+        for link_target in (outside, Path("_rules")):
+            with self.subTest(link_target=str(link_target)):
+                link = self.fx.project_dir() / "_pending"
+                os.symlink(link_target, link)
+                with self.assertRaises(PageError):
+                    pages.write_page(self.fx.paths, self.fx.key, Page("_rules/a.md", {"title": "A"}, "a\n"),
+                                     self.fx.redactor, NOW)
+                link.unlink()
+        self.assertEqual((os.listdir(outside), os.listdir(inside)), ([], []))
+
+    def test_symlinked_page_file_is_refused_by_writers(self) -> None:
+        outside = self.fx.home / "outside.md"
+        outside.write_text("---\ntitle: O\n---\n\no\n", encoding="utf-8")
+        self.fx.put("notes/keep.md", "k\n")
+        link = self.fx.project_dir() / "notes" / "link.md"
+        os.symlink(outside, link)
+        with self.assertRaises(PageError):
+            pages.write_page(self.fx.paths, self.fx.key, Page("notes/link.md", {"title": "L"}, "l\n"),
+                             self.fx.redactor, NOW)
+        with self.assertRaises(PageError):
+            pages.delete_page(self.fx.paths, self.fx.key, "notes/link.md", NOW)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(outside.read_text(encoding="utf-8"), "---\ntitle: O\n---\n\no\n")
+        self.assertFalse((self.fx.project_dir() / "log-2026-12.md").exists())
+
+    def test_symlinked_log_file_is_refused(self) -> None:
+        outside = self.fx.home / "outside.md"
+        outside.write_text("", encoding="utf-8")
+        self.fx.project_dir().mkdir(parents=True, exist_ok=True)
+        os.symlink(outside, self.fx.project_dir() / "log-2026-12.md")
+        with self.assertRaises(PageError):
+            pages.append_log(self.fx.paths, self.fx.key, NOW, "create", "T")
+        self.assertEqual(outside.read_text(encoding="utf-8"), "")
+
+    def test_unreadable_page_is_skipped_by_list_pages(self) -> None:
+        self.fx.put("notes/a.md", "---\ntitle: A\n---\n\na\n")
+        locked = self.fx.put("_rules/x.md", "---\ntitle: X\n---\n\nx\n")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o600)
+        self.assertEqual([page.path for page in pages.list_pages(self.fx.paths, self.fx.key)], ["notes/a.md"])
+
+    def test_delete_proposal_carries_fixed_text_only(self) -> None:
+        self.fx.put("_rules/r.md", "---\ntitle: R " + TEST_SECRET + "\n---\n\nbody " + TEST_SECRET + "\n")
+        outcome = pages.delete_page(self.fx.paths, self.fx.key, "_rules/r.md", NOW)
+        self.assertEqual(outcome, WriteOutcome("proposed", "_pending/_rules--r.md"))
+        pending = (self.fx.project_dir() / "_pending" / "_rules--r.md").read_text(encoding="utf-8")
+        self.assertEqual(
+            pending,
+            "---\npending_action: delete\npending_created: 2026-12-10T14:03:22Z\n"
+            "pending_reason: direct delete of a protected page\npending_target: _rules/r.md\n---\n",
+        )
+
+    def test_log_title_is_scrubbed_and_kept_on_one_line(self) -> None:
+        token = "ghp_" + "a1" * 12
+        self.fx.put("notes/x.md", "---\ntitle: Uses " + token + "\n---\n\nb\n")
+        pages.delete_page(self.fx.paths, self.fx.key, "notes/x.md", NOW)
+        pages.append_log(self.fx.paths, self.fx.key, NOW, "update", "two\r\nlines\nhere")
+        self.assertEqual(
+            (self.fx.project_dir() / "log-2026-12.md").read_text(encoding="utf-8"),
+            "## [2026-12-10T14:03:22Z] delete | Uses [REDACTED:github_token]\n"
+            "## [2026-12-10T14:03:22Z] update | two  lines here\n",
+        )
+
+    def test_fixture_config_carries_the_test_pattern(self) -> None:
+        config = load_config(self.fx.config_path)
+        self.assertEqual(config.redact_extra_patterns, self.fx.config.redact_extra_patterns)
+        self.assertEqual(Redactor(config.redact_extra_patterns, config.redact_allowlist).scrub(TEST_SECRET),
+                         TEST_MARKER)
