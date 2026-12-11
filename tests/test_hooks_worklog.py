@@ -173,6 +173,28 @@ class CommitHookTests(WorklogHookCase):
         self.assertEqual(git_out(self.repo, "diff", "--cached", "--name-only").split(), ["todo.txt"])
         self.assertEqual(self.state()["worklog_last_commit_ts"], "2026-03-10T14:20:00Z")
 
+    def test_owner_files_in_the_day_folder_are_left_alone(self) -> None:
+        folder = self.repo / "log" / "2026" / "03" / "10"
+        folder.mkdir(parents=True)
+        (folder / "notes.md").write_text("# My notes\n", encoding="utf-8")
+        git_out(self.repo, "add", "log/2026/03/10/notes.md")
+        (folder / "notes.md").write_text("# My notes\nUnstaged edit.\n", encoding="utf-8")
+        (folder / "draft.md").write_text("---\nproject: api\n---\n\n# Draft\n", encoding="utf-8")
+        (self.repo / "plans").mkdir()
+        (self.repo / "plans" / "plan.md").write_text(
+            "---\nproject: api\nsessions: [s1]\ncreated: x\nupdated: x\n---\n\n# Plan\n", encoding="utf-8")
+        os.symlink(str(self.repo / "plans" / "plan.md"), str(folder / "linked.md"))
+        staged_before = git_out(self.repo, "diff", "--cached")
+        self.send(EventKind.USER_PROMPT, "2026-03-10T14:03:22Z", text="Fix the login timeout")
+        worklog.write_task(self.paths, self.config, "api", "s1", "fix-login", "# Fix login\n", "2026-03-10T14:05:00Z")
+        self.send(EventKind.SESSION_END, "2026-03-10T14:20:00Z", finish=True, source="other")
+        self.assertEqual(self.worklog_subjects(), ["worklog: 2026-03-10"])
+        self.assertEqual(sorted(git_out(self.repo, "show", "--name-only", "--format=", "HEAD").split()),
+                         ["log/2026/03/10/_day.md", "log/2026/03/10/fix-login.md"])
+        self.assertEqual(git_out(self.repo, "diff", "--cached"), staged_before)
+        self.assertEqual(git_out(self.repo, "status", "--porcelain", "--", "log").splitlines(),
+                         ["AM log/2026/03/10/notes.md", "?? log/2026/03/10/draft.md", "?? log/2026/03/10/linked.md"])
+
     def linked_folder_is_not_committed(self, link: Path, owner_folder: Path) -> None:
         owner_folder.mkdir(parents=True)
         (owner_folder / "secret-plan.txt").write_text("mine\n", encoding="utf-8")

@@ -34,7 +34,7 @@ search). A later plan (distillation) will add rows to each section below.
 | The `.git` entry and `config` file of the repository holding `worklog_root`, if set | Session start, `aiml status`, and before each work log commit | To say in a health line and in the status whether the work log repository has a remote, to find the repository to commit into, and to tell whether it is also the memory root's repository (section 3). Read as files; no git command is run for this. |
 | Raw event files `local/raw/<key>/*.jsonl` of every project, for one local day | With `worklog_root` set: the finish step of a reply that ends a turn, session end, and `aiml worklog day` | To rebuild that day's `_day.md`. A raw file last modified before the start of the day is skipped without being read. |
 | The session's raw event file and state file | `aiml worklog context` and `aiml worklog write` | The events since the task file was last written, and which task file belongs to the session. |
-| Task files `YYYY/MM/DD/*.md` under `worklog_root` | `aiml worklog context` (the file the session state links to), `aiml worklog write` (that file, and the day folder's files to find one that lists the session) and `aiml search` (every task file whose frontmatter `project` is the searched project) | The current text to update, and search. Every read walks down from `worklog_root` with `lstat`: a year, month or day folder that is a symbolic link is skipped, and only regular files are read, opened with `O_NOFOLLOW`. Folders above `worklog_root` are followed. Each file is read whole, with no size limit. `_day.md` is never searched. |
+| Task files `YYYY/MM/DD/*.md` under `worklog_root` | `aiml worklog context` (the file the session state links to), `aiml worklog write` (that file, and the day folder's files to find one that lists the session) `aiml search` (every task file whose frontmatter `project` is the searched project), and the hooks' work log commit (every `.md` file in the day folders of today and yesterday, the owner's included, to pick out the task files the tool wrote) | The current text to update, search, and which files a hook commits. Every read walks down from `worklog_root` with `lstat`: a year, month or day folder that is a symbolic link is skipped, and only regular files are read, opened with `O_NOFOLLOW`. Folders above `worklog_root` are followed. Each file is read whole, with no size limit. `_day.md` is never searched. |
 | The task text of `aiml worklog write`, from standard input, or from a file named with `--file` (only at a terminal) | `aiml worklog write` only | The new task file, at most 65,536 bytes of UTF-8; at most one byte more is read. |
 | Its own files under the memory root | Every hook call and every command | Raw events, session state, handoffs, health state, the error log. |
 | Pages and proposals under `projects/<key>/` (`_rules/`, `_slots/`, `decisions/`, `gotchas/`, `procedures/`, `concepts/`, `notes/`, `sessions/`, `_pending/`) | Session start and after a compaction (the brief), and the `page`, `pending`, `search` and `recent` commands | Pages to inject, show, search or change. A page folder, `_pending/` folder, project folder or page file that is a symbolic link is skipped by readers and refused by writers; a file that cannot be read or parsed is skipped by the brief, search and the lists. |
@@ -184,7 +184,7 @@ which receives the bytes to store through a pipe), and:
   With a work log, the same hook then runs git in the work log repository, under the same 2 second
   deadline (`HOOK_DEADLINE_SECONDS`) and after the hook has printed its output. The day file is
   rewritten only when at least 0.6 seconds are left (`COMMIT_MIN_SECONDS`); otherwise the rewrite is
-  skipped. Each work log commit, one per day folder, gets what is left minus 0.7 seconds
+  skipped. Each work log commit, one per day, gets what is left minus 0.7 seconds
   (`COMMIT_STOP_MARGIN_SECONDS`) and is skipped when less than 0.6 seconds would remain, so it comes after
   the capture commit and gets only the time that one left. A skipped rewrite, a skipped commit or a
   timed-out commit adds one to a second counter in `local/state/health.json`; the third in a row
@@ -273,8 +273,10 @@ month's log file; a protected write or delete and `page propose` the one pending
 each approved target, each removed pending file and the log file; `pending reject` each removed pending
 file.
 
-With a work log, hooks also commit the day folders `YYYY/MM/DD` of the event's local day and of the day
-before, one commit each with the subject `worklog: YYYY-MM-DD`, into the repository that holds
+With a work log, hooks also commit exact files from the day folders `YYYY/MM/DD` of the event's local
+day and of the day before, never a folder: each folder's `_day.md` and the task files the tool wrote
+there (regular files whose frontmatter holds the tool's `project`, `sessions`, `created` and `updated`
+keys), one commit per day with the subject `worklog: YYYY-MM-DD`, into the repository that holds
 `worklog_root`: on session start, on session end and after a reply at most once every
 `commit_interval_minutes`. `worklog write` commits exactly the task file it wrote (`worklog: <name>`)
 and `worklog day` exactly the `_day.md` it wrote. When `worklog_root` is in no git repository, nothing is
@@ -465,7 +467,7 @@ Protected pages and the approval gate:
 | Search output is stripped, capped and fenced; raw reads are bounded | `tests/test_cli_pages.py::SearchCommandTests::test_text_output_is_wrapped_as_untrusted`, `tests/test_cli_pages.py::SearchOutputSafetyTests::test_stored_control_characters_are_stripped_in_both_forms`, `tests/test_cli_pages.py::SearchOutputSafetyTests::test_snippet_is_capped_at_400_characters`, `tests/test_search_engine.py::RobustnessTests::test_raw_reads_stop_at_the_budget_newest_first` |
 | A handoff is delivered once, never to its own session, and only when shown | `tests/test_handoff_store.py::StoreTests::test_many_processes_one_winner`, `tests/test_handoff_store.py::StoreTests::test_resumed_session_never_gets_its_own_handoff`, `tests/test_hooks_handle.py::HandleEventTests::test_handoff_left_out_of_a_small_brief_stays_open`, `tests/test_hooks_handle.py::HandleEventTests::test_the_claim_comes_after_errors_are_marked_seen_and_the_brief_is_recorded` |
 | The tool's own subagents are not captured; a subagent's hand-back prompt is dropped | `tests/test_adapter_claude_code.py::ParseTests::test_own_jobs_are_dropped`, `tests/test_adapter_claude_code.py::ParseTests::test_subagent_hand_back_prompt_is_dropped`, `tests/test_adapter_claude_code.py::ParseTests::test_prompts_that_only_mention_agent_messages_are_kept` |
-| Work log commits name only the day folders or the one file written, and leave the owner's staged work alone | `tests/test_cli_worklog.py::WorklogCommandTests::test_write_commits_only_the_task_file`, `tests/test_hooks_worklog.py::CommitHookTests::test_session_end_commits_only_the_day_folder`, `tests/test_hooks_worklog.py::CommitHookTests::test_yesterdays_folder_is_committed_too`, `tests/test_cli_worklog.py::WorklogCommandTests::test_day_writes_and_commits_the_day_file` |
+| Work log commits name only the day files and the task files the tool wrote, or the one file written, and leave the owner's files and staged work alone | `tests/test_hooks_worklog.py::CommitHookTests::test_owner_files_in_the_day_folder_are_left_alone`, `tests/test_cli_worklog.py::WorklogCommandTests::test_write_commits_only_the_task_file`, `tests/test_hooks_worklog.py::CommitHookTests::test_session_end_commits_only_the_day_folder`, `tests/test_hooks_worklog.py::CommitHookTests::test_yesterdays_folder_is_committed_too`, `tests/test_cli_worklog.py::WorklogCommandTests::test_day_writes_and_commits_the_day_file` |
 | Work log commits use their own lock unless both roots share one repository | `tests/test_cli_worklog.py::WorklogCommitLockTests::test_separate_repositories_use_a_worklog_lock`, `tests/test_cli_worklog.py::WorklogCommitLockTests::test_shared_repository_uses_the_memory_lock`, `tests/test_cli_worklog.py::WorklogCommandTests::test_commit_uses_the_worklog_lock_folder`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_commit_uses_the_work_log_lock` |
 | Work log git runs inside the hook deadline, after the capture commit; misses are counted and shown; a work log failure never stops capture | `tests/test_hooks_worklog.py::CommitHookTests::test_commits_get_the_remaining_budget`, `tests/test_hooks_worklog.py::CommitHookTests::test_no_commit_is_attempted_without_budget`, `tests/test_hooks_worklog.py::CommitHookTests::test_worklog_commit_is_skipped_when_capture_used_the_budget`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_budget_misses_are_reported_once_at_three`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_timeouts_count_and_locked_neither_counts_nor_resets`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_refresh_skipped_for_budget_counts_a_miss`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_git_error_is_logged_and_the_hook_returns`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_skipped_and_unstaged_files_are_logged`, `tests/test_hooks_worklog.py::DayFileHookTests::test_worklog_failure_does_not_stop_capture`, `tests/test_hooks_latency.py::BusyWorklogDayLatencyTests::test_stop_and_brief_stay_inside_their_bounds` |
 | Git writes interrupted by the hook alarm are recorded and recovered; a timed-out commit halves the next batch, which then doubles back | `tests/test_gitrepo.py::CommitPathsTests::test_an_add_interrupted_by_the_hook_deadline_is_recorded_and_unstaged_by_the_next_call`, `tests/test_gitrepo.py::CommitPathsTests::test_a_commit_interrupted_by_the_hook_deadline_is_recorded_and_unstaged_by_the_next_call`, `tests/test_gitrepo.py::CommitContentsRecoveryTests::test_an_update_ref_interrupted_by_the_hook_deadline_is_recorded_and_reconciled`, `tests/test_gitrepo.py::CommitPathsTests::test_a_timeout_halves_the_next_batch`, `tests/test_gitrepo.py::CommitPathsTests::test_a_limited_commit_doubles_the_batch_size`, `tests/test_gitrepo.py::CommitPathsTests::test_an_active_session_drains_a_limited_backlog` |
@@ -644,10 +646,12 @@ session's task file (redacted, through the tool, committed at once). `worklog co
 that session's work log state.
 
 **The owner's work log repository is written by hooks.** `worklog_root` can sit in a repository the
-owner uses for other work. The tool commits there as `ai-memory-lite` without asking: hooks name the day
-folders of today and yesterday, so any file in those folders that git does not ignore, including one
-the owner put or staged there, is committed with its current content once it passes the redaction scan.
-Files outside those folders, and the owner's staged work elsewhere, are left alone. The git
+owner uses for other work. The tool commits there as `ai-memory-lite` without asking: hooks name the
+`_day.md` and the task files the tool wrote in the day folders of today and yesterday, each committed
+with its current content once it passes the redaction scan. A task file is recognised by its
+frontmatter alone, so a file the owner gives the same four keys (`project`, `sessions`, `created`,
+`updated`) is committed as well, and the owner's edits to a task file the tool wrote are committed with
+it. Every other file, in those folders or elsewhere, and what the owner has staged, is left alone. The git
 configuration of that repository applies as for the memory repository (below). When `worklog_root` is
 in no git repository, the files are written and nothing is committed, and nothing reports it.
 
@@ -703,7 +707,8 @@ find text it wrote but did not commit. Raw sessions are read newest first until 
 but the file that crosses that budget is read whole, so one very large session file is read on every
 query; older raw text is then found only through its session page. Work log task files have no budget:
 every task file of the project, of every day, is read whole on every query; `worklog context` reads the
-session's task file whole, and `worklog write` also each task file of the day folder.
+session's task file whole, `worklog write` also each task file of the day folder, and a hook's work log
+commit each `.md` file in the day folders of today and yesterday, the owner's files included.
 
 **Fencing lowers the risk of prompt injection; it does not remove it.** Marking stored text as history
 lowers the chance that the agent follows instructions hidden in old prompts or tool output. It does not

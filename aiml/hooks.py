@@ -476,15 +476,15 @@ def _commit_worklog(event: Event, config: Config, paths: MemoryPaths, deadline: 
         today = worklog.local_day(event.ts, config.timezone)
         ran = False
         for day in (today - timedelta(days=1), today):
-            folder = worklog.day_dir(root, day)
             try:
                 worklog.refuse_symlinked_day(root, day)
             except worklog.WorklogError as error:
                 health.log_error(paths, "worklog", error)
                 continue
-            if not folder.is_dir():
+            files = worklog.tool_files(root, day)
+            if not files:
                 continue
-            reason = _commit_worklog_folder(repo, folder, day.isoformat(), lock_file, config, paths, deadline)
+            reason = _commit_worklog_day(repo, files, day.isoformat(), lock_file, config, paths, deadline)
             if reason in ("timeout", "budget"):
                 _count_worklog_miss(paths)
                 return
@@ -511,14 +511,14 @@ def _worklog_commit_due(event: Event, state: Dict[str, Any], config: Config) -> 
     return parse_ts(event.ts) - last >= timedelta(minutes=config.commit_interval_minutes)
 
 
-def _commit_worklog_folder(repo: Path, folder: Path, day: str, lock_file: Path, config: Config, paths: MemoryPaths,
-                           deadline: float) -> Optional[str]:
+def _commit_worklog_day(repo: Path, files: List[Path], day: str, lock_file: Path, config: Config, paths: MemoryPaths,
+                        deadline: float) -> Optional[str]:
     remaining = deadline - time.monotonic()
     if remaining - COMMIT_STOP_MARGIN_SECONDS < COMMIT_MIN_SECONDS:
         return "budget"
     redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
     try:
-        result = gitrepo.commit_paths(repo_root=repo, pathspecs=[folder], message="worklog: " + day,
+        result = gitrepo.commit_paths(repo_root=repo, pathspecs=files, message="worklog: " + day,
                                       lock_file=lock_file, redactor=redactor, sign=config.git_sign_commits,
                                       timeout=remaining - COMMIT_STOP_MARGIN_SECONDS)
     except gitrepo.GitError as error:

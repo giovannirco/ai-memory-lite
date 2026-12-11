@@ -85,10 +85,12 @@ A later plan adds distillation of finished sessions into proposed pages that you
    git -C ~/work-log init
    ```
 
-   The tool commits there with exact paths: the hooks name the day folders `YYYY/MM/DD` of today and
-   yesterday, and the `worklog` commands name the one file they wrote. What you have staged elsewhere in
-   that repository is never committed. If `worklog_root` has no git repository, the files are written
-   and nothing is committed. `worklog_root` may also lie inside the memory root's repository: the two
+   The tool commits there with exact paths, never a folder: the hooks name the `_day.md` and the task
+   files the tool wrote in the day folders `YYYY/MM/DD` of today and yesterday, and the `worklog`
+   commands name the one file they wrote. Your own files in a day folder, and what you have staged, are
+   never committed; commit them yourself. A task file is recognised by its frontmatter (`project`,
+   `sessions`, `created`, `updated`), so do not give your own files those four keys. If `worklog_root`
+   has no git repository, the files are written and nothing is committed. `worklog_root` may also lie inside the memory root's repository: the two
    then share one commit lock, so their commits wait for each other, and nothing else is needed. Do
    not put it under the memory root's `local/` folder, which is gitignored.
 
@@ -124,8 +126,9 @@ A later plan adds distillation of finished sessions into proposed pages that you
 - **Day file.** With `worklog_root` set, `YYYY/MM/DD/_day.md` in the work log lists every captured
   session of that local day (in `timezone`), by project: title, time, files touched and next steps. It
   is rewritten by code in the finish step of every reply that ends a turn, after the hook has printed
-  its output, and at session end. The day folders of today and yesterday are committed at session start,
-  at session end and at most every `commit_interval_minutes` after a turn.
+  its output, and at session end. The day files and task files in the day folders of today and
+  yesterday are committed at session start, at session end and at most every `commit_interval_minutes`
+  after a turn.
 - **Task file.** On Stop, when the session has at least `worklog_min_new_events` new prompts, tool
   results and replies since its task file was last written, Claude Code is asked once to run the
   `memory-worklog` skill in the background. It is asked again at most every `worklog_interval_minutes`.

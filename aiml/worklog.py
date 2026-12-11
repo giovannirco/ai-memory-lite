@@ -103,6 +103,25 @@ def write_day_file(paths: MemoryPaths, config: Config, day: date) -> Optional[Pa
     return day_dir(config.worklog_root, day) / _DAY_FILE_NAME
 
 
+def tool_files(worklog_root: Path, day: date) -> List[Path]:
+    link = _day_link(day)
+    folder = worklog_root / link
+    files: List[Path] = []
+    try:
+        if stat.S_ISREG(os.lstat(str(folder / _DAY_FILE_NAME)).st_mode):
+            files.append(folder / _DAY_FILE_NAME)
+    except OSError:
+        pass
+    for name in _markdown_names(folder):
+        try:
+            text = _read_task_file(worklog_root, f"{link}/{name}")
+        except OSError:
+            continue
+        if text is not None and _is_tool_task(_meta_or_none(text)):
+            files.append(folder / name)
+    return files
+
+
 def slugify_task(title: str) -> str:
     decomposed = unicodedata.normalize("NFKD", title)
     plain = "".join(character for character in decomposed if not unicodedata.combining(character))
@@ -381,6 +400,13 @@ def _meta_or_none(text: str) -> Optional[Dict[str, Any]]:
     except FrontmatterError:
         return None
     return meta
+
+
+def _is_tool_task(meta: Optional[Dict[str, Any]]) -> bool:
+    if meta is None:
+        return False
+    return (isinstance(meta.get("project"), str) and isinstance(meta.get("sessions"), list)
+            and isinstance(meta.get("created"), str) and isinstance(meta.get("updated"), str))
 
 
 def _meta_or_empty(text: str) -> Dict[str, Any]:
