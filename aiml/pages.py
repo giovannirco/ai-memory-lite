@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import difflib
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from aiml.event import SESSION_ID_PATTERN
 from aiml.frontmatter import FrontmatterError, parse_frontmatter, render_frontmatter
@@ -40,6 +42,8 @@ _PROPOSAL_ACTIONS = ("write", "delete")
 _PROTECTED_WRITE_REASON = "direct write to a protected page"
 _PROTECTED_DELETE_REASON = "direct delete of a protected page"
 _DATE_ONLY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_PENDING_ID_PATTERN = re.compile(r"^[a-z0-9_][a-z0-9._-]*$")
+_ALLOWED_CONTROLS = ("\t", "\n")
 
 
 class PageError(Exception):
@@ -329,7 +333,7 @@ def propose(paths: MemoryPaths, project_key: str, target: str, action: str, page
     if session_id is not None:
         meta["pending_session"] = session_id
     text = _render(target, meta, scrubbed.body if scrubbed is not None else "")
-    proposal_id = target[: -len(".md")].replace("/", "--")
+    proposal_id = _proposal_id(target)
     pending_file = _guarded_file(paths.project_dir(project_key), _PENDING_FOLDER, f"{proposal_id}.md")
     write_atomic(pending_file, text)
     return Proposal(proposal_id, target, action, clean_reason, session_id, now, scrubbed)
@@ -338,3 +342,151 @@ def propose(paths: MemoryPaths, project_key: str, target: str, action: str, page
 def append_log(paths: MemoryPaths, project_key: str, ts: str, action: str, title: str) -> None:
     flat = Redactor().scrub(title).replace("\r", " ").replace("\n", " ")
     append_line(_log_file(paths, project_key, ts), f"## [{ts}] {action} | {flat}")
+
+
+def _proposal_id(target: str) -> str:
+    return target[: -len(".md")].replace("/", "--")
+
+
+def _has_hidden_characters(text: str) -> bool:
+    for character in text:
+        if character in _ALLOWED_CONTROLS:
+            continue
+        if unicodedata.category(character) in ("Cc", "Cf"):
+            return True
+    return False
+
+
+def _pending_file(paths: MemoryPaths, project_key: str, proposal_id: str) -> Path:
+    if _PENDING_ID_PATTERN.fullmatch(proposal_id) is None:
+        raise PageError(f"invalid proposal id: {proposal_id}")
+    return _guarded_file(paths.project_dir(project_key), _PENDING_FOLDER, f"{proposal_id}.md")
+
+
+def _pending_string(meta: Dict[str, Any], key: str, proposal_id: str) -> str:
+    value = meta.get(key)
+    if not isinstance(value, str) or not value:
+        raise PageError(f"proposal {proposal_id}: {key} is missing or not text")
+    return value
+
+
+def _load_proposal(paths: MemoryPaths, project_key: str, proposal_id: str, refuse_hidden: bool) -> Proposal:
+    pending_file = _pending_file(paths, project_key, proposal_id)
+    if not pending_file.is_file():
+        raise PageError(f"proposal not found: {proposal_id}")
+    try:
+        text = pending_file.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise PageError(f"proposal {proposal_id}: not UTF-8") from error
+    except OSError as error:
+        raise PageError(f"proposal {proposal_id}: cannot be read") from error
+    if refuse_hidden and _has_hidden_characters(text):
+        raise PageError(f"proposal {proposal_id}: contains control or format characters")
+    try:
+        meta, body = parse_frontmatter(text)
+    except FrontmatterError as error:
+        raise PageError(f"proposal {proposal_id}: {error}") from error
+    target = validate_page_path(_pending_string(meta, "pending_target", proposal_id))
+    action = _pending_string(meta, "pending_action", proposal_id)
+    if action not in _PROPOSAL_ACTIONS:
+        raise PageError(f"proposal {proposal_id}: invalid action")
+    if _proposal_id(target) != proposal_id:
+        raise PageError(f"proposal {proposal_id}: does not match its target {target}")
+    reason = _pending_string(meta, "pending_reason", proposal_id)
+    created = _pending_string(meta, "pending_created", proposal_id)
+    session = meta.get("pending_session")
+    if session is not None and not isinstance(session, str):
+        raise PageError(f"proposal {proposal_id}: pending_session is not text")
+    page_meta = {key: value for key, value in meta.items() if not key.startswith(_PENDING_PREFIX)}
+    page = Page(target, page_meta, body) if action == "write" else None
+    return Proposal(proposal_id, target, action, reason, session, created, page)
+
+
+def list_pending(paths: MemoryPaths, project_key: str) -> List[Proposal]:
+    directory = paths.project_dir(project_key) / _PENDING_FOLDER
+    if directory.is_symlink() or not directory.is_dir():
+        return []
+    try:
+        names = sorted(entry.name for entry in directory.iterdir())
+    except OSError:
+        return []
+    found: List[Proposal] = []
+    for name in names:
+        if not name.endswith(".md"):
+            continue
+        try:
+            found.append(_load_proposal(paths, project_key, name[: -len(".md")], refuse_hidden=True))
+        except (PageError, OSError):
+            continue
+    return sorted(found, key=lambda proposal: proposal.id)
+
+
+def _unique(ids: Sequence[str]) -> List[str]:
+    seen: List[str] = []
+    for proposal_id in ids:
+        if proposal_id not in seen:
+            seen.append(proposal_id)
+    return seen
+
+
+def _checked_target(paths: MemoryPaths, project_key: str, proposal: Proposal) -> Path:
+    target = _page_file(paths, project_key, validate_page_path(proposal.target))
+    if target.exists() and not target.is_file():
+        raise PageError(f"{proposal.target} is not a regular file")
+    return target
+
+
+def approve(paths: MemoryPaths, project_key: str, ids: Sequence[str], now: str) -> List[str]:
+    planned: List[Tuple[Proposal, Optional[str]]] = []
+    for proposal_id in _unique(ids):
+        proposal = _load_proposal(paths, project_key, proposal_id, refuse_hidden=True)
+        _checked_target(paths, project_key, proposal)
+        page = proposal.page
+        planned.append((proposal, _render(proposal.target, page.meta, page.body) if page is not None else None))
+    log_file = _log_file(paths, project_key, now)
+    for proposal, text in planned:
+        target = _checked_target(paths, project_key, proposal)
+        if proposal.page is not None and text is not None:
+            action = "update" if target.exists() else "create"
+            write_atomic(target, text)
+            append_log(paths, project_key, now, action, proposal.page.title())
+        else:
+            on_disk = _page_on_disk(proposal.target, target) if target.is_file() else None
+            if target.is_file():
+                target.unlink()
+            append_log(paths, project_key, now, "delete", (on_disk or Page(proposal.target, {}, "")).title())
+        _pending_file(paths, project_key, proposal.id).unlink()
+    changed = [proposal.target for proposal, _text in planned]
+    changed += [f"{_PENDING_FOLDER}/{proposal.id}.md" for proposal, _text in planned]
+    changed.append(log_file.name)
+    return changed
+
+
+def reject(paths: MemoryPaths, project_key: str, ids: Sequence[str]) -> List[str]:
+    proposals = [_load_proposal(paths, project_key, proposal_id, refuse_hidden=False) for proposal_id in _unique(ids)]
+    removed: List[str] = []
+    for proposal in proposals:
+        _pending_file(paths, project_key, proposal.id).unlink()
+        removed.append(f"{_PENDING_FOLDER}/{proposal.id}.md")
+    return removed
+
+
+def proposal_diff(paths: MemoryPaths, project_key: str, proposal: Proposal) -> str:
+    target = _page_file(paths, project_key, validate_page_path(proposal.target))
+    if target.is_file():
+        try:
+            current = target.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise PageError(f"{proposal.target}: not UTF-8") from error
+        fromfile = f"a/{proposal.target}"
+    else:
+        current = ""
+        fromfile = "/dev/null"
+    if proposal.page is not None:
+        proposed = _render(proposal.target, proposal.page.meta, proposal.page.body)
+        tofile = f"b/{proposal.target}"
+    else:
+        proposed = ""
+        tofile = "/dev/null"
+    return "\n".join(difflib.unified_diff(current.splitlines(), proposed.splitlines(), fromfile=fromfile,
+                                          tofile=tofile, lineterm=""))

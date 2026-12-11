@@ -360,3 +360,203 @@ class PageStoreRulingTests(unittest.TestCase):
         self.assertEqual(config.redact_extra_patterns, self.fx.config.redact_extra_patterns)
         self.assertEqual(Redactor(config.redact_extra_patterns, config.redact_allowlist).scrub(TEST_SECRET),
                          TEST_MARKER)
+
+
+class PendingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self)
+
+    def _propose(self, target: str, title: str, body: str) -> Proposal:
+        return pages.propose(self.fx.paths, self.fx.key, target, "write", Page(target, {"title": title}, body),
+                             "from session", None, self.fx.redactor, NOW)
+
+    def test_list_pending_is_sorted_and_strips_pending_keys(self) -> None:
+        self._propose("notes/a.md", "A", "a\n")
+        self._propose("_rules/b.md", "B", "b\n")
+        self.fx.put("_pending/garbage.md", MALFORMED)
+        listed = pages.list_pending(self.fx.paths, self.fx.key)
+        self.assertEqual([proposal.id for proposal in listed], ["_rules--b", "notes--a"])
+        self.assertEqual(listed[1].page, Page("notes/a.md", {"title": "A"}, "a\n"))
+        self.assertEqual(pages.list_pending(self.fx.paths, "no-such-project"), [])
+
+    def test_approve_writes_target_logs_and_removes_pending(self) -> None:
+        self._propose("_rules/always-utc.md", "Always UTC", "Use UTC.\n")
+        changed = pages.approve(self.fx.paths, self.fx.key, ["_rules--always-utc"], "2026-12-10T17:00:00Z")
+        self.assertEqual(changed, ["_rules/always-utc.md", "_pending/_rules--always-utc.md", "log-2026-12.md"])
+        target = self.fx.project_dir() / "_rules" / "always-utc.md"
+        self.assertEqual(target.read_text(encoding="utf-8"), "---\ntitle: Always UTC\n---\n\nUse UTC.\n")
+        self.assertFalse((self.fx.project_dir() / "_pending" / "_rules--always-utc.md").exists())
+        self.assertEqual(
+            (self.fx.project_dir() / "log-2026-12.md").read_text(encoding="utf-8"),
+            "## [2026-12-10T17:00:00Z] create | Always UTC\n",
+        )
+
+    def test_approve_delete_proposal_even_when_target_is_already_gone(self) -> None:
+        target = self.fx.put("decisions/core.md", "---\ntitle: Core\npinned: true\n---\n\nKeep.\n")
+        pages.delete_page(self.fx.paths, self.fx.key, "decisions/core.md", NOW)
+        changed = pages.approve(self.fx.paths, self.fx.key, ["decisions--core"], NOW)
+        self.assertEqual(changed, ["decisions/core.md", "_pending/decisions--core.md", "log-2026-12.md"])
+        self.assertFalse(target.exists())
+        self.assertIn("delete | Core", (self.fx.project_dir() / "log-2026-12.md").read_text(encoding="utf-8"))
+        target = self.fx.put("decisions/core.md", "---\ntitle: Core\npinned: true\n---\n\nKeep.\n")
+        pages.delete_page(self.fx.paths, self.fx.key, "decisions/core.md", NOW)
+        target.unlink()
+        pages.approve(self.fx.paths, self.fx.key, ["decisions--core"], NOW)
+        self.assertEqual(pages.list_pending(self.fx.paths, self.fx.key), [])
+
+    def test_unknown_or_escaping_id_changes_nothing(self) -> None:
+        self._propose("notes/a.md", "A", "a\n")
+        for ids in (["notes--a", "notes--missing"], ["../../x"], ["notes--a", "/abs"]):
+            with self.subTest(ids=ids):
+                with self.assertRaises(PageError):
+                    pages.approve(self.fx.paths, self.fx.key, ids, NOW)
+                with self.assertRaises(PageError):
+                    pages.reject(self.fx.paths, self.fx.key, ids)
+        self.assertFalse((self.fx.project_dir() / "notes" / "a.md").exists())
+        self.assertTrue((self.fx.project_dir() / "_pending" / "notes--a.md").exists())
+
+    def test_pending_file_whose_name_and_target_disagree_is_refused(self) -> None:
+        self.fx.put("_pending/notes--a.md",
+                    "---\ntitle: R\npending_target: _rules/r.md\npending_action: write\n"
+                    "pending_reason: r\npending_created: 2026-12-10T14:03:22Z\n---\n\nb\n")
+        with self.assertRaises(PageError):
+            pages.approve(self.fx.paths, self.fx.key, ["notes--a"], NOW)
+        self.assertFalse((self.fx.project_dir() / "_rules" / "r.md").exists())
+
+    def test_reject_removes_only_the_pending_file(self) -> None:
+        self._propose("notes/a.md", "A", "a\n")
+        self.assertEqual(pages.reject(self.fx.paths, self.fx.key, ["notes--a"]), ["_pending/notes--a.md"])
+        self.assertFalse((self.fx.project_dir() / "notes" / "a.md").exists())
+        self.assertFalse((self.fx.project_dir() / "log-2026-12.md").exists())
+        self.assertEqual(pages.list_pending(self.fx.paths, self.fx.key), [])
+
+    def test_proposal_diff(self) -> None:
+        new_file = self._propose("notes/new.md", "A", "new line\n")
+        self.assertEqual(
+            pages.proposal_diff(self.fx.paths, self.fx.key, new_file),
+            "--- /dev/null\n+++ b/notes/new.md\n@@ -0,0 +1,5 @@\n+---\n+title: A\n+---\n+\n+new line",
+        )
+        self.fx.put("notes/a.md", "---\ntitle: A\n---\n\nold line\n")
+        change = self._propose("notes/a.md", "A", "new line\n")
+        self.assertEqual(
+            pages.proposal_diff(self.fx.paths, self.fx.key, change),
+            "--- a/notes/a.md\n+++ b/notes/a.md\n@@ -2,4 +2,4 @@\n title: A\n ---\n \n-old line\n+new line",
+        )
+        removal = pages.propose(self.fx.paths, self.fx.key, "notes/a.md", "delete", None, "obsolete", None,
+                                self.fx.redactor, NOW)
+        self.assertEqual(
+            pages.proposal_diff(self.fx.paths, self.fx.key, removal),
+            "--- a/notes/a.md\n+++ /dev/null\n@@ -1,5 +0,0 @@\n----\n-title: A\n----\n-\n-old line",
+        )
+
+
+HAND_WRITTEN_PENDING = ("---\ntitle: {title}\npending_target: {target}\npending_action: write\n"
+                        "pending_reason: r\npending_created: 2026-12-10T14:03:22Z\n---\n\n{body}\n")
+
+
+class PendingRulingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self)
+
+    def _propose(self, target: str, title: str, body: str) -> Proposal:
+        return pages.propose(self.fx.paths, self.fx.key, target, "write", Page(target, {"title": title}, body),
+                             "from session", None, self.fx.redactor, NOW)
+
+    def _hand_write(self, pending_id: str, target: str, title: str, body: str) -> Path:
+        return self.fx.put(f"_pending/{pending_id}.md",
+                           HAND_WRITTEN_PENDING.format(title=title, target=target, body=body))
+
+    def test_hidden_characters_are_skipped_by_list_and_refused_by_approve(self) -> None:
+        self._propose("notes/good.md", "Good", "g\n")
+        self._hand_write("_rules--esc", "_rules/esc.md", "Esc", "visible\x1b[2K\x1b[1Ahidden")
+        self._hand_write("_rules--bidi", "_rules/bidi.md", "Bidi ‮evil", "b")
+        self.assertEqual([proposal.id for proposal in pages.list_pending(self.fx.paths, self.fx.key)],
+                         ["notes--good"])
+        for ids in (["_rules--esc"], ["_rules--bidi"], ["notes--good", "_rules--esc"]):
+            with self.subTest(ids=ids):
+                with self.assertRaises(PageError):
+                    pages.approve(self.fx.paths, self.fx.key, ids, NOW)
+        self.assertEqual(sorted(os.listdir(self.fx.project_dir() / "_pending")),
+                         ["_rules--bidi.md", "_rules--esc.md", "notes--good.md"])
+        self.assertFalse((self.fx.project_dir() / "_rules").exists())
+        self.assertFalse((self.fx.project_dir() / "notes").exists())
+        self.assertFalse((self.fx.project_dir() / "log-2026-12.md").exists())
+
+    def test_reject_removes_a_proposal_with_hidden_characters(self) -> None:
+        self._hand_write("_rules--esc", "_rules/esc.md", "Esc", "visible\x1b[2Khidden")
+        self.assertEqual(pages.reject(self.fx.paths, self.fx.key, ["_rules--esc"]), ["_pending/_rules--esc.md"])
+        self.assertFalse((self.fx.project_dir() / "_pending" / "_rules--esc.md").exists())
+
+    def test_symlinked_pending_folder_is_skipped_and_refused(self) -> None:
+        outside = self.fx.home / "outside"
+        outside.mkdir()
+        (outside / "notes--a.md").write_text(
+            HAND_WRITTEN_PENDING.format(title="A", target="notes/a.md", body="a"), encoding="utf-8")
+        self.fx.project_dir().mkdir(parents=True, exist_ok=True)
+        os.symlink(outside, self.fx.project_dir() / "_pending")
+        self.assertEqual(pages.list_pending(self.fx.paths, self.fx.key), [])
+        with self.assertRaises(PageError):
+            pages.approve(self.fx.paths, self.fx.key, ["notes--a"], NOW)
+        with self.assertRaises(PageError):
+            pages.reject(self.fx.paths, self.fx.key, ["notes--a"])
+        self.assertTrue((outside / "notes--a.md").exists())
+        self.assertFalse((self.fx.project_dir() / "notes").exists())
+
+    def test_approve_into_a_symlinked_target_folder_is_refused(self) -> None:
+        self._propose("_rules/a.md", "A", "a\n")
+        outside = self.fx.home / "outside"
+        outside.mkdir()
+        (self.fx.project_dir() / "notes").mkdir()
+        for link_target in (outside, Path("notes")):
+            with self.subTest(link_target=str(link_target)):
+                link = self.fx.project_dir() / "_rules"
+                os.symlink(link_target, link)
+                with self.assertRaises(PageError):
+                    pages.approve(self.fx.paths, self.fx.key, ["_rules--a"], NOW)
+                with self.assertRaises(PageError):
+                    pages.proposal_diff(self.fx.paths, self.fx.key,
+                                        pages.list_pending(self.fx.paths, self.fx.key)[0])
+                link.unlink()
+        self.assertEqual((os.listdir(outside), os.listdir(self.fx.project_dir() / "notes")), ([], []))
+        self.assertTrue((self.fx.project_dir() / "_pending" / "_rules--a.md").exists())
+        self.assertFalse((self.fx.project_dir() / "log-2026-12.md").exists())
+
+    def test_approve_onto_a_symlinked_target_file_is_refused(self) -> None:
+        self._propose("notes/a.md", "A", "a\n")
+        outside = self.fx.home / "outside.md"
+        outside.write_text("o\n", encoding="utf-8")
+        (self.fx.project_dir() / "notes").mkdir()
+        os.symlink(outside, self.fx.project_dir() / "notes" / "a.md")
+        with self.assertRaises(PageError):
+            pages.approve(self.fx.paths, self.fx.key, ["notes--a"], NOW)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "o\n")
+        self.assertTrue((self.fx.project_dir() / "notes" / "a.md").is_symlink())
+
+    def test_unreadable_or_mistyped_pending_files_are_skipped(self) -> None:
+        self._propose("notes/a.md", "A", "a\n")
+        locked = self._hand_write("notes--b", "notes/b.md", "B", "b")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o600)
+        self.fx.put("_pending/notes--c.md",
+                    "---\npending_target: true\npending_action: write\npending_reason: r\n"
+                    "pending_created: 2026-12-10T14:03:22Z\n---\n\nc\n")
+        self.fx.put("_pending/notes--d.md",
+                    "---\npending_target: notes/d.md\npending_action: [write]\npending_reason: r\n"
+                    "pending_created: 2026-12-10T14:03:22Z\n---\n\nd\n")
+        self.assertEqual([proposal.id for proposal in pages.list_pending(self.fx.paths, self.fx.key)],
+                         ["notes--a"])
+        for pending_id in ("notes--b", "notes--c", "notes--d"):
+            with self.subTest(pending_id=pending_id):
+                with self.assertRaises(PageError):
+                    pages.approve(self.fx.paths, self.fx.key, [pending_id], NOW)
+
+    def test_repeated_id_is_approved_once(self) -> None:
+        self._propose("notes/a.md", "A", "a\n")
+        self._propose("notes/b.md", "B", "b\n")
+        changed = pages.approve(self.fx.paths, self.fx.key, ["notes--b", "notes--a", "notes--b"], NOW)
+        self.assertEqual(changed, ["notes/b.md", "notes/a.md", "_pending/notes--b.md", "_pending/notes--a.md",
+                                   "log-2026-12.md"])
+        self.assertEqual(
+            (self.fx.project_dir() / "log-2026-12.md").read_text(encoding="utf-8"),
+            "## [2026-12-10T14:03:22Z] create | B\n## [2026-12-10T14:03:22Z] create | A\n",
+        )
