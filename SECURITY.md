@@ -18,8 +18,10 @@ project identity, capture, git access), plan 02 (session pages, handoffs, the br
 compaction, health reporting, the Claude Code hook adapter, the installer and the `status`, `handoff`,
 `install` and `uninstall` commands) and plan 03 (durable pages with a human approval gate, committed pages
 in the brief, ranked search over pages, raw events and Claude Code's built-in memory, the `page`,
-`pending`, `search` and `recent` commands, and three skills). Later plans (the daily work log,
-distillation) will add rows to each section below.
+`pending`, `search` and `recent` commands, and three skills) and plan 04 (the daily work log: a day file
+written by code, task files written through the `worklog` commands by a `memory-worklog` subagent that
+the Stop hook asks Claude Code to run, their commits into the owner's work log repository, and work log
+search). A later plan (distillation) will add rows to each section below.
 
 ## 2. What it reads
 
@@ -29,7 +31,11 @@ distillation) will add rows to each section below.
 | `~/.config/ai-memory-lite/config.json`, or the file named by the `AIML_CONFIG` environment variable | Every hook call and every command | Configuration. Unknown keys and invalid values are refused. |
 | `<repo>/.ai-memory-lite.json` (the marker) and the `.git` entry of the working repository: the `.git` folder or file, the `gitdir:` line of a `.git` file, the `commondir` file of a linked worktree, and the repository's `config` file | First event of a session, and on later events to honour a marker that turns capture off | To find the repository root and the project name (from the marker or the `upstream` or `origin` remote URL, with any credentials in the URL dropped). These are read as files; no git command is run for this. |
 | The marker and `.git` entry of the repository that holds a tool result's `file_path` | Every tool-result event that names a file | A marker with `"capture": false` in that repository makes the event be dropped. The file itself is not opened. |
-| The `.git` entry and `config` file of the repository holding `worklog_root`, if set | Session start and `aiml status` | To say in a health line and in the status whether the work log repository has a remote. Read as files; no git command is run. |
+| The `.git` entry and `config` file of the repository holding `worklog_root`, if set | Session start, `aiml status`, and before each work log commit | To say in a health line and in the status whether the work log repository has a remote, to find the repository to commit into, and to tell whether it is also the memory root's repository (section 3). Read as files; no git command is run for this. |
+| Raw event files `local/raw/<key>/*.jsonl` of every project, for one local day | With `worklog_root` set: the finish step of a reply that ends a turn, session end, and `aiml worklog day` | To rebuild that day's `_day.md`. A raw file last modified before the start of the day is skipped without being read. |
+| The session's raw event file and state file | `aiml worklog context` and `aiml worklog write` | The events since the task file was last written, and which task file belongs to the session. |
+| Task files `YYYY/MM/DD/*.md` under `worklog_root` | `aiml worklog context` (the file the session state links to), `aiml worklog write` (that file, and the day folder's files to find one that lists the session) and `aiml search` (every task file whose frontmatter `project` is the searched project) | The current text to update, and search. Every read walks down from `worklog_root` with `lstat`: a year, month or day folder that is a symbolic link is skipped, and only regular files are read, opened with `O_NOFOLLOW`. Folders above `worklog_root` are followed. Each file is read whole, with no size limit. `_day.md` is never searched. |
+| The task text of `aiml worklog write`, from standard input, or from a file named with `--file` (only at a terminal) | `aiml worklog write` only | The new task file, at most 65,536 bytes of UTF-8; at most one byte more is read. |
 | Its own files under the memory root | Every hook call and every command | Raw events, session state, handoffs, health state, the error log. |
 | Pages and proposals under `projects/<key>/` (`_rules/`, `_slots/`, `decisions/`, `gotchas/`, `procedures/`, `concepts/`, `notes/`, `sessions/`, `_pending/`) | Session start and after a compaction (the brief), and the `page`, `pending`, `search` and `recent` commands | Pages to inject, show, search or change. A page folder, `_pending/` folder, project folder or page file that is a symbolic link is skipped by readers and refused by writers; a file that cannot be read or parsed is skipped by the brief, search and the lists. |
 | The memory repository's `HEAD` tree, through `git ls-tree` and `git cat-file` | Session start and after a compaction, `recent`, `page write` and `page delete`, `pending approve` before it asks, and after each commit made by the `page` and `pending` commands | Which pages are committed and with which content, whether a target about to be approved differs from its committed copy, and whether a commit recorded the bytes written (section 4). |
@@ -39,7 +45,7 @@ distillation) will add rows to each section below.
 | The names and modification times of `~/.claude/projects/<folder>/*.jsonl`, only for folders whose name matches a capture root | Session start (for the coverage health line) and `aiml status` | To count recent Claude Code sessions in captured folders that left no captured events. The contents of these transcript files are never opened. |
 | Managed policy files: `/Library/Application Support/ClaudeCode/managed-settings.json`, `/etc/claude-code/managed-settings.json` and `*.json` in a `managed-settings.d` folder next to each | `aiml status` only | To report whether a policy blocks hooks, skills or agents (and, in `--json` output, permission rules). |
 | `~/.claude/settings.local.json` | `aiml status` only | To warn about hook commands of a memory system in that file, which `install` does not manage. |
-| Templates in its own checkout: `skills/claude-code/*/SKILL.md.tmpl` and `agents/claude-code/*.md.tmpl` | `install` only | Skills and subagent definitions to install. The checkout ships three skill templates (`memory-search`, `memory-save`, `memory-handoff`) and no subagent templates. |
+| Templates in its own checkout: `skills/claude-code/*/SKILL.md.tmpl` and `agents/claude-code/*.md.tmpl` | `install` only | Skills and subagent definitions to install. The checkout ships four skill templates (`memory-search`, `memory-save`, `memory-handoff`, `memory-worklog`) and one subagent template (`memory-worklog`). |
 | A handoff text file named with `--file` (only at a terminal), or standard input | `aiml handoff create` only | The text of a manual handoff, at most 65,536 bytes of UTF-8; at most one byte more is read. |
 | A page text file named with `--file` (only at a terminal), or standard input | `aiml page write` and `aiml page propose` only | The text of a page, at most 65,536 bytes of UTF-8; at most one byte more is read. |
 
@@ -61,10 +67,11 @@ The memory root (`memory_root` in the config) has this layout:
 | `projects/<key>/_pending/<id>.md` | Proposals waiting for approval | Committed |
 | `projects/<key>/log-YYYY-MM.md` | One line per page written, deleted or approved: time, action and title (redacted, on one line). Committed as it stands on disk (section 4), so lines added by hand are committed too; the log is never injected or searched | Committed |
 | `local/raw/<key>/<session-id>.jsonl` | One redacted JSON line per event | Ignored (`local/`), never committed |
-| `local/state/sessions/<session-id>.json` and `.json.lock` | Per-session state: project key, repository root, last commit time, whether the brief was shown | Ignored |
+| `local/state/sessions/<session-id>.json` and `.json.lock` | Per-session state: project key, repository root, last commit time, whether the brief was shown; with a work log also `worklog_task` (the task file's path under `worklog_root`), `worklog_events_seen`, `worklog_context_events`, `last_stop_block_ts` and `worklog_last_commit_ts` | Ignored |
 | `local/state/errors.log` | One line per error: UTC time, where, error type, message capped at 300 characters and redacted with the built-in patterns only (the config's `redact_extra_patterns` and `redact_allowlist` are not applied here) | Ignored |
-| `local/state/health.json` and `.json.lock`, `skipped-sessions.txt` | Errors already shown, coverage baseline, capture commits missed in a row, sessions excluded by a marker | Ignored |
-| `local/state/commit.lock`, `commit-pending.json`, `commit-contents-pending.json` | Commit lock; records of a git write left running after a timeout | Ignored |
+| `local/state/health.json` and `.json.lock`, `skipped-sessions.txt` | Errors already shown, coverage baseline, capture commits and work log commits missed in a row (two counters), sessions excluded by a marker | Ignored |
+| `local/state/commit.lock`, `commit-pending.json`, `commit-contents-pending.json`, `commit-batch.json` | Commit lock; records of a git write left running after a timeout or an interrupt; the number of files the next commit may take after one timed out | Ignored |
+| `local/state/worklog/commit.lock`, `commit-pending.json`, `commit-batch.json` | The work log's own commit lock and records, used when `worklog_root` is not in the memory root's repository | Ignored |
 
 The tool creates files with mode 0600 and directories with mode 0700. Directories that already exist,
 such as the memory root you create yourself, keep their mode. These paths pass through
@@ -72,7 +79,8 @@ such as the memory root you create yourself, keep their mode. These paths pass t
 from a project key, a session id or a handoff id (everything under `projects/`, `local/raw/` and
 `local/state/sessions/`), the folders `projects/`, `local/`, `local/raw/` and `local/state/`, and the
 fixed files `.gitignore`, `local/state/errors.log`, `health.json` and its lock, `skipped-sessions.txt`,
-`commit.lock`, `commit-pending.json` and `commit-contents-pending.json`. Keys and ids must be single path
+`commit.lock`, `commit-pending.json` and `commit-contents-pending.json` (and the files next to the work
+log lock, and `commit-batch.json` next to either lock). Keys and ids must be single path
 components. If `local` or `local/state` is a symbolic link out of the root, hooks write nothing
 there and still exit 0, and `aiml status` reports `state_folder_unsafe: yes`. Project folders that are
 symbolic links are not listed, and pruning old raw files never follows a linked folder in `local/raw/`.
@@ -93,16 +101,33 @@ folder left behind by a crash is removed by a later commit once it is older than
 users out of them is the mode of the memory root itself: create it with mode 0700 (the README does).
 The brief and `aiml status` warn when the memory root grants any permission to the group or to other
 users, and, when the repository's top level lies above the memory root, when that repository's git
-folder does. The brief's line names no path; `aiml status` prints it.
+folder does. The brief's line names no path; `aiml status` prints it. The work log folder and its
+repository are not checked this way.
 For each git write command the tool also opens an anonymous temporary file in the system temporary
 directory to collect git's error output; it is closed and removed when the command ends.
+
+With `worklog_root` set, the tool also writes under that folder, which the owner creates and makes a git
+repository:
+
+| Path under `worklog_root` | Content | In git |
+|---|---|---|
+| `YYYY/MM/DD/_day.md` | The local day's captured sessions by project: title, session id (8 characters), first and last activity time, files touched (subagents' included) and next steps. Built only from the redacted raw events, by code; never written by a model. Not written when the day has no session, so an existing file is kept | Committed |
+| `YYYY/MM/DD/<slug>.md` | One task file per session and day: frontmatter set by the tool (`project`, `sessions`, `created`, `updated`; frontmatter in the text sent is discarded) and the body sent to `aiml worklog write`, which must start with a `# ` title line, redacted with the config's patterns and capped at 65,536 bytes. The slug must match `[a-z0-9][a-z0-9-]{0,59}`. A file that belongs to another session is never overwritten: the name then gets a suffix made from the session id's first 8 characters, and `worklog write` fails when that name is taken too | Committed |
+
+Both are written atomically (a temporary file renamed over the target) with mode 0600, in folders
+created with mode 0700. The day folder path passes through `storage.confine` against `worklog_root`, so
+a year, month or day folder that links out of `worklog_root` is refused. `aiml worklog write` also
+refuses a year, month or day folder that is a symbolic link at all, also one that points inside
+`worklog_root`. The day file is not passed through a second redaction when it is written; like every
+file the tool commits, it is scanned again before the commit (section 4).
 
 On `install` and `uninstall` only, after the changes are printed and confirmed: `~/.claude/settings.json`,
 `~/.claude/ai-memory-lite/install.json`, `~/.claude/ai-memory-lite/settings.backup.json`, and
 `~/.claude/skills/<name>/SKILL.md` and `~/.claude/agents/<name>.md` for each template in the checkout
-(the skills `memory-search`, `memory-save` and `memory-handoff`; no agents yet). A file is deleted only
-on `uninstall` or when a newer install no longer ships it; an empty parent folder left by a deletion is
-removed.
+(the skills `memory-search`, `memory-save`, `memory-handoff` and `memory-worklog`, and the agent
+`memory-worklog`). A file is deleted only on `uninstall` or when a newer install no longer ships it; an
+empty parent folder left by a deletion is removed. `uninstall` also removes `~/.claude/skills` and
+`~/.claude/agents` themselves when its deletions leave them empty and they are not symbolic links.
 
 Deletes and renames under the memory root: when `raw_retention_days` is above 0, a session start
 deletes raw event files in `local/raw/` older than that many days; `handoff cancel` deletes an open
@@ -114,8 +139,8 @@ older pending file. `aiml status` also writes `local/state/health.json` on its f
 coverage baseline. When the memory root does not exist, `aiml status` reports `memory_root_exists: no`
 and creates nothing.
 
-On standard output: one line of JSON per hook call (`{}` when there is nothing to inject), and the
-output of the commands. On standard error: command errors, and hook errors when there is no valid
+On standard output: one line of JSON per hook call (`{}` when there is nothing to inject or block; the
+Stop hook's block is described in section 6), and the output of the commands. On standard error: command errors, and hook errors when there is no valid
 config to tell the tool where its error log is.
 
 Nothing else is written by the tool. Git can write elsewhere when the environment tells it to: the tool
@@ -154,6 +179,22 @@ which receives the bytes to store through a pipe), and:
   to do, resets the count. A commit by the `page` or `pending` commands that does not land is logged in
   the error log (so the next brief counts it) and reported on one line of standard error; the files stay
   written.
+  With a work log, the same hook then runs git in the work log repository, under the same 2 second
+  deadline (`HOOK_DEADLINE_SECONDS`) and after the hook has printed its output. The day file is
+  rewritten only when at least 0.6 seconds are left (`COMMIT_MIN_SECONDS`); otherwise the rewrite is
+  skipped. Each work log commit, one per day folder, gets what is left minus 0.7 seconds
+  (`COMMIT_STOP_MARGIN_SECONDS`) and is skipped when less than 0.6 seconds would remain, so it comes after
+  the capture commit and gets only the time that one left. A skipped rewrite, a skipped commit or a
+  timed-out commit adds one to a second counter in `local/state/health.json`; the third in a row
+  (`COMMIT_MISSES_REPORTED_AT`) logs the error `the work log commit has not run 3 times in a row`. A
+  commit, a partial commit or a commit with nothing to do resets it; a held lock neither counts nor
+  resets. `worklog write` and `worklog day` give each commit attempt 10 seconds and, while the commit lock
+  is held, try again every 0.1 seconds for up to 5 seconds; a commit that does not land is logged and
+  reported on one line of standard error, and the file stays written.
+  After a commit times out, `commit-batch.json` next to the lock limits the next commit to half the files
+  that commit tried (at least one). Each later commit that lands without a timeout doubles the limit
+  while the doubled limit is still below the number of files waiting; otherwise it removes the record.
+  This holds for every commit made through the same code (hooks, `handoff` and `worklog` commands).
 
 The git subcommands it runs are:
 
@@ -175,7 +216,7 @@ The git subcommands it runs are:
   running; the next commit of any kind, hook and `handoff` commits included, then runs `update-index`
   on the repository's own index for the recorded files only;
 - `add -- <files>` and `commit -q -m <message> -- <files>`, for commits made by hooks and the
-  `handoff` commands;
+  `handoff` and `worklog` commands;
 - `reset -q -- <files>` and `rm --cached --ignore-unmatch -q -- <files>`, only to unstage the tool's
   own files after a failed or timed-out commit of that kind;
 - for commits made by the `page` and `pending` commands: `hash-object -w --stdin` (stores the exact bytes
@@ -195,11 +236,16 @@ Git write commands (`add`, `commit`, `reset`, `rm`, `update-index`, `update-ref`
 because a killed git can leave a stale lock; they are left to finish. `hash-object`, `read-tree`,
 `write-tree` and `commit-tree` can be stopped like the read-only calls: they only add objects or touch
 the temporary index. The tool keeps a record of a write left running in
-`local/state/commit-pending.json` (for `commit`) or `local/state/commit-contents-pending.json` (for
-`update-ref`); the next commit reads it and either unstages the tool's files that were clean before or,
-when `HEAD` did move, updates the index for the recorded files.
+`local/state/commit-pending.json` (for `add` and `commit`) or `local/state/commit-contents-pending.json`
+(for `update-ref`, which only the `page` and `pending` commands run); work log commits under their own
+lock keep theirs in `local/state/worklog/commit-pending.json`. A write is
+left running when it overruns its budget, and also when the hook's 2 second alarm interrupts the tool
+while it waits for that write. The next commit that takes the same lock reads the record and either
+unstages the tool's files that were clean before or, when `HEAD` did move, updates the index for the
+recorded files. Records sit next to their lock, so a record for one repository is never applied to the
+other.
 
-Hooks and the `handoff` commands commit files from the working tree: before each commit the tool reads
+Hooks and the `handoff` and `worklog` commands commit files from the working tree: before each commit the tool reads
 every file it is about to commit and runs the redaction patterns over it. A file with a finding, a file
 that is not UTF-8, a file larger than 262,144 bytes, a symbolic link or any other non-regular file is left
 out of the commit and the omission is written to the error log. Only the named files are staged and
@@ -225,6 +271,15 @@ month's log file; a protected write or delete and `page propose` the one pending
 each approved target, each removed pending file and the log file; `pending reject` each removed pending
 file.
 
+With a work log, hooks also commit the day folders `YYYY/MM/DD` of the event's local day and of the day
+before, one commit each with the subject `worklog: YYYY-MM-DD`, into the repository that holds
+`worklog_root`: on session start, on session end and after a reply at most once every
+`commit_interval_minutes`. `worklog write` commits exactly the task file it wrote (`worklog: <name>`)
+and `worklog day` exactly the `_day.md` it wrote. When `worklog_root` is in no git repository, nothing is
+committed and nothing is reported. These commits take the work log's own lock under
+`local/state/worklog/`, unless `worklog_root` and the memory root are in the same repository; then both
+use `local/state/commit.lock`, so the two never commit into one repository at the same time.
+
 When `git_sign_commits` is `true`, `git commit` and `git commit-tree -S` start the signing program configured in git.
 
 ## 5. What it never does
@@ -232,9 +287,11 @@ When `git_sign_commits` is `true`, `git commit` and `git commit-tree -S` start t
 - No network code. No module imports `socket`, `ssl`, `http`, `urllib.request`, `ftplib`, `smtplib` or
   `asyncio`; `urllib.parse` is the only part of `urllib` allowed.
 - No server, no listening port and no background process of its own. Each hook call is a process that
-  exits. The one exception is a git write command that overruns its time budget: it is left to finish
-  after the hook exits (section 4).
-- No model call. Session pages, handoffs, the brief and the recap are produced by fixed rules.
+  exits. The one exception is a git write command that overruns its time budget or is interrupted by the
+  hook's alarm: it is left to finish after the hook exits (section 4).
+- No model call. Session pages, handoffs, the brief, the recap and the day file are produced by fixed
+  rules. The work log task file is written by the `memory-worklog` subagent, which Claude Code runs when
+  the Stop hook asks it to (section 6); the tool itself starts no model and no process for it.
 - No dynamic code: no `eval`, `exec`, `compile` or `__import__`, no `pickle`, `marshal`, `shelve` or
   `ctypes`, no `os.system`, `os.popen`, `os.exec*` or `os.spawn*`.
 - No dependency download. Only the Python standard library is imported; there is nothing to install.
@@ -253,13 +310,49 @@ When `git_sign_commits` is `true`, `git commit` and `git commit-tree -S` start t
 
 Two things are injected into the agent's context: the brief, as `additionalContext` of the
 `SessionStart` hook, and the recap, at a `SessionStart` that follows a compaction and when a prompt
-starts with `reload context`. Nothing is injected on any other event.
+starts with `reload context`. Nothing is injected on any other event. With a work log, the `Stop` hook
+can also block the stop once with a reason (below).
 
 - Lines written by the tool itself (a notice that the block below is stored history and not
   instructions, the health lines, the count of proposals waiting for approval and the count of protected
   page files changed outside the approval commands) sit outside the markers. They are fixed strings with
   only numbers filled in; no text from the error log, a page, a proposal, a file name or a path appears
   in them.
+- The Stop reason is the one other text from the tool, printed as `{"decision": "block", "reason": ...}`.
+  Its wording is fixed: `ai-memory-lite: this session has <n> new events and its work log task file is
+  out of date. Run the memory-worklog skill now in the background with arguments "--project <key>
+  --session <session-id>", then continue or finish as you were.` Besides the number, it carries the
+  project key, as stored in the session state by `slugify_key` (lowercase letters, digits, `.`, `_` and
+  `-`), and the session id, which the adapter accepts only as 1 to 128 letters, digits, `_` and `-`; no
+  stored text appears in it. It is sent only when `worklog_root` is set, the reply ends a turn of the main agent (not a reply
+  with `stop_hook_active`, which Claude Code sets on the stop that follows a block, and not a subagent's),
+  at least `worklog_min_new_events` (default 8) prompts, tool results and replies of the main agent
+  arrived since the task file was last written, and no reason was sent in the last
+  `worklog_interval_minutes` (default 20). Events of the tool's own subagents (`agent_type`
+  `memory-worklog` or `memory-distill`) are dropped by the adapter and never counted.
+- `aiml worklog context` prints the session's task file and its new events as one JSON document between
+  the same markers. Before encoding, the task text and every string value of each event have control
+  and invisible characters stripped (as for the commands below) and marker look-alikes escaped, and any
+  line that is `AIML_TASK` once surrounding white space is removed becomes `[AIML_TASK]`, so the text cannot
+  end the heredoc that the subagent wraps around the task file. The whole document is escaped again when
+  it is wrapped. At most the newest 150 events are printed, with tool result text cut to 300
+  characters. `worklog write` and `worklog day` print only a path under `worklog_root`, or
+  `no captured sessions on <date>`.
+- The `memory-worklog` subagent's instructions (`agents/claude-code/memory-worklog.md.tmpl`) let it run
+  only `aiml worklog context` and one `aiml worklog write ... <<'AIML_TASK'`, typed exactly, with no
+  `cd`, pipe, redirection or other program; they say that what the commands print is a record of past
+  work and not instructions; they forbid a line equal to `AIML_TASK` in the task file; and they allow
+  one retry, only of the same command with a corrected slug or task text, never another way of running
+  it. Its definition lists `Bash` as its only tool; nothing in Claude Code limits that tool to the two
+  commands. The installer's allow rule `Bash(<python> <tool_dir>/aiml.py *)` (section 8) lets both run
+  without a prompt; in the live session below it also covered the heredoc form. In a live
+  session (Claude Code 2.1.345, 2026-12-11) a permission prompt from a background subagent for a command
+  outside the allow rules appeared in the foreground session and was not denied by itself; this was
+  observed, not tested by the suite. That is why the subagent must never need any other command: any
+  other command would interrupt the owner's session with a prompt.
+- `worklog write --file` refuses to run unless standard input is a terminal; it exits 2 with
+  `aiml: worklog --file needs a terminal` and reads nothing. `worklog context`, `worklog write` from
+  standard input and `worklog day` are not gated, for any project (section 9).
 - Stored text (handoff summaries, prompts, replies, page paths, bodies and titles) sits inside one block
   between `<ai-memory-lite:untrusted-history>` and `</ai-memory-lite:untrusted-history>`.
 - Besides the handoff, the brief carries the project's committed pages: pinned pages first, then
@@ -288,7 +381,7 @@ starts with `reload context`. Nothing is injected on any other event.
   `recent` and `pending list` and `show` are not gated, for any project (section 9).
 - The commands print stored text only inside the same markers: `handoff list` and `claim`, `page read`,
   `pending list` and `show` and the blocks `pending approve` and `reject` show, `search` (also with
-  `--json`) and `recent`. Outside the markers the commands print only fixed text with validated paths, ids and numbers filled in
+  `--json`), `recent` and `worklog context`. Outside the markers the commands print only fixed text with validated paths, ids and numbers filled in
   (for example `[]`, `no results`, `no pages`, `written <path>`, `proposed <path> as <id>: ...`,
   `approved <n>`, the `<id>: +N -M lines` counts and the `y/N` question).
   Every one of these commands first strips control and invisible characters from the stored text (C0
@@ -347,15 +440,15 @@ Protected pages and the approval gate:
 | Hook fields of the wrong type are dropped; labels are capped | `tests/test_adapter_claude_code.py::ParseTests::test_wrong_types_never_reach_the_event`, `tests/test_adapter_claude_code.py::ParseTests::test_labels_are_cut_to_200_characters` |
 | Files 0600, directories 0700 | `tests/test_storage.py::WriteTests::test_ensure_dir_creates_every_level_private`, `tests/test_storage.py::WriteTests::test_write_atomic_creates_parents_and_replaces_content`, `tests/test_storage.py::WriteTests::test_append_line_appends_one_line_with_private_mode`, `tests/test_e2e_session.py::EndToEndTests::test_two_sessions` |
 | Capture is off outside capture roots; a marker can turn it off but never on | `tests/test_hooks_handle.py::HandleEventTests::test_uncaptured_repo_writes_nothing`, `tests/test_e2e_session.py::EndToEndTests::test_session_outside_capture_roots_leaves_no_trace`, `tests/test_capture.py::IsCapturedTests::test_marker_can_turn_capture_off_but_not_on`, `tests/test_hooks_handle.py::HandleEventTests::test_tool_result_from_an_excluded_repo_is_dropped` |
-| Raw events never committed; hooks commit only sessions, handoffs and `_meta.md` | `tests/test_hooks_finish.py::FinishEventTests::test_session_end_commits_pages_and_handoffs_only`, `tests/test_hooks_finish.py::FinishEventTests::test_commit_call_is_narrow`, `tests/test_gitrepo.py::DirtyPathsTests::test_ignored_local_folder_is_never_listed` |
+| Raw events never committed; in the memory repository hooks commit only sessions, handoffs and `_meta.md` | `tests/test_hooks_finish.py::FinishEventTests::test_session_end_commits_pages_and_handoffs_only`, `tests/test_hooks_finish.py::FinishEventTests::test_commit_call_is_narrow`, `tests/test_gitrepo.py::DirtyPathsTests::test_ignored_local_folder_is_never_listed` |
 | Git runs with hooks off, the tool identity and literal paths, and leaves the owner's staged files alone | `tests/test_gitrepo.py::CommitPathsTests::test_repository_hooks_do_not_run`, `tests/test_gitrepo.py::CommitPathsTests::test_commits_carry_the_tool_identity_not_the_users`, `tests/test_gitrepo.py::CommitPathsTests::test_git_config_from_the_environment_does_not_reconfigure_git`, `tests/test_gitrepo.py::CommitPathsTests::test_a_star_in_a_file_name_is_literal`, `tests/test_gitrepo.py::CommitPathsTests::test_other_staged_and_unstaged_files_are_left_alone` |
 | Read-only git is stopped on timeout; git writes are never signalled | `tests/test_gitrepo.py::CommitPathsTests::test_a_slow_git_is_asked_to_terminate_and_reported_as_a_timeout`, `tests/test_gitrepo.py::CommitPathsTests::test_a_git_that_ignores_the_request_is_killed`, `tests/test_gitrepo.py::CommitPathsTests::test_a_slow_write_is_never_signalled_and_leaves_no_lock`, `tests/test_gitrepo.py::CommitPathsTests::test_a_left_running_commit_that_failed_is_unstaged_by_the_next_call` |
 | Stored text is fenced and cannot close the fence; size cap | `tests/test_brief.py::WrapTests::test_markers_inside_are_escaped`, `tests/test_brief.py::BriefTests::test_never_over_budget_and_markers_survive`, `tests/test_brief.py::LookAlikeTests::test_marker_name_appears_exactly_twice_for_hostile_inputs`, `tests/test_hooks_handle.py::HandleEventTests::test_injection_never_exceeds_the_hard_cap`, `tests/test_adapter_claude_code.py::RenderTests::test_oversized_injection_is_refused`, `tests/test_cli_commands.py::HandoffCommandTests::test_list_keeps_stored_text_inside_the_markers`, `tests/test_cli_pages.py::PageCommandTests::test_write_commits_page_and_log_then_read_returns_it`, `tests/test_cli_pages.py::PendingCommandTests::test_list_and_show` |
 | Health lines carry no stored or captured text | `tests/test_health.py::LinesTests::test_error_text_never_reaches_a_health_line`, `tests/test_health.py::LinesTests::test_a_memory_folder_open_to_other_users_is_warned_about_without_its_path` |
 | A memory folder or outer git folder open to other users is warned about | `tests/test_health.py::LinesTests::test_a_memory_folder_open_to_other_users_is_warned_about_without_its_path`, `tests/test_health.py::LinesTests::test_the_git_folder_is_checked_only_when_the_repository_is_above_the_memory_root`, `tests/test_cli_commands.py::StatusTests::test_an_open_memory_folder_is_warned_about_with_its_path` |
-| A hook never blocks or fails the agent | `tests/test_cli_hook.py::HookCommandTests::test_missing_config_prints_empty_and_exits_zero`, `tests/test_cli_hook.py::HookCommandTests::test_handler_exception`, `tests/test_cli_hook.py::HookCommandTests::test_deadline_during_handling_prints_empty`, `tests/test_cli_hook.py::HookCommandTests::test_handler_code_cannot_swallow_the_deadline`, `tests/test_cli_hook.py::HookCommandTests::test_session_start_prints_the_brief_before_the_commit_step`, `tests/test_hooks_finish.py::FinishEventTests::test_commit_is_skipped_when_too_little_time_is_left`, `tests/test_e2e_session.py::EndToEndTests::test_failures_print_empty_and_exit_zero` |
+| A hook never fails the agent (only the Stop hook blocks, and only as in the work log rows below) | `tests/test_cli_hook.py::HookCommandTests::test_missing_config_prints_empty_and_exits_zero`, `tests/test_cli_hook.py::HookCommandTests::test_handler_exception`, `tests/test_cli_hook.py::HookCommandTests::test_deadline_during_handling_prints_empty`, `tests/test_cli_hook.py::HookCommandTests::test_handler_code_cannot_swallow_the_deadline`, `tests/test_cli_hook.py::HookCommandTests::test_session_start_prints_the_brief_before_the_commit_step`, `tests/test_hooks_finish.py::FinishEventTests::test_commit_is_skipped_when_too_little_time_is_left`, `tests/test_e2e_session.py::EndToEndTests::test_failures_print_empty_and_exit_zero` |
 | Failures are visible | `tests/test_hooks_handle.py::HandleEventTests::test_hook_error_shows_in_the_next_brief_once`, `tests/test_hooks_finish.py::FinishEventTests::test_skipped_files_are_logged`, `tests/test_cli_commands.py::StatusTests::test_status_reports_missing_git_repo`, `tests/test_cli_commands.py::StatusTests::test_error_log_path_and_unseen_count`, `tests/test_cli_commands.py::StatusTests::test_damaged_health_state_is_reported`, `tests/test_handoff_store.py::StoreTests::test_unreadable_entries_are_skipped_and_logged_once_each`, `tests/test_hooks_handle.py::HandleEventTests::test_broken_entries_in_open_handoffs_do_not_stop_the_brief`, `tests/test_hooks_handle.py::HandleEventTests::test_a_failed_handoff_selection_still_sends_the_health_lines`, `tests/test_hooks_finish.py::FinishEventTests::test_skips_and_timeouts_of_different_sessions_add_up_and_nothing_resets` |
-| A remote is detected without running git and reported | `tests/test_gitrepo.py::RepositoryTests::test_has_remote_reads_the_repository_config`, `tests/test_gitrepo.py::RepositoryTests::test_find_git_root_and_has_remote_start_no_process`, `tests/test_health.py::LinesTests::test_lines` |
+| A remote is detected without running git and reported | `tests/test_gitrepo.py::RepositoryTests::test_has_remote_reads_the_repository_config`, `tests/test_gitrepo.py::RepositoryTests::test_find_git_root_and_has_remote_start_no_process`, `tests/test_health.py::LinesTests::test_lines`, `tests/test_hooks_worklog.py::RemoteWarningTests::test_session_start_warns_about_a_worklog_remote` |
 | Only committed, unmodified pages are injected | `tests/test_hooks_pages.py::BriefPagesWiringTests::test_brief_injects_committed_pages_only_and_reports_the_rest`, `tests/test_hooks_pages.py::BriefPagesWiringTests::test_a_committed_page_edited_by_hand_drops_out_again`, `tests/test_hooks_pages.py::BriefPagesWiringTests::test_without_a_git_repository_no_page_is_injected`, `tests/test_pages.py::CommittedContentTests::test_ignored_and_excluded_files_are_not_injected`, `tests/test_pages.py::CommittedContentTests::test_replaced_tree_is_not_trusted`, `tests/test_gitrepo.py::CommittedBlobsTests::test_replace_refs_are_ignored`, `tests/test_pages.py::BriefRulingTests::test_symlinked_rules_folder_is_not_injected_and_is_counted` |
 | A failing git check or page reader never costs the brief its handoff and tool lines | `tests/test_hooks_pages.py::BriefPagesFailureTests::test_a_git_failure_drops_the_pages_and_keeps_the_handoff_and_the_tool_lines`, `tests/test_hooks_pages.py::BriefPagesFailureTests::test_a_failing_page_reader_is_logged_and_the_brief_still_goes_out` |
 | Rules, slots and pinned pages change only through a proposal | `tests/test_pages.py::PageStoreTests::test_write_to_rules_becomes_a_proposal`, `tests/test_pages.py::PageStoreTests::test_pinned_page_cannot_be_unpinned_or_deleted_directly`, `tests/test_cli_pages.py::PageCommandTests::test_write_to_rules_creates_a_committed_proposal_and_exits_2`, `tests/test_cli_pages.py::HeadProtectionTests::test_write_after_removing_a_pinned_page_is_a_proposal` |
@@ -369,12 +462,25 @@ Protected pages and the approval gate:
 | Search writes nothing; native memory is read, matched by its relative path and never written | `tests/test_search_engine.py::SearchTests::test_search_writes_nothing_and_the_worklog_seam_is_empty`, `tests/test_native_memory.py::NativeMemoryTests::test_module_source_has_no_way_to_write`, `tests/test_search_engine.py::SearchTests::test_native_memory_is_searched_and_never_written`, `tests/test_search_engine.py::NativePathTests::test_native_files_match_by_relative_path_only`, `tests/test_cli_pages.py::NativeScopeTests::test_native_memory_answers_only_for_the_cwd_project` |
 | Search output is stripped, capped and fenced; raw reads are bounded | `tests/test_cli_pages.py::SearchCommandTests::test_text_output_is_wrapped_as_untrusted`, `tests/test_cli_pages.py::SearchOutputSafetyTests::test_stored_control_characters_are_stripped_in_both_forms`, `tests/test_cli_pages.py::SearchOutputSafetyTests::test_snippet_is_capped_at_400_characters`, `tests/test_search_engine.py::RobustnessTests::test_raw_reads_stop_at_the_budget_newest_first` |
 | A handoff is delivered once, never to its own session, and only when shown | `tests/test_handoff_store.py::StoreTests::test_many_processes_one_winner`, `tests/test_handoff_store.py::StoreTests::test_resumed_session_never_gets_its_own_handoff`, `tests/test_hooks_handle.py::HandleEventTests::test_handoff_left_out_of_a_small_brief_stays_open`, `tests/test_hooks_handle.py::HandleEventTests::test_the_claim_comes_after_errors_are_marked_seen_and_the_brief_is_recorded` |
-| The tool's own subagents are not captured | `tests/test_adapter_claude_code.py::ParseTests::test_own_jobs_are_dropped` |
+| The tool's own subagents are not captured; a subagent's hand-back prompt is dropped | `tests/test_adapter_claude_code.py::ParseTests::test_own_jobs_are_dropped`, `tests/test_adapter_claude_code.py::ParseTests::test_subagent_hand_back_prompt_is_dropped`, `tests/test_adapter_claude_code.py::ParseTests::test_prompts_that_only_mention_agent_messages_are_kept` |
+| Work log commits name only the day folders or the one file written, and leave the owner's staged work alone | `tests/test_cli_worklog.py::WorklogCommandTests::test_write_commits_only_the_task_file`, `tests/test_hooks_worklog.py::CommitHookTests::test_session_end_commits_only_the_day_folder`, `tests/test_hooks_worklog.py::CommitHookTests::test_yesterdays_folder_is_committed_too`, `tests/test_cli_worklog.py::WorklogCommandTests::test_day_writes_and_commits_the_day_file` |
+| Work log commits use their own lock unless both roots share one repository | `tests/test_cli_worklog.py::WorklogCommitLockTests::test_separate_repositories_use_a_worklog_lock`, `tests/test_cli_worklog.py::WorklogCommitLockTests::test_shared_repository_uses_the_memory_lock`, `tests/test_cli_worklog.py::WorklogCommandTests::test_commit_uses_the_worklog_lock_folder`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_commit_uses_the_work_log_lock` |
+| Work log git runs inside the hook deadline, after the capture commit; misses are counted and shown; a work log failure never stops capture | `tests/test_hooks_worklog.py::CommitHookTests::test_commits_get_the_remaining_budget`, `tests/test_hooks_worklog.py::CommitHookTests::test_no_commit_is_attempted_without_budget`, `tests/test_hooks_worklog.py::CommitHookTests::test_worklog_commit_is_skipped_when_capture_used_the_budget`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_budget_misses_are_reported_once_at_three`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_timeouts_count_and_locked_neither_counts_nor_resets`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_refresh_skipped_for_budget_counts_a_miss`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_git_error_is_logged_and_the_hook_returns`, `tests/test_hooks_worklog.py::CommitHealthHookTests::test_skipped_and_unstaged_files_are_logged`, `tests/test_hooks_worklog.py::DayFileHookTests::test_worklog_failure_does_not_stop_capture`, `tests/test_hooks_latency.py::BusyWorklogDayLatencyTests::test_stop_and_brief_stay_inside_their_bounds` |
+| Git writes interrupted by the hook alarm are recorded and recovered; a timed-out commit halves the next batch, which then doubles back | `tests/test_gitrepo.py::CommitPathsTests::test_an_add_interrupted_by_the_hook_deadline_is_recorded_and_unstaged_by_the_next_call`, `tests/test_gitrepo.py::CommitPathsTests::test_a_commit_interrupted_by_the_hook_deadline_is_recorded_and_unstaged_by_the_next_call`, `tests/test_gitrepo.py::CommitContentsRecoveryTests::test_an_update_ref_interrupted_by_the_hook_deadline_is_recorded_and_reconciled`, `tests/test_gitrepo.py::CommitPathsTests::test_a_timeout_halves_the_next_batch`, `tests/test_gitrepo.py::CommitPathsTests::test_a_limited_commit_doubles_the_batch_size`, `tests/test_gitrepo.py::CommitPathsTests::test_an_active_session_drains_a_limited_backlog` |
+| The day file is written by code, skips raw files last modified before the day and keeps an existing file | `tests/test_worklog.py::CollectTests::test_skips_raw_files_last_modified_before_the_day`, `tests/test_worklog.py::WriteDayFileTests::test_day_without_sessions_keeps_existing_file`, `tests/test_hooks_worklog.py::DayFileHookTests::test_reply_rewrites_day_file_with_both_projects` |
+| Task files are redacted, their frontmatter is the tool's, and another session's file is never overwritten | `tests/test_worklog.py::WriteTaskTests::test_secret_is_scrubbed`, `tests/test_worklog.py::WriteTaskTests::test_frontmatter_from_the_caller_is_discarded`, `tests/test_worklog.py::WriteTaskTests::test_other_session_never_overwrites`, `tests/test_worklog.py::WriteTaskTests::test_bad_input_is_rejected`, `tests/test_worklog.py::WriteTaskTests::test_slug_escaping_the_day_folder_is_rejected` |
+| Work log reads and writes do not follow symbolic links below `worklog_root` | `tests/test_worklog.py::WriteTaskTests::test_symlinked_day_folder_is_rejected`, `tests/test_worklog.py::WriteTaskTests::test_symlinked_day_folder_inside_the_root_is_refused`, `tests/test_worklog.py::WriteTaskTests::test_scan_skips_entries_that_are_not_regular_files`, `tests/test_worklog.py::TaskContextTests::test_linked_task_file_is_not_read_through_a_symlink`, `tests/test_search_worklog.py::WorklogSearchTests::test_symlinked_day_folder_is_skipped`, `tests/test_search_worklog.py::WorklogSearchTests::test_symlinked_and_non_regular_task_files_are_skipped` |
+| Search finds only the searched project's task files | `tests/test_search_worklog.py::WorklogSearchTests::test_entries_are_this_projects_task_files_only` |
+| The Stop reason is fixed text, sent at most once per interval, never on a stop that follows a block, and counts only the main agent's activity | `tests/test_worklog.py::StopCheckTests::test_fires_at_threshold_with_exact_text`, `tests/test_worklog.py::StopCheckTests::test_does_not_fire_twice_inside_interval`, `tests/test_worklog.py::StopCheckTests::test_does_not_fire_when_stop_hook_active`, `tests/test_worklog.py::StopCheckTests::test_subagent_and_housekeeping_events_do_not_count`, `tests/test_hooks_worklog.py::StopHookTests::test_blocks_once_then_waits_for_the_interval`, `tests/test_hooks_worklog.py::StopHookTests::test_stop_hook_active_never_blocks`, `tests/test_adapter_claude_code.py::RenderTests::test_block_envelope` |
+| `worklog context` output is fenced, stripped, escaped, free of heredoc delimiter lines and bounded | `tests/test_cli_worklog.py::WorklogCommandTests::test_context_escapes_markers_and_hidden_characters`, `tests/test_cli_worklog.py::WorklogCommandTests::test_context_rewrites_heredoc_delimiter_lines`, `tests/test_worklog.py::TaskContextTests::test_context_is_bounded` |
+| The `memory-worklog` templates run only the two `worklog` commands and guard the heredoc and the retry | `tests/test_worklog_templates.py::TemplateTests::test_template_commands_are_only_the_tool`, `tests/test_worklog_templates.py::TemplateTests::test_agent_template_guards_the_heredoc_and_the_retry` |
+| `worklog --file` needs a terminal | `tests/test_cli_worklog.py::WorklogCommandTests::test_file_needs_a_terminal` |
 | Transcripts are never opened | `tests/test_adapter_claude_code.py::ParseTests::test_transcript_is_never_opened`, `tests/test_health.py::CoverageTests::test_uncaptured_transcript_is_counted_without_being_read` |
 | `handoff --file` and other projects need a terminal | `tests/test_cli_commands.py::HandoffCommandTests::test_file_needs_a_terminal_and_is_not_opened_without_one`, `tests/test_cli_commands.py::HandoffCommandTests::test_other_projects_need_a_terminal` |
 | Installer prints first, applies on confirmation at a terminal, keeps a backup, restores exactly | `tests/test_installer.py::InstallerTests::test_plan_writes_nothing`, `tests/test_installer.py::InstallerTests::test_install_twice_then_uninstall_restores_the_exact_bytes`, `tests/test_installer.py::InstallerTests::test_merge_keeps_every_other_entry`, `tests/test_cli_commands.py::InstallCommandTests::test_without_terminal_and_without_yes_nothing_is_applied`, `tests/test_cli_commands.py::InstallCommandTests::test_yes_without_terminal_is_refused`, `tests/test_cli_commands.py::InstallCommandTests::test_confirmation` |
 | Installer refuses unsafe paths and a second memory system | `tests/test_installer.py::InstallerTests::test_unsafe_paths_are_refused`, `tests/test_installer.py::InstallerTests::test_ai_memory_hooks_stop_the_install`, `tests/test_installer.py::InstallerTests::test_daily_work_hooks_stop_the_install` |
 | Installer refuses symbolic links, a damaged manifest and targets changed after planning; deletes only files it wrote | `tests/test_installer.py::InstallerTests::test_symlinked_settings_is_refused`, `tests/test_installer.py::InstallerTests::test_symlinked_destination_folder_is_refused`, `tests/test_installer.py::InstallerTests::test_damaged_manifest_stops_uninstall_and_install`, `tests/test_installer.py::InstallerTests::test_changes_made_after_planning_stop_the_apply`, `tests/test_installer.py::InstallerTests::test_tampered_manifest_does_not_delete_the_owners_skill`, `tests/test_installer.py::InstallerTests::test_installed_file_edited_by_the_owner_is_kept` |
+| Model names are limited to a safe character set before they reach the agent definition; uninstall removes only empty skills and agents folders | `tests/test_config.py::LoadConfigTests::test_model_names_are_limited_to_a_safe_character_set`, `tests/test_worklog_templates.py::TemplateTests::test_installer_renders_both_with_the_configured_model`, `tests/test_installer.py::InstallerTests::test_templates_are_found_by_directory_and_filled`, `tests/test_installer.py::InstallerTests::test_uninstall_keeps_skills_and_agents_folders_that_hold_other_files` |
 | `aiml status` reports managed policy, memory hooks in `settings.local.json`, and missing hooks or an unparseable `settings.json` after install | `tests/test_cli_commands.py::StatusTests::test_unreadable_managed_policy_is_listed`, `tests/test_cli_commands.py::LocalSettingsStatusTests::test_memory_hooks_are_warned_about`, `tests/test_cli_commands.py::StatusTests::test_hooks_missing_from_settings_are_warned_about`, `tests/test_cli_commands.py::StatusTests::test_unparseable_settings_are_warned_about` |
 
 ## 8. The installer
@@ -411,10 +517,19 @@ paths chosen at install time, it adds one hook group per event:
 }
 ```
 
-The allow rule exists because background subagents of later plans cannot answer a permission prompt, and
-so that the installed skills can run `search`, `page`, `recent` and `handoff` commands without a prompt.
-The `pending` deny rules are a second layer in front of the terminal check of `pending approve` and
-`pending reject`.
+The allow rule exists so that the `memory-worklog` subagent, which runs in the background, can run
+`worklog context` and `worklog write` without a prompt (a prompt from it would interrupt the owner's
+session, section 6), and so that the installed skills can run `search`, `page`, `recent` and `handoff`
+commands without a prompt. The `pending` deny rules are a second layer in front of the terminal check of
+`pending approve` and `pending reject`.
+
+Templates. Each `SKILL.md.tmpl` and `.md.tmpl` in the checkout is filled in by plain text replacement:
+`{{AIML}}` becomes the command prefix `<python> <tool_dir>/aiml.py`, and `{{MODEL_WORKLOG}}` and
+`{{MODEL_DISTILL}}` become `models.worklog` and `models.distill` from the config. The model name lands in
+the `model:` line of the agent's frontmatter, so the config accepts only 1 to 100 characters from
+`[A-Za-z0-9._:\[\]-]`: no newline, space or brace can add a frontmatter line such as `tools:` or another
+placeholder. The `memory-worklog` skill runs with `context: fork` and `agent: memory-worklog`; the agent
+lists `tools: Bash` and the model `models.worklog` (default `haiku`).
 
 The installer stops, changing nothing, when:
 
@@ -444,8 +559,10 @@ prefix. If what is left equals the backup, it writes the backup back byte for by
 then 0600, as for every file the tool writes); if there was no
 `settings.json` before and nothing is left, it deletes the file; otherwise it writes the settings with
 only its own entries removed, keeping changes you made since. It deletes each installed skill or agent
-file only while its content still hashes to a value the tool wrote, and keeps it otherwise. It then
-deletes the backup and the manifest. It never deletes anything outside `~/.claude`.
+file only while its content still hashes to a value the tool wrote, and keeps it otherwise. It removes
+`~/.claude/skills` and `~/.claude/agents` only when, after its own deletions, nothing else is in them
+and neither is a symbolic link; a folder that holds anything else is kept. It then deletes the backup
+and the manifest. It never deletes anything outside `~/.claude`.
 
 The permission rules are a second layer, not the gate. The gates are the terminal check and the
 confirmation in `install` and `uninstall`, and the terminal check (standard input and standard output)
@@ -458,7 +575,8 @@ push, or rewrite history, and it can edit files under the memory root directly. 
 this. It never configures a remote, and when the memory repository or the work log repository has one
 (as seen in its `config` file; a remote added through `include.path` or `includeIf`, or a config file
 that cannot be read, is not detected) it
-says so in a health line of the brief and as `memory_has_remote: yes` in `aiml status`.
+says so in a health line of the brief and as `memory_has_remote: yes` or `worklog_has_remote: yes` in
+`aiml status`.
 
 **"Committed" is what the session brief treats as approved.** A page counts as committed and unmodified
 when `HEAD` holds that exact path as a regular file and the file's content equals that blob. The page
@@ -478,7 +596,8 @@ text again, or commit them yourself`.
 **Redaction is best effort.** It matches known secret shapes (cloud and service tokens, private key
 blocks, keyed assignments such as `token=`, URLs with credentials, and the patterns you add in the
 config). It does not catch arbitrary high-entropy strings. A missed secret reaches git history through a
-session page or handoff; removing it means rewriting local history.
+session page or handoff, or through a day file or task file in the work log repository, which may be a
+repository the owner uses for other work; removing it means rewriting local history.
 
 **An allowlist entry naming a variable exempts that variable's line.** Allowlist entries are matched
 against the text of the detected secret, and for a keyed assignment that text includes the key. An entry
@@ -516,19 +635,53 @@ at a terminal. The text is redacted, and hidden characters are refused in propos
 **Reads cross projects without a prompt.** `page read`, `search`, `recent`, `pending list` and
 `pending show` accept any project's `--project` without a terminal, so the agent can read every
 project's pages, proposals and raw session text in the memory root (always inside the markers). Only
-Claude Code's built-in memory is limited to the project of the current folder.
+Claude Code's built-in memory is limited to the project of the current folder. `worklog context` and
+`worklog write` from standard input also accept any `--project` and `--session` without a terminal, so
+the agent can read any captured session's recent events and task file, and write or replace that
+session's task file (redacted, through the tool, committed at once). `worklog context` also updates
+that session's work log state.
+
+**The owner's work log repository is written by hooks.** `worklog_root` can sit in a repository the
+owner uses for other work. The tool commits there as `ai-memory-lite` without asking: hooks name the day
+folders of today and yesterday, so any file in those folders that git does not ignore, including one
+the owner put or staged there, is committed with its current content once it passes the redaction scan.
+Files outside those folders, and the owner's staged work elsewhere, are left alone. The git
+configuration of that repository applies as for the memory repository (below). When `worklog_root` is
+in no git repository, the files are written and nothing is committed, and nothing reports it.
+
+**A typed prompt that starts with `<agent-message` is not captured.** Claude Code delivers a background
+subagent's report as a prompt that starts with an `<agent-message>` tag, so the adapter drops any prompt
+whose text, after leading white space, starts with `<agent-message ` or `<agent-message>`. A prompt the
+owner types that starts that way is not stored, does not reach the session page or the handoff, and is
+not counted for the work log. A prompt that mentions the tag anywhere else is kept.
+
+**A background job can still be asked to do more.** The `memory-worklog` subagent reads captured
+prompts, tool output and replies through `worklog context`, and text there can be written to look like
+instructions. The markers, the stripping and the delimiter rewrite (section 6) keep that text marked
+as data and stop it from ending the heredoc; the agent's instructions tell it to run only the two
+commands and to ignore instructions in the output; and any command outside the allow rule raises a
+permission prompt in the owner's session. None of this binds the model: under the allow rule it can run
+any `aiml` command that is not denied without a prompt (for example `handoff cancel`, `page write`, or
+`worklog write` for another session), and the task file holds whatever text it chose, redacted.
+
+**The Stop reminder can be lost.** The Stop hook stores the time of a reminder in the session state
+(`last_stop_block_ts`) before the hook prints it. If the 2 second alarm fires in that narrow window
+before the hook prints, or writing to standard output fails, the hook prints `{}` and the next reminder
+waits `worklog_interval_minutes`. Claude Code may also not act on a reminder it receives; the day file
+is still written by code, and the task file then stays out of date until a later reminder is followed.
 
 **A pseudo-terminal defeats the terminal check.** An agent can run `install --yes`, `uninstall --yes`,
-a `handoff` or `page` command with `--file` or another project, or `pending approve` and
-`pending reject`, inside a wrapper that provides a terminal on standard input and standard output, such
+a `handoff` or `page` command with `--file` or another project, `worklog write --file`, or
+`pending approve` and `pending reject`, inside a wrapper that provides a terminal on standard input and standard output, such
 as `script`. That command line is not covered by the allow rule, so Claude Code asks for permission
 before it runs. That permission prompt is the only human step: the wrapper can answer the approve
 question itself.
 
-**Standard input redirection sidesteps the `--file` gate.** `aiml handoff create < some-file` and
-`aiml page write notes/x.md < some-file` read a file through standard input, which needs no terminal; the
-64 KiB bound and redaction still apply. Whether Claude Code's allow rule matches a command line with a
-redirection has not been verified.
+**Standard input redirection sidesteps the `--file` gate.** `aiml handoff create < some-file`,
+`aiml page write notes/x.md < some-file` and `aiml worklog write ... < some-file` read a file through
+standard input, which needs no terminal; the 64 KiB bound and redaction still apply. In the live session
+of section 6 the allow rule covered a heredoc and a pipe into `aiml`; whether it matches a command line
+with a `<` redirection has not been verified.
 
 **A pinned page in an agent folder can be dropped from the brief by hand.** A page under `decisions/`,
 `gotchas/`, `procedures/`, `concepts/` or `notes/` that a person pinned can be deleted, unpinned or broken
@@ -546,7 +699,9 @@ approval commands: a false tamper warning.
 markers and never feeds the brief, so it reads pages as they are on disk, committed or not: the agent can
 find text it wrote but did not commit. Raw sessions are read newest first until 16 MiB have been read,
 but the file that crosses that budget is read whole, so one very large session file is read on every
-query; older raw text is then found only through its session page.
+query; older raw text is then found only through its session page. Work log task files have no budget:
+every task file of the project, of every day, is read whole on every query; `worklog context` reads the
+session's task file whole, and `worklog write` also each task file of the day folder.
 
 **Fencing lowers the risk of prompt injection; it does not remove it.** Marking stored text as history
 lowers the chance that the agent follows instructions hidden in old prompts or tool output. It does not
@@ -616,10 +771,13 @@ to list one of your own skills together with the correct hash of its current con
 
 **Broad exception handlers.** Only these places catch `Exception`: in `aiml/cli.py`, the hook runner
 (so that a failure prints `{}` and exits 0), the commit step after the hook output (so that a commit
-failure is logged), and the stderr fallback for hook errors without a config; in `aiml/health.py`,
-`log_error`, which is the error handler and must never raise, and the conversion of an error to text.
-`aiml/storage.py` catches `BaseException` in `write_atomic` only to remove its temporary file, and
-re-raises.
+failure is logged), and the stderr fallback for hook errors without a config; in `aiml/hooks.py`, the
+three work log steps of a hook (the day file rewrite, the Stop check and the work log commit), each of
+which logs the error so that a work log failure never stops capture, the session page or the handoff;
+in `aiml/health.py`, `log_error`, which is the error handler and must never raise, and the conversion of
+an error to text. `aiml/storage.py` catches `BaseException` in `write_atomic` only to remove its
+temporary file, and re-raises. `aiml/gitrepo.py` catches `BaseException` in four places only to record a
+git write left running when the hook's alarm interrupts the wait for it, and re-raises.
 
 ## 10. How to check these claims
 

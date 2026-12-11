@@ -31,7 +31,8 @@ class SecurityDocTests(unittest.TestCase):
 
     def test_named_risks(self) -> None:
         for phrase in ("run `git` itself", "best effort", "second layer", "not being a security boundary",
-                       "disk encryption", "8,192", "linked worktree"):
+                       "disk encryption", "8,192", "linked worktree", "work log repository is written by hooks",
+                       "starts with `<agent-message`", "asked to do more", "before the hook prints"):
             self.assertIn(phrase, self.text)
 
 
