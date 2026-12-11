@@ -471,11 +471,23 @@ def _commit_worklog(event: Event, config: Config, paths: MemoryPaths, deadline: 
             return
         lock_file = worklog.worklog_commit_lock(paths, config)
         today = worklog.local_day(event.ts, config.timezone)
+        ran = False
         for day in (today - timedelta(days=1), today):
             folder = worklog.day_dir(root, day)
-            if folder.is_dir() and not _commit_worklog_folder(repo, folder, day.isoformat(), lock_file, config,
-                                                              paths, deadline):
+            if not folder.is_dir():
+                continue
+            reason = _commit_worklog_folder(repo, folder, day.isoformat(), lock_file, config, paths, deadline)
+            if reason in ("timeout", "budget"):
+                _count_worklog_miss(paths)
                 return
+            if reason == "partial":
+                _reset_worklog_misses(paths)
+                return
+            if reason not in ("committed", "nothing"):
+                return
+            ran = True
+        if ran:
+            _reset_worklog_misses(paths)
         if event.kind is not EventKind.SESSION_START:
             update_json(state_file, {"worklog_last_commit_ts": event.ts})
     except Exception as error:
@@ -491,11 +503,10 @@ def _worklog_commit_due(event: Event, state: Dict[str, Any], config: Config) -> 
 
 
 def _commit_worklog_folder(repo: Path, folder: Path, day: str, lock_file: Path, config: Config, paths: MemoryPaths,
-                           deadline: float) -> bool:
+                           deadline: float) -> Optional[str]:
     remaining = deadline - time.monotonic()
     if remaining - COMMIT_STOP_MARGIN_SECONDS < COMMIT_MIN_SECONDS:
-        _count_worklog_miss(paths)
-        return False
+        return "budget"
     redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
     try:
         result = gitrepo.commit_paths(repo_root=repo, pathspecs=[folder], message="worklog: " + day,
@@ -503,20 +514,14 @@ def _commit_worklog_folder(repo: Path, folder: Path, day: str, lock_file: Path, 
                                       timeout=remaining - COMMIT_STOP_MARGIN_SECONDS)
     except gitrepo.GitError as error:
         health.log_error(paths, "worklog", error)
-        return False
+        return None
     if result.skipped_files:
         health.log_error(paths, "worklog", RuntimeError("left out of the commit by the pre-commit checks: "
                                                         + ", ".join(result.skipped_files)))
     if result.unstaged_files:
         health.log_error(paths, "worklog", RuntimeError("recovered after a git write left running: "
                                                         + ", ".join(result.unstaged_files)))
-    if result.reason == "timeout":
-        _count_worklog_miss(paths)
-        return False
-    if result.reason not in ("committed", "partial", "nothing"):
-        return False
-    _reset_worklog_misses(paths)
-    return result.reason != "partial"
+    return result.reason
 
 
 def _count_worklog_miss(paths: MemoryPaths) -> None:

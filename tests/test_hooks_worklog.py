@@ -301,6 +301,23 @@ class CommitHealthHookTests(WorklogHookCase):
         self.finish_session_end("2026-03-10T14:23:00Z", 2.0)
         self.assertEqual(self.worklog_misses(), 0)
 
+    def test_clean_earlier_folder_does_not_reset_todays_misses(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-03-09T23:50:00Z", text="Late fix")
+        self.send(EventKind.ASSISTANT_TEXT, "2026-03-09T23:55:00Z", finish=True, text="Done.")
+        self.send(EventKind.USER_PROMPT, "2026-03-10T00:10:00Z", text="And one more thing")
+        self.send(EventKind.ASSISTANT_TEXT, "2026-03-10T00:15:00Z", finish=True, text="Done again.")
+        outcomes = {"worklog: 2026-03-09": "nothing", "worklog: 2026-03-10": "timeout"}
+
+        def by_message(*args: Any, **kwargs: Any) -> CommitResult:
+            reason = outcomes.get(kwargs["message"], "committed")
+            return CommitResult(committed=reason == "committed", reason=reason)
+
+        with mock.patch("aiml.hooks.gitrepo.commit_paths", side_effect=by_message):
+            for minute in range(3):
+                self.finish_session_end("2026-03-10T00:2%d:00Z" % minute, 2.0)
+        self.assertEqual(self.worklog_misses(), 3)
+        self.assertEqual(len([line for line in self.error_lines() if MISSES_LINE in line]), 1)
+
     def test_git_error_is_logged_and_the_hook_returns(self) -> None:
         def capture_then_fail(*args: Any, **kwargs: Any) -> CommitResult:
             if kwargs["message"].startswith("worklog: "):
