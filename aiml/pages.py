@@ -45,7 +45,9 @@ _KEY_ORDER = ("title", "kind", "tier", "pinned", "tags", "entities", "abstract",
 _PROPOSAL_ACTIONS = ("write", "delete")
 PROTECTED_WRITE_REASON = "direct write to a protected page"
 PROTECTED_DELETE_REASON = "direct delete of a protected page"
-_DATE_ONLY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE_ONLY_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_FRACTION_PATTERN = re.compile(r"(:[0-9]{2})\.([0-9]+)")
+_FRACTION_DIGITS = 6
 _PENDING_ID_PATTERN = re.compile(r"^[a-z0-9_][a-z0-9._-]*$")
 ALLOWED_CONTROLS = ("\t", "\n")
 HIDDEN_CATEGORIES = ("Cc", "Cf", "Co", "Cn", "Zl", "Zp")
@@ -85,7 +87,10 @@ class Page:
             return title.strip()
         for line in self.body.splitlines():
             if line.startswith("# "):
-                return line[2:].strip()
+                return line[2:].strip() or self._file_stem()
+        return self._file_stem()
+
+    def _file_stem(self) -> str:
         name = self.path.rsplit("/", 1)[-1]
         return name[:-3] if name.endswith(".md") else name
 
@@ -136,12 +141,16 @@ def _parse_expires_at(value: Any) -> Optional[datetime]:
             return day.replace(hour=23, minute=59, second=59, microsecond=999999, tzinfo=timezone.utc)
         if text.endswith(("Z", "z")):
             text = text[:-1] + "+00:00"
-        instant = datetime.fromisoformat(text)
+        instant = datetime.fromisoformat(_FRACTION_PATTERN.sub(_six_digit_fraction, text, count=1))
     except ValueError:
         return None
     if instant.tzinfo is None:
         return instant.replace(tzinfo=timezone.utc)
     return instant
+
+
+def _six_digit_fraction(match: "re.Match[str]") -> str:
+    return match.group(1) + "." + match.group(2).ljust(_FRACTION_DIGITS, "0")[:_FRACTION_DIGITS]
 
 
 def is_expired(page: Page, now: datetime) -> bool:

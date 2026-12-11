@@ -120,6 +120,24 @@ class PageModelTests(unittest.TestCase):
         self.assertFalse(pages.is_expired(page("not a date"), now))
         self.assertFalse(pages.is_expired(Page("notes/x.md", {}, ""), now))
 
+    def test_any_length_of_fractional_seconds_expires(self) -> None:
+        now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        for fraction in ("5", "25", "125", "1250", "12500", "125000", "1250000", "125000000"):
+            with self.subTest(fraction=fraction):
+                past = Page("notes/x.md", {"expires_at": f"2026-12-10T11:59:59.{fraction}Z"}, "")
+                future = Page("notes/x.md", {"expires_at": f"2026-12-10T12:00:00.{fraction}+00:00"}, "")
+                self.assertTrue(pages.is_expired(past, now))
+                self.assertFalse(pages.is_expired(future, now))
+
+    def test_only_ascii_digits_make_a_date(self) -> None:
+        now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        self.assertFalse(pages.is_expired(Page("notes/x.md", {"expires_at": "２０２６-１２-０９"}, ""), now))
+        self.assertTrue(pages.is_expired(Page("notes/x.md", {"expires_at": "2026-12-09"}, ""), now))
+
+    def test_an_empty_heading_falls_back_to_the_file_name(self) -> None:
+        self.assertEqual(Page("notes/deploy.md", {}, "# \n\ntext\n").title(), "deploy")
+        self.assertEqual(Page("notes/deploy.md", {}, "#   \n# Real\n").title(), "deploy")
+
 
 class PageStoreTests(unittest.TestCase):
     def setUp(self) -> None:
