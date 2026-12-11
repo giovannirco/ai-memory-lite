@@ -376,11 +376,15 @@ def render(payload: Any, now: float, segment: str = "", extra: Sequence[str] = (
     """Two status lines for the Claude Code status-line payload; a part that fails is left out."""
     inputs = read_inputs(payload)
     first = _joined(LINE_ONE, inputs, now)
-    second = _joined(LINE_TWO, inputs, now)
-    if extra and extra[0]:
-        first = extra[0] + " " + first
     if segment:
         first += "  " + segment
+    return with_extra(first + "\n" + _joined(LINE_TWO, inputs, now), extra)
+
+
+def with_extra(rendered: str, extra: Sequence[str]) -> str:
+    first, _, second = rendered.partition("\n")
+    if extra and extra[0]:
+        first = extra[0] + " " + first
     if len(extra) > 1 and extra[1]:
         second += "  " + extra[1]
     return first + "\n" + second
@@ -435,5 +439,5 @@ def command_output(data: bytes, now: float) -> str:
     payload = parse_payload(data)
     config = _load_config()
     process = _start_extra(config)
-    segment = _memory_segment(config, payload, now)
-    return render(payload, now, segment=segment, extra=_finish_extra(process, data, deadline))
+    rendered = render(payload, now, segment=_memory_segment(config, payload, now))
+    return with_extra(rendered, _finish_extra(process, data, deadline))
