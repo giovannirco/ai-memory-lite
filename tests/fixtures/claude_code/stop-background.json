@@ -1,0 +1,28 @@
+{
+  "session_id": "3f6c2a1e-0d4b-4c58-9a57-1b2c3d4e5f60",
+  "transcript_path": "/home/dev/.claude/projects/-w-api/3f6c2a1e-0d4b-4c58-9a57-1b2c3d4e5f60.jsonl",
+  "cwd": "/w/api",
+  "scratchpad_dir": "/tmp/scratchpad",
+  "prompt_id": "prompt-0001",
+  "permission_mode": "auto",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-model",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "Done. The timeout is now 30 seconds.",
+  "background_tasks": [
+    {
+      "id": "agent-abc123",
+      "type": "subagent",
+      "status": "running",
+      "description": "Run echo command",
+      "agent_type": "general-purpose"
+    }
+  ],
+  "session_crons": []
+}

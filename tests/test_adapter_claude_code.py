@@ -77,6 +77,10 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(self.parse("stop", stop_hook_active=True).stop_hook_active)
         self.assertFalse(self.parse("stop", stop_hook_active="true").stop_hook_active)
 
+    def test_running_background_tasks_do_not_change_the_stop_event(self) -> None:
+        self.assertEqual(self.adapter.parse("stop", fixture("stop-background"), NOW),
+                         expected(EventKind.ASSISTANT_TEXT, text="Done. The timeout is now 30 seconds."))
+
     def test_stop_without_message(self) -> None:
         payload = fixture("stop")
         del payload["last_assistant_message"]
