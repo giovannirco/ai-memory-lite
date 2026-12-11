@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import List, Pattern, Sequence, Tuple
 
@@ -100,6 +101,10 @@ _CONTROLS = re.compile(
     "[\x00-\x06\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u202a-\u202e"
     "\u2060-\u2064\u2066-\u2069\ufeff\ud800-\udfff]"
 )
+_BEARER_JOIN = re.compile(r"((?i:bearer))((?:" + _ESCAPES.pattern + r"|[^A-Za-z0-9._\-+/=]){1,64}?)"
+                          r"(?=[A-Za-z0-9._\-+/=]{16})")
+_HIDDEN_CATEGORIES = frozenset(("Cc", "Cf", "Co", "Cn", "Cs", "Zl", "Zp", "Mn", "Me"))
+_FILLER_CODE_POINTS = frozenset((0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0))
 _LONE_BELLS = re.compile("(\x1b\\][^\x07\x1b]*\x07)|\x07")
 _ESCAPE_BYTES = re.compile("[\x07\x1b]")
 _MARKER = re.compile(r"\[REDACTED:[a-z0-9_]+\]")
@@ -163,7 +168,21 @@ def _secret_start(match: re.Match[str]) -> int:
     return match.end("keep")
 
 
+def _is_hidden(character: str) -> bool:
+    return ord(character) in _FILLER_CODE_POINTS or unicodedata.category(character) in _HIDDEN_CATEGORIES
+
+
+def _space_joined_bearer(match: re.Match[str]) -> str:
+    joiner = match.group(2)
+    rest = _ESCAPES.sub("", joiner)
+    hides = rest != joiner or any(_is_hidden(character) for character in rest)
+    if not hides or not all(character.isspace() or _is_hidden(character) for character in rest):
+        return match.group(0)
+    return match.group(1) + " "
+
+
 def _strip_terminal_codes(text: str) -> str:
+    text = _BEARER_JOIN.sub(_space_joined_bearer, text)
     cleaned = _LONE_BELLS.sub(lambda match: match.group(1) or "", _CONTROLS.sub("", text))
     for _ in range(_ESCAPE_PASSES):
         stripped = _ESCAPES.sub("", cleaned)

@@ -21,6 +21,16 @@ class ForAgentTest(unittest.TestCase):
         cleaned = agent_text.for_agent(BEARER_SPLIT, Redactor())
         self.assertEqual(cleaned, "token is [REDACTED:bearer_token]")
 
+    def test_bearer_joined_to_its_token_by_a_hidden_character_is_redacted(self) -> None:
+        for joiner in ("​", "️", "\x85", "\x00", "\x1f", "⁠", "\U000e0020", "ㅤ", "",
+                       "\U000e0100"):
+            with self.subTest(code_point=hex(ord(joiner))):
+                cleaned = agent_text.for_agent("token is Bearer" + joiner + "abcdefghijklmnop1234", Redactor())
+                self.assertEqual(cleaned, "token is [REDACTED:bearer_token]")
+
+    def test_bearer_in_prose_reaches_the_agent_unchanged(self) -> None:
+        self.assertEqual(agent_text.for_agent("the bearer of bad news", Redactor()), "the bearer of bad news")
+
     def test_github_token_split_by_a_line_separator_is_redacted(self) -> None:
         cleaned = agent_text.for_agent("key " + GHP_SPLIT + " end", Redactor())
         self.assertEqual(cleaned, "key [REDACTED:github_token] end")

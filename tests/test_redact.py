@@ -409,6 +409,27 @@ class InvisibleCharacterTests(unittest.TestCase):
         self.assertEqual(out, "abcd e")
 
 
+class BearerJoinerTests(unittest.TestCase):
+    JOINERS = ("​", "️", "\x85", "\x00", "\x01", "\x1f", "\x1b", "\x1b[0m", "⁠", "\U000e0020",
+               "ㅤ", "", "​ ​", "​​")
+
+    def test_bearer_joined_to_its_token_by_a_hidden_character_is_redacted(self) -> None:
+        for joiner in self.JOINERS:
+            with self.subTest(code_points=[hex(ord(char)) for char in joiner]):
+                out = Redactor().scrub("auth Bearer" + joiner + "abcdefghijklmnop1234 end")
+                self.assertEqual(out, "auth [REDACTED:bearer_token] end")
+
+    def test_find_reports_a_joined_bearer_token(self) -> None:
+        findings = Redactor().find("Bearer​abcdefghijklmnop1234")
+        self.assertEqual([finding.pattern for finding in findings], ["bearer_token"])
+
+    def test_prose_and_identifiers_with_bearer_are_untouched(self) -> None:
+        for text in ("the bearer of bad news", "Bearer​of bad news", "BearerTokenAuthenticationHandler",
+                     "use a bearer token here", "bearer​, then abcdefghijklmnop1234"):
+            with self.subTest(text=text):
+                self.assertEqual(Redactor().scrub(text), text.replace("​", ""))
+
+
 class ConfiguredRedactorTests(unittest.TestCase):
     def test_extra_pattern_uses_its_configured_name(self) -> None:
         redactor = Redactor(extra_patterns=[RedactPattern(name="canary", regex=r"CANARY-[0-9]+")])
