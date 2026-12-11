@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
+import subprocess
+import sys
 import time
 import unittest
 from pathlib import Path
@@ -11,6 +14,7 @@ from unittest import mock
 from aiml import statusline, statusline_command
 from tests import support
 
+ENTRY_POINT = Path(__file__).resolve().parent.parent / "aiml.py"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -82,6 +86,45 @@ class RunTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 2)
         for pid in pids.read_text(encoding="utf-8").split():
             self.assertTrue(gone(int(pid)), pid)
+
+    def test_a_background_helper_does_not_outlive_a_successful_run(self) -> None:
+        pids = self.tmp / "pids"
+        path = self.script("sleep 47 > /dev/null 2>&1 &\necho $! > %s\nprintf 'ok\\n'\n" % pids)
+        self.assertEqual(self.run_script(path), ["ok"])
+        self.assertTrue(gone(int(pids.read_text(encoding="utf-8").split()[0])))
+
+    def test_signal_handlers_are_put_back_after_the_run(self) -> None:
+        before = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGHUP)}
+        self.run_script(self.script("printf 'x'\n"))
+        self.assertEqual({number: signal.getsignal(number) for number in before}, before)
+
+
+class SignalTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = support.isolate_environment(self)
+        self.memory = self.tmp / "memory"
+        self.memory.mkdir()
+
+    def test_a_terminated_status_line_kills_the_extra_command(self) -> None:
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=number):
+                pids = self.tmp / ("pids-%d" % number)
+                path = self.tmp / ("extra-%d.sh" % number)
+                path.write_text("#!/bin/sh\necho $$ > %s\nexec sleep 47\n" % pids, encoding="utf-8")
+                path.chmod(0o755)
+                support.write_config_file(self.tmp / "config.json",
+                                          support.make_config(self.memory, statusline_command=path))
+                runner = subprocess.Popen([sys.executable, str(ENTRY_POINT), "statusline"], stdin=subprocess.PIPE,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                runner.stdin.write(b"{}")
+                runner.stdin.close()
+                deadline = time.monotonic() + 5
+                while not pids.exists() or not pids.read_text(encoding="utf-8").strip():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                runner.send_signal(number)
+                runner.wait(timeout=5)
+                self.assertTrue(gone(int(pids.read_text(encoding="utf-8").split()[0])))
 
 
 class CommandOutputTests(unittest.TestCase):

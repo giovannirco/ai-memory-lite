@@ -419,7 +419,7 @@ def _memory_segment(config: Optional[Config], payload: Any, now: float) -> str:
         return ""
 
 
-def _start_extra(config: Optional[Config]) -> Optional[statusline_command.Process]:
+def _start_extra(config: Optional[Config]) -> Optional[statusline_command.Running]:
     if config is None or config.statusline_command is None:
         return None
     try:
@@ -428,7 +428,7 @@ def _start_extra(config: Optional[Config]) -> Optional[statusline_command.Proces
         return None
 
 
-def _finish_extra(process: Optional[statusline_command.Process], data: bytes, deadline: float) -> List[str]:
+def _finish_extra(process: Optional[statusline_command.Running], data: bytes, deadline: float) -> List[str]:
     if process is None:
         return []
     try:
