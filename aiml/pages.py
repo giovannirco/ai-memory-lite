@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -44,6 +45,8 @@ _PROTECTED_DELETE_REASON = "direct delete of a protected page"
 _DATE_ONLY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _PENDING_ID_PATTERN = re.compile(r"^[a-z0-9_][a-z0-9._-]*$")
 _ALLOWED_CONTROLS = ("\t", "\n")
+_HIDDEN_CATEGORIES = ("Cc", "Cf", "Zl", "Zp")
+_LINE_BREAKS = ("\r\n", "\r", "\u2028", "\u2029")
 _RESERVED_PROJECT_KEYS = PROTECTED_FOLDERS + (_PENDING_FOLDER,)
 
 
@@ -148,6 +151,7 @@ class Proposal:
     session_id: Optional[str]
     created: str
     page: Optional[Page]
+    digest: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -471,6 +475,7 @@ def propose(paths: MemoryPaths, project_key: str, target: str, action: str, page
     if session_id is not None and re.fullmatch(SESSION_ID_PATTERN, session_id) is None:
         raise PageError(f"invalid session id: {session_id}")
     scrubbed = _normalised_line_endings(_scrub_page(page, redactor)) if page is not None else None
+    written = _page_as_written(target, scrubbed.meta, scrubbed.body)[1] if scrubbed is not None else None
     meta: Dict[str, Any] = dict(scrubbed.meta) if scrubbed is not None else {}
     meta.update({"pending_target": target, "pending_action": action, "pending_reason": clean_reason,
                  "pending_created": now})
@@ -480,11 +485,42 @@ def propose(paths: MemoryPaths, project_key: str, target: str, action: str, page
     proposal_id = _proposal_id(target)
     pending_file = _guarded_file(_project(paths, project_key), _PENDING_FOLDER, f"{proposal_id}.md")
     write_atomic(pending_file, text)
-    return Proposal(proposal_id, target, action, clean_reason, session_id, now, scrubbed)
+    return Proposal(proposal_id, target, action, clean_reason, session_id, now, written, _digest(text))
+
+
+def _replace_line_breaks(text: str, replacement: str) -> str:
+    for line_break in _LINE_BREAKS:
+        text = text.replace(line_break, replacement)
+    return text
+
+
+def _flattened_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _replace_line_breaks(value, " ")
+    if isinstance(value, list):
+        return [_flattened_value(item) for item in value]
+    return value
 
 
 def _normalised_line_endings(page: Page) -> Page:
-    return Page(page.path, page.meta, page.body.replace("\r\n", "\n").replace("\r", "\n"))
+    meta = {key: _flattened_value(value) for key, value in page.meta.items()}
+    return Page(page.path, meta, _replace_line_breaks(page.body, "\n"))
+
+
+def _page_as_written(path: str, meta: Dict[str, Any], body: str) -> Tuple[str, Page]:
+    text = _render(path, meta, body)
+    try:
+        written_meta, written_body = parse_frontmatter(text)
+    except FrontmatterError as error:
+        raise PageError(f"{path}: the text to write does not read back: {error}") from error
+    for key in written_meta:
+        if key.startswith(_PENDING_PREFIX):
+            raise PageError(f"{path}: key {key!r} is reserved")
+    return text, Page(path, written_meta, written_body)
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def append_log(paths: MemoryPaths, project_key: str, ts: str, action: str, title: str, redactor: Redactor) -> None:
@@ -500,7 +536,7 @@ def _has_hidden_characters(text: str) -> bool:
     for character in text:
         if character in _ALLOWED_CONTROLS:
             continue
-        if unicodedata.category(character) in ("Cc", "Cf"):
+        if unicodedata.category(character) in _HIDDEN_CATEGORIES:
             return True
     return False
 
@@ -546,8 +582,8 @@ def _load_proposal(paths: MemoryPaths, project_key: str, proposal_id: str, refus
     if session is not None and not isinstance(session, str):
         raise PageError(f"proposal {proposal_id}: pending_session is not text")
     page_meta = {key: value for key, value in meta.items() if not key.startswith(_PENDING_PREFIX)}
-    page = Page(target, page_meta, body) if action == "write" else None
-    return Proposal(proposal_id, target, action, reason, session, created, page)
+    page = _page_as_written(target, page_meta, body)[1] if action == "write" else None
+    return Proposal(proposal_id, target, action, reason, session, created, page, _digest(text))
 
 
 def list_pending(paths: MemoryPaths, project_key: str) -> List[Proposal]:
@@ -587,14 +623,35 @@ def _checked_target(paths: MemoryPaths, project_key: str, proposal: Proposal) ->
     return target
 
 
-def approve(paths: MemoryPaths, project_key: str, ids: Sequence[str], redactor: Redactor, now: str) -> List[str]:
+def _current_text(path: str, target: Path) -> Optional[str]:
+    if not target.exists():
+        return None
+    if not target.is_file():
+        raise PageError(f"{path} is not a regular file")
+    try:
+        text = target.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise PageError(f"{path}: not UTF-8") from error
+    except OSError as error:
+        raise PageError(f"{path}: cannot be read") from error
+    if _has_hidden_characters(text):
+        raise PageError(f"{path}: contains control or format characters")
+    return text
+
+
+def approve(paths: MemoryPaths, project_key: str, ids: Sequence[str], expected: Dict[str, str],
+            redactor: Redactor, now: str) -> List[str]:
     planned: List[Tuple[Proposal, Optional[str]]] = []
     for proposal_id in _unique(ids):
         proposal = _load_proposal(paths, project_key, proposal_id, refuse_hidden=True)
-        _checked_target(paths, project_key, proposal)
+        if expected.get(proposal_id) != proposal.digest:
+            raise PageError(f"proposal {proposal_id} changed after it was shown")
+        _current_text(proposal.target, _checked_target(paths, project_key, proposal))
         page = proposal.page
         text = _render_checked(proposal.target, page.meta, page.body)[0] if page is not None else None
         planned.append((proposal, text))
+    if not planned:
+        return []
     log_file = _log_file(paths, project_key, now)
     for proposal, text in planned:
         target = _checked_target(paths, project_key, proposal)
@@ -626,15 +683,9 @@ def reject(paths: MemoryPaths, project_key: str, ids: Sequence[str]) -> List[str
 
 def proposal_diff(paths: MemoryPaths, project_key: str, proposal: Proposal) -> str:
     target = _page_file(paths, project_key, validate_page_path(proposal.target))
-    if target.is_file():
-        try:
-            current = target.read_bytes().decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise PageError(f"{proposal.target}: not UTF-8") from error
-        fromfile = f"a/{proposal.target}"
-    else:
-        current = ""
-        fromfile = "/dev/null"
+    existing = _current_text(proposal.target, target)
+    current = existing if existing is not None else ""
+    fromfile = f"a/{proposal.target}" if existing is not None else "/dev/null"
     if proposal.page is not None:
         proposed = _render(proposal.target, proposal.page.meta, proposal.page.body)
         tofile = f"b/{proposal.target}"
