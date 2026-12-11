@@ -1010,6 +1010,16 @@ class NativeScopeTests(unittest.TestCase):
         self.assertIn("[REDACTED:test_secret]", wrapped_json(self, out)[0]["snippet"])
 
 
+    def test_snippet_window_starting_at_a_secret_value_is_redacted(self) -> None:
+        (self.fx.home / "native" / "MEMORY.md").write_text(
+            "# Project memory\n\n" + " ".join("w%d" % index for index in range(30))
+            + " password: Hunter2Hunter2xyz a b c d e pnpm " + " ".join("v%d" % index for index in range(30)) + "\n", encoding="utf-8")
+        for extra in ((), ("--json",)):
+            code, out, _ = run_main("search", "pnpm", *extra)
+            self.assertEqual(code, 0)
+            self.assertNotIn("Hunter2Hunter2xyz", out)
+
+
 class SearchOutputSafetyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = MemoryFixture(self)
@@ -1055,6 +1065,16 @@ class SearchOutputSafetyTests(unittest.TestCase):
             self.assertNotIn("hunter2-ABCD", out)
             self.assertNotIn("hunter2-WXYZ", out)
             self.assertEqual(out.count("[REDACTED:test_secret]"), 2)
+
+    def test_snippet_window_dropping_the_bearer_keyword_is_redacted(self) -> None:
+        self.fx.put("notes/bearer.md", "---\ntitle: Bearer\n---\n\n" + " ".join("w%d" % index for index in range(30))
+                    + " Bearer abcdefghij\ufe0fklmnopqrstuv a b c d e zebra "
+                    + " ".join("v%d" % index for index in range(30)) + "\n")
+        for extra in ((), ("--json",)):
+            code, out, _ = run_main("search", "zebra", "--project", "shop-api", *extra)
+            self.assertEqual(code, 0)
+            self.assertNotIn("abcdefghijklmnopqrstuv", out)
+            self.assertNotIn("klmnopqrstuv", out)
 
     def test_snippet_is_capped_at_400_characters(self) -> None:
         self.fx.put("notes/long.md", "---\ntitle: Long\n---\n\nzebra " + " ".join(["w" * 40] * 30) + "\n")

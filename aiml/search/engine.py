@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import stat
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from aiml import worklog
+from aiml import pages, worklog
+from aiml.brief import IGNORABLE_CODE_POINTS, escape_untrusted
 from aiml.capture import list_session_ids, read_events
 from aiml.config import Config
 from aiml.event import Event
 from aiml.native_memory import find_native_memory_dir, read_native_entries
 from aiml.pages import is_expired, list_pages
+from aiml.redact import Redactor
 from aiml.search.authority import authority
 from aiml.search.bm25 import Bm25
 from aiml.search.tokenize import index_tokens, query_terms
@@ -21,6 +24,8 @@ from aiml.storage import MemoryPaths
 RRF_K = 60
 SNIPPET_TOKENS = 24
 SEARCH_RAW_MAX_BYTES = 16 * 1024 * 1024
+
+_DROPPED_CATEGORIES = pages.HIDDEN_CATEGORIES + ("Cs",)
 
 
 @dataclass(frozen=True)
@@ -65,6 +70,12 @@ def fuse(rankings: Sequence[Sequence[str]], k: int = RRF_K) -> Dict[str, float]:
         for position, item in enumerate(ranking, start=1):
             scores[item] = scores.get(item, 0.0) + 1.0 / (k + position)
     return scores
+
+
+def _agent_text(text: str, redactor: Redactor) -> str:
+    printable = "".join(character for character in text if character in pages.ALLOWED_CONTROLS or (
+        ord(character) not in IGNORABLE_CODE_POINTS and unicodedata.category(character) not in _DROPPED_CATEGORIES))
+    return redactor.scrub(escape_untrusted(printable))
 
 
 def make_snippet(text: str, terms: Sequence[str], tokens: int = SNIPPET_TOKENS) -> str:
@@ -204,14 +215,14 @@ def _voted_path(paths: MemoryPaths, project_key: str, match: _SessionMatch) -> O
 
 
 def _raw_hits(paths: MemoryPaths, project_key: str, matches: Sequence[_SessionMatch], terms: Sequence[str],
-              limit: int) -> List[SearchHit]:
+              limit: int, redactor: Redactor) -> List[SearchHit]:
     root = paths.root.resolve()
     hits: List[SearchHit] = []
     for match in matches[:limit]:
         raw_path = paths.raw_file(project_key, match.session_id).relative_to(root).as_posix()
         text = match.event.text or ""
         hits.append(SearchHit("raw", raw_path, "Session " + match.session_id[:8], match.event.kind.value,
-                              match.value, make_snippet(text, terms)))
+                              match.value, make_snippet(_agent_text(text, redactor), terms)))
     return hits
 
 
@@ -222,6 +233,7 @@ def search(paths: MemoryPaths, config: Config, project_key: str, query: str, lim
     if not terms or limit < 1:
         return []
     moment = now if now is not None else datetime.now(timezone.utc)
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
     records = _records(paths, config, project_key, moment, repo_root)
     page_list = _page_list(records, terms)
     matches = _session_matches(paths, project_key, terms)
@@ -237,20 +249,21 @@ def search(paths: MemoryPaths, config: Config, project_key: str, query: str, lim
     if not page_list and not votes:
         if kinds is not None:
             return []
-        return _raw_hits(paths, project_key, matches, terms, limit)
+        return _raw_hits(paths, project_key, matches, terms, limit, redactor)
     page_entries = [record for _, record in page_list if not (record.source == "page" and record.path in voted)]
     vote_entries = [record for record, _ in votes]
     fused = fuse([[record.id() for record in page_entries], [record.id() for record in vote_entries]])
-    snippets = {record.id(): make_snippet(record.body, terms) for record in page_entries}
+    texts = {record.id(): record.body for record in page_entries}
     for record, match in votes:
-        snippets[record.id()] = make_snippet(match.event.text or "", terms)
+        texts[record.id()] = match.event.text or ""
     ordered = [(record, 0) for record in page_entries] + [(record, 1) for record in vote_entries]
     ordered.sort(key=lambda item: (-fused[item[0].id()], item[1], item[0].path))
-    hits = [
-        SearchHit(record.source, record.path, record.title, record.kind, fused[record.id()], snippets[record.id()])
-        for record, _ in ordered
-    ]
+    chosen = [record for record, _ in ordered]
     if kinds is not None:
         wanted = {kind.casefold() for kind in kinds}
-        hits = [hit for hit in hits if hit.kind.casefold() in wanted]
-    return hits[:limit]
+        chosen = [record for record in chosen if record.kind.casefold() in wanted]
+    return [
+        SearchHit(record.source, record.path, record.title, record.kind, fused[record.id()],
+                  make_snippet(_agent_text(texts[record.id()], redactor), terms))
+        for record in chosen[:limit]
+    ]
