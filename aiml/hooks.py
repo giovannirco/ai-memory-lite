@@ -423,7 +423,10 @@ def _finish_extra(event: Event, state: Dict[str, Any], config: Config, paths: Me
         return
     turn_ended = event.kind is EventKind.ASSISTANT_TEXT and event.subagent_id is None and not event.stop_hook_active
     refresh_due = turn_ended or event.kind is EventKind.SESSION_END
-    if refresh_due and deadline - time.monotonic() >= COMMIT_MIN_SECONDS:
+    if refresh_due:
+        if deadline - time.monotonic() < COMMIT_MIN_SECONDS:
+            _count_worklog_miss(paths)
+            return
         _refresh_worklog_day(event, config, paths)
     _commit_worklog(event, config, paths, deadline)
 
@@ -485,8 +488,9 @@ def _commit_worklog(event: Event, config: Config, paths: MemoryPaths, deadline: 
             if reason not in ("committed", "nothing"):
                 return
             ran = True
-        if ran:
-            _reset_worklog_misses(paths)
+        if not ran:
+            return
+        _reset_worklog_misses(paths)
         if event.kind is not EventKind.SESSION_START:
             update_json(state_file, {"worklog_last_commit_ts": event.ts})
     except Exception as error:

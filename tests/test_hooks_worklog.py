@@ -318,6 +318,24 @@ class CommitHealthHookTests(WorklogHookCase):
         self.assertEqual(self.worklog_misses(), 3)
         self.assertEqual(len([line for line in self.error_lines() if MISSES_LINE in line]), 1)
 
+    def test_commit_time_is_stored_only_after_a_folder_commit(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-03-10T14:00:00Z", text="Fix the login timeout")
+        event = self.event(EventKind.ASSISTANT_TEXT, "2026-03-10T14:04:00Z", text="First.")
+        hooks.handle_event(event, self.config)
+        hooks.finish_event(event, self.config, 0.5)
+        self.assertFalse(self.day_file.exists())
+        self.assertNotIn("worklog_last_commit_ts", self.state())
+        self.send(EventKind.ASSISTANT_TEXT, "2026-03-10T14:05:00Z", finish=True, text="Second.")
+        self.assertEqual(support.git_log(self.repo), ["worklog: 2026-03-10", "init"])
+
+    def test_refresh_skipped_for_budget_counts_a_miss(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-03-10T14:00:00Z", text="Fix the login timeout")
+        for minute in range(3):
+            self.finish_session_end("2026-03-10T14:2%d:00Z" % minute, 0.5)
+        self.assertFalse(self.day_file.exists())
+        self.assertEqual(self.worklog_misses(), 3)
+        self.assertEqual(len([line for line in self.error_lines() if MISSES_LINE in line]), 1)
+
     def test_git_error_is_logged_and_the_hook_returns(self) -> None:
         def capture_then_fail(*args: Any, **kwargs: Any) -> CommitResult:
             if kwargs["message"].startswith("worklog: "):
