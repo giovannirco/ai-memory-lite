@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 from aiml import capture, distill, gitrepo, health, pages, worklog
+from aiml.adapters.claude_code import ClaudeCodeAdapter
 from aiml.brief import INJECTION_HARD_CAP, BriefInputs, brief_includes_handoff, compose_brief
 from aiml.config import Config
 from aiml.event import Event, EventKind, parse_ts
@@ -31,6 +32,9 @@ RECENT_TITLES_SHOWN = 10
 HANDOFF_ATTEMPTS = 3
 PAGES_MIN_SECONDS = 0.6
 SWEEP_MAX_SECONDS = 0.3
+INSTALL_OUTDATED_LINE = ("ai-memory-lite: the installed skills and agents are older than this version of the tool. "
+                         "Run aiml install --agent claude-code again.")
+_TOOL_DIR = Path(__file__).resolve().parent.parent
 
 Committed = Dict[str, Tuple[str, str]]
 T = TypeVar("T")
@@ -275,7 +279,7 @@ def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], st
     waiting = _distill_queue_len(paths, now)
     lines = tuple(health.health_lines(paths, config, _has_remote(config.memory_root),
                                       _has_remote(config.worklog_root)))
-    lines += unapproved + unreadable
+    lines += _install_lines(config) + unapproved + unreadable
     inputs = BriefInputs(lines, None, pinned, titles, waiting, pending_count, _brief_instructions(waiting))
     first = _with_handoff(inputs, candidates[0], config) if candidates else ""
     without_handoff = compose_brief(inputs, config.brief_max_chars)
@@ -286,6 +290,12 @@ def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], st
         if brief_includes_handoff(text) and _claim(paths, candidate):
             return text
     return without_handoff
+
+
+def _install_lines(config: Config) -> Tuple[str, ...]:
+    if not ClaudeCodeAdapter().templates_outdated(_TOOL_DIR, config):
+        return ()
+    return (INSTALL_OUTDATED_LINE,)
 
 
 def _with_handoff(inputs: BriefInputs, handoff: Handoff, config: Config) -> str:

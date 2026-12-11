@@ -3,10 +3,13 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+from pathlib import Path
 from typing import Any, List
 from unittest import mock
 
 from aiml import capture, health, hooks
+from aiml.adapters.base import apply_changes
+from aiml.adapters.claude_code import ClaudeCodeAdapter
 from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN, BriefInputs, compose_brief
 from aiml.config import RedactPattern
 from aiml.event import EventKind, parse_ts
@@ -17,6 +20,9 @@ from tests import support
 from tests.builders import SID, MemoryCase, ev
 
 PAGE = "projects/api/sessions/2026-12-10-sess-000.md"
+TOOL_DIR = Path(__file__).resolve().parent.parent
+OUTDATED_LINE = ("ai-memory-lite: the installed skills and agents are older than this version of the tool. "
+                 "Run aiml install --agent claude-code again.")
 
 
 def waiting(session_id: str = "earlier", updated: str = "2026-12-10T13:00:00Z", summary: str = "") -> Handoff:
@@ -174,6 +180,16 @@ class HandleEventTests(MemoryCase):
             result = self.send(EventKind.SESSION_START, source="startup")
         self.assertIn("ai-memory-lite: 2 hook error(s) since the last brief.", result.inject)
         self.assertIn("open/ is unreadable", self.paths.errors_log().read_text(encoding="utf-8"))
+
+    def test_an_outdated_install_adds_one_health_line(self) -> None:
+        adapter = ClaudeCodeAdapter(home=self.home, policy_files=[])
+        apply_changes(adapter.plan_install(TOOL_DIR, Path("/usr/bin/python3"), self.config))
+        self.assertNotIn(OUTDATED_LINE, self.send(EventKind.SESSION_START, source="startup").inject or "")
+        manifest = json.loads(adapter.manifest_path.read_text(encoding="utf-8"))
+        manifest["files"][0]["sha256"] = ["0" * 64]
+        adapter.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        result = self.send(EventKind.SESSION_START, "2026-12-10T15:00:00Z", source="startup")
+        self.assertEqual((result.inject or "").count(OUTDATED_LINE), 1)
 
     def test_broken_entries_in_open_handoffs_do_not_stop_the_brief(self) -> None:
         write_open(self.paths, waiting())

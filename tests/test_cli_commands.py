@@ -143,6 +143,20 @@ class StatusTests(CommandCase):
         self.assertIn("claude_code.settings_unreadable: no\n", out)
         self.assertNotIn("warning:", out)
 
+    def test_status_reports_whether_the_installed_templates_are_outdated(self) -> None:
+        self._install()
+        out = self.run_cli(["status"])[1]
+        self.assertIn("claude_code.templates_outdated: no\n", out)
+        self.assertNotIn("warning:", out)
+        template = self.tool / "skills" / "claude-code" / "memory-demo" / "SKILL.md.tmpl"
+        template.parent.mkdir(parents=True)
+        template.write_text("new", encoding="utf-8")
+        out = self.run_cli(["status"])[1]
+        self.assertIn("claude_code.templates_outdated: yes\n", out)
+        self.assertIn("warning: the installed skills and agents are older than this version of the tool; run aiml "
+                      "install --agent claude-code again\n", out)
+        self.assertIs(json.loads(self.run_cli(["status", "--json"])[1])["claude_code"]["templates_outdated"], True)
+
     def test_hooks_missing_from_settings_are_warned_about(self) -> None:
         settings = self._install()
         data = json.loads(settings.read_text(encoding="utf-8"))

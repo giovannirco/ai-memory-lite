@@ -130,6 +130,12 @@ def _accepted_hashes(change: InstallChange) -> List[str]:
     return hashes
 
 
+def _render_template(template: Path, prefix: str, config: Config) -> str:
+    return (template.read_text(encoding="utf-8").replace("{{AIML}}", prefix)
+            .replace("{{MODEL_WORKLOG}}", config.models.worklog)
+            .replace("{{MODEL_DISTILL}}", config.models.distill))
+
+
 def _is_command_prefix(value: Any) -> bool:
     return isinstance(value, str) and re.fullmatch(COMMAND_PREFIX_PATTERN, value) is not None
 
@@ -567,9 +573,7 @@ class ClaudeCodeAdapter:
                 raise InstallError(f"refusing to overwrite {destination}")
             if old_text is not None and _sha256(old_text) not in installed[str(destination)]:
                 raise InstallError(f"refusing to overwrite {destination}: it changed since it was installed")
-            text = (template.read_text(encoding="utf-8").replace("{{AIML}}", prefix)
-                    .replace("{{MODEL_WORKLOG}}", config.models.worklog)
-                    .replace("{{MODEL_DISTILL}}", config.models.distill))
+            text = _render_template(template, prefix, config)
             changes.append(InstallChange(destination, f"write {kind} {destination}", text, old_text))
         return changes
 
@@ -672,6 +676,18 @@ class ClaudeCodeAdapter:
         if installed:
             report.update(self._settings_hook_check())
         return report
+
+    def templates_outdated(self, tool_dir: Path, config: Config) -> bool:
+        try:
+            manifest = self._read_manifest()
+            if manifest is None:
+                return False
+            installed = {entry["path"]: entry["sha256"][0] for entry in manifest["files"]}
+            current = {str(destination): _sha256(_render_template(template, manifest["command_prefix"], config))
+                       for template, destination, _ in self._templates(tool_dir)}
+            return installed != current
+        except Exception:
+            return False
 
     def _settings_hook_check(self) -> Dict[str, Any]:
         try:

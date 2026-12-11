@@ -55,6 +55,8 @@ class Adapter(Protocol):
 
     def status(self) -> Dict[str, Any]: ...
 
+    def templates_outdated(self, tool_dir: Path, config: Config) -> bool: ...
+
 
 def read_current_text(path: Path) -> Optional[str]:
     """Return the file's text, or None when it does not exist."""

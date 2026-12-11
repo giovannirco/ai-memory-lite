@@ -10,6 +10,7 @@ from unittest import mock
 
 from aiml.adapters.base import FolderRemoval, ForeignHooksError, InstallError, apply_changes
 from aiml.adapters.claude_code import ClaudeCodeAdapter, read_managed_policy
+from aiml.config import Models
 from tests.builders import MemoryCase
 
 PYTHON = Path("/usr/bin/python3")
@@ -524,6 +525,59 @@ class InstallerTests(MemoryCase):
         self.settings = self.claude / "settings.json"
         self.adapter = ClaudeCodeAdapter(home=home, policy_files=[])
         self.prefix = "/usr/bin/python3 %s/aiml.py" % self.tool
+
+class TemplatesOutdatedTests(MemoryCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.tool = self.tmp / "ai-memory-lite"
+        self.tool.mkdir()
+        self.adapter = ClaudeCodeAdapter(home=self.home, policy_files=[])
+        self.skill = self.write_template("skills/claude-code/memory-demo/SKILL.md.tmpl", "Run `{{AIML}} search`.\n")
+        self.write_template("agents/claude-code/memory-worklog.md.tmpl", "model: {{MODEL_WORKLOG}}\n")
+
+    def test_no_install_is_not_outdated(self) -> None:
+        self.assertFalse(self.adapter.templates_outdated(self.tool, self.config))
+
+    def test_fresh_install_is_current(self) -> None:
+        self.install()
+        self.assertFalse(self.adapter.templates_outdated(self.tool, self.config))
+
+    def test_a_changed_template_makes_the_install_outdated(self) -> None:
+        self.install()
+        self.skill.write_text("Run `{{AIML}} search --lease`.\n", encoding="utf-8")
+        self.assertTrue(self.adapter.templates_outdated(self.tool, self.config))
+        self.install()
+        self.assertFalse(self.adapter.templates_outdated(self.tool, self.config))
+
+    def test_a_new_or_removed_template_makes_the_install_outdated(self) -> None:
+        self.install()
+        added = self.write_template("skills/claude-code/memory-new/SKILL.md.tmpl")
+        self.assertTrue(self.adapter.templates_outdated(self.tool, self.config))
+        added.unlink()
+        self.skill.unlink()
+        self.assertTrue(self.adapter.templates_outdated(self.tool, self.config))
+
+    def test_a_changed_model_makes_the_install_outdated(self) -> None:
+        self.install()
+        config = self.make_config(models=Models(worklog="sonnet", distill="opus"))
+        self.assertTrue(self.adapter.templates_outdated(self.tool, config))
+
+    def test_a_damaged_manifest_or_unreadable_template_is_not_reported(self) -> None:
+        self.install()
+        with mock.patch.object(Path, "read_text", side_effect=OSError("denied")):
+            self.assertFalse(self.adapter.templates_outdated(self.tool, self.config))
+        self.adapter.manifest_path.write_text(json.dumps({"broken": True}), encoding="utf-8")
+        self.assertFalse(self.adapter.templates_outdated(self.tool, self.config))
+
+    def install(self) -> None:
+        apply_changes(self.adapter.plan_install(self.tool, PYTHON, self.config))
+
+    def write_template(self, relative: str, text: str = "x") -> Path:
+        template = self.tool / relative
+        template.parent.mkdir(parents=True, exist_ok=True)
+        template.write_text(text, encoding="utf-8")
+        return template
+
 
 class ManagedPolicyTests(MemoryCase):
     def test_no_policy(self) -> None:
