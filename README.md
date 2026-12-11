@@ -2,23 +2,28 @@
 
 A Python tool, `aiml`, run as short-lived processes from AI coding agent hooks. It captures each
 session's events into redacted local files, writes a session page and a handoff after every turn, and
-injects a brief at session start. Later plans add search from the command line, a daily work log, and a
-queue of finished sessions for an agent to distill into proposed pages that a human approves. All state is
+injects a brief at session start. Durable pages (decisions, gotchas, rules and more) can be saved and
+searched from the command line; rules and pinned pages change only with a human's approval. Later plans
+add a daily work log and a queue of finished sessions for an agent to distill into proposed pages. All state is
 plain files in local git folders. There is no server, no database, no network code and no
 third-party runtime dependency.
 
 ## What works now and what comes later
 
-Built so far (plans 01 and 02), for Claude Code:
+Built so far (plans 01 to 03), for Claude Code:
 
 - every prompt, tool result and reply in a captured repository is redacted and stored;
 - after every turn the session page and the session's handoff are rewritten, with no model call;
-- the next session in the same project starts with a brief that carries the latest handoff;
+- the next session in the same project starts with a brief that carries the latest handoff, the
+  committed rules, slots and pinned pages, and recently changed page titles;
 - after a compaction, and when you type `reload context`, the agent gets a recap of the session;
-- `aiml status`, `aiml handoff`, `aiml install` and `aiml uninstall`.
+- durable pages, with proposals for rules, slots and pinned pages that only you approve, at a terminal;
+- ranked full-text search over pages, captured sessions and Claude Code's built-in memory;
+- three skills for the agent: `memory-search`, `memory-save` and `memory-handoff`;
+- `aiml status`, `handoff`, `page`, `pending`, `search`, `recent`, `install` and `uninstall`.
 
-Later plans add pages and full-text search (plan 03), the daily work log (plan 04) and distillation of
-finished sessions into proposed pages that you approve (plan 05).
+Later plans add the daily work log (plan 04) and distillation of finished sessions into proposed pages
+that you approve (plan 05).
 
 ## Requirements
 
@@ -49,7 +54,8 @@ finished sessions into proposed pages that you approve (plan 05).
    `brief_max_chars` (1500 to 9500, default 4000), `commit_interval_minutes` (default 10),
    `raw_retention_days` (default 0, keep forever), `redact_extra_patterns` (a list of
    `{"name": ..., "regex": ...}`), `redact_allowlist` (strings of 8 characters or more that are never
-   redacted) and `git_sign_commits` (default `false`).
+   redacted), `git_sign_commits` (default `false`) and `native_memory_dir` (where search finds Claude
+   Code's built-in memory, when not in the default place).
 
 3. Create the memory folder and make it a git repository:
 
@@ -71,8 +77,9 @@ finished sessions into proposed pages that you approve (plan 05).
    python3 aiml.py install --agent claude-code
    ```
 
-   It prints every change to `~/.claude/settings.json` and asks before applying anything. The hook
-   commands use the absolute path of the Python that ran `install`.
+   It prints every change to `~/.claude/settings.json` and the three skills it writes under
+   `~/.claude/skills/`, and asks before applying anything. The hook commands use the absolute path of
+   the Python that ran `install`.
 
 5. Check the result:
 
@@ -119,6 +126,16 @@ All commands run as `python3 aiml.py <command>` from the checkout.
   standard input.
 - `handoff list [--project KEY]`, `handoff claim ID [--project KEY]`, `handoff cancel ID [--project KEY]`.
   Without `--project`, the project of the current folder is used.
+- `page read PATH`, `page write PATH`, `page delete PATH` and
+  `page propose PATH --reason TEXT [--delete] [--session ID]`, each with `[--project KEY]`: pages live
+  under `decisions/`, `gotchas/`, `procedures/`, `concepts/`, `notes/`, `_rules/` and `_slots/`; the text
+  comes from standard input, or from `--file PATH` at a terminal. A write or delete of a rule, a slot or a
+  pinned page becomes a proposal and exits 2.
+- `pending list`, `pending show ID`, and `pending approve ID... | --all` and `pending reject ID... | --all`,
+  each with `[--project KEY]`: review proposals. Approve and reject need a terminal and ask first.
+- `search QUERY [--kind KIND]... [--limit N] [--json] [--project KEY]`: ranked search over pages,
+  captured sessions and Claude Code's built-in memory.
+- `recent [--limit N] [--project KEY]`: the most recently changed committed pages.
 - `install --agent claude-code [--yes]` and `uninstall --agent claude-code [--yes]`: both need a
   terminal; `--yes` only skips the question. `uninstall` restores `~/.claude/settings.json` to its bytes
   before the install when you have not changed it since, and otherwise removes only the tool's entries.

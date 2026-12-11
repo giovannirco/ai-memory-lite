@@ -36,5 +36,10 @@ What was ported so far, and where it lives:
 | `crates/ai-memory-hooks/src/synth.rs`, `crates/ai-memory-core/src/scaffolding.rs` | `aiml/session_page.py` |
 | `crates/ai-memory-hooks/src/router.rs` (`build_auto_handoff`, `derive_open_questions`, brief rendering, untrusted markers) | `aiml/handoff.py`, `aiml/brief.py` |
 | `crates/ai-memory-hooks/src/recap.rs` | `aiml/recap.py` |
+| `crates/ai-memory-store/src/reader.rs` (`PageAuthority::from_stored`, reciprocal rank fusion, observation votes) | `aiml/search/authority.py`, `aiml/search/engine.py` |
+| `crates/ai-memory-store/src/fts_query.rs` (`DEFAULT_STOPWORDS`, bare-query handling), `crates/ai-memory-store/migrations/V17__pages_fts_index_path.sql` (tokenizer settings, path search text) | `aiml/search/tokenize.py` |
+| `crates/ai-memory-core/src/page.rs` (`parse_expires_at_instant`), `crates/ai-memory-wiki/src/markdown.rs` (title derivation) | `aiml/pages.py` |
+| `crates/ai-memory-core/src/routing_skills/` (retrieval, durable-pages, handoff) | `skills/claude-code/memory-search`, `memory-save`, `memory-handoff` |
+| `evals/src/retrieval/grep.rs` (baseline definition) | `tests/test_retrieval.py` |
 
 Ideas taken from the author's own `daily-work` engine: the redactor, atomic writes, the coverage alarm.
