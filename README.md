@@ -114,6 +114,11 @@ Built so far (plans 01 to 05), for Claude Code:
    and the two subagents, `memory-worklog` and `memory-distill`, it writes under `~/.claude/agents/`, and
    asks before applying anything. The hook commands use the absolute path of the Python that ran `install`.
 
+   Two memory systems must not run side by side, so `install` stops when `~/.claude/settings.json`
+   already has hooks of another memory system and lists their commands. Remove them first, with that
+   tool's own uninstall or by deleting those hook entries from `~/.claude/settings.json`, then run
+   `install` again.
+
 6. Check the result:
 
    ```sh
@@ -294,7 +299,7 @@ All commands run as `python3 aiml.py <command>` from the checkout.
   `"capture": false`, and that the config file is valid: without a valid config, hooks report the
   problem only on standard error, and `aiml status` shows the error.
 - **Another memory system.** `install` stops when `~/.claude/settings.json` already has hooks of
-  ai-memory or of the daily-work engine; remove them first. `install` does not manage
+  another memory system; remove them first (setup step 5). `install` does not manage
   `~/.claude/settings.local.json`; `aiml status` warns when memory hooks are there.
 
 ## Security
