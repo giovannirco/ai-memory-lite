@@ -160,6 +160,7 @@ class Proposal:
     created: str
     page: Optional[Page]
     digest: str = field(default="", compare=False)
+    target_snapshot: Optional[bytes] = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -554,7 +555,8 @@ def propose(paths: MemoryPaths, project_key: str, target: str, action: str, page
     pending_file = _guarded_file(_project(paths, project_key), _PENDING_FOLDER, f"{proposal_id}.md")
     current = _target_bytes(target, _page_file(paths, project_key, target))
     write_atomic(pending_file, text)
-    return Proposal(proposal_id, target, action, clean_reason, session_id, now, written, _digest(text, current))
+    return Proposal(proposal_id, target, action, clean_reason, session_id, now, written, _digest(text, current),
+                    current)
 
 
 def _replace_line_breaks(text: str, replacement: str) -> str:
@@ -631,7 +633,16 @@ def _pending_string(meta: Dict[str, Any], key: str, proposal_id: str) -> str:
     return value
 
 
-def _load_proposal(paths: MemoryPaths, project_key: str, proposal_id: str, refuse_hidden: bool) -> Proposal:
+@dataclass(frozen=True)
+class _PendingFile:
+    text: str
+    meta: Dict[str, Any]
+    body: str
+    target: str
+    action: str
+
+
+def _read_pending(paths: MemoryPaths, project_key: str, proposal_id: str) -> _PendingFile:
     pending_file = _pending_file(paths, project_key, proposal_id)
     if not pending_file.is_file():
         raise PageError(f"proposal not found: {proposal_id}")
@@ -641,8 +652,6 @@ def _load_proposal(paths: MemoryPaths, project_key: str, proposal_id: str, refus
         raise PageError(f"proposal {proposal_id}: not UTF-8") from error
     except OSError as error:
         raise PageError(f"proposal {proposal_id}: cannot be read") from error
-    if refuse_hidden and _has_hidden_characters(text):
-        raise PageError(f"proposal {proposal_id}: contains control or format characters")
     try:
         meta, body = parse_frontmatter(text)
     except FrontmatterError as error:
@@ -653,15 +662,24 @@ def _load_proposal(paths: MemoryPaths, project_key: str, proposal_id: str, refus
         raise PageError(f"proposal {proposal_id}: invalid action")
     if _proposal_id(target) != proposal_id:
         raise PageError(f"proposal {proposal_id}: does not match its target {target}")
-    reason = _pending_string(meta, "pending_reason", proposal_id)
-    created = _pending_string(meta, "pending_created", proposal_id)
+    _pending_string(meta, "pending_reason", proposal_id)
+    _pending_string(meta, "pending_created", proposal_id)
     session = meta.get("pending_session")
     if session is not None and not isinstance(session, str):
         raise PageError(f"proposal {proposal_id}: pending_session is not text")
+    return _PendingFile(text, meta, body, target, action)
+
+
+def _load_proposal(paths: MemoryPaths, project_key: str, proposal_id: str) -> Proposal:
+    pending = _read_pending(paths, project_key, proposal_id)
+    if _has_hidden_characters(pending.text):
+        raise PageError(f"proposal {proposal_id}: contains control or format characters")
+    meta = pending.meta
     page_meta = {key: value for key, value in meta.items() if not key.startswith(_PENDING_PREFIX)}
-    page = _page_as_written(target, page_meta, body)[1] if action == "write" else None
-    current = _target_bytes(target, _page_file(paths, project_key, target))
-    return Proposal(proposal_id, target, action, reason, session, created, page, _digest(text, current))
+    page = _page_as_written(pending.target, page_meta, pending.body)[1] if pending.action == "write" else None
+    current = _target_bytes(pending.target, _page_file(paths, project_key, pending.target))
+    return Proposal(proposal_id, pending.target, pending.action, meta["pending_reason"], meta.get("pending_session"),
+                    meta["pending_created"], page, _digest(pending.text, current), current)
 
 
 def list_pending(paths: MemoryPaths, project_key: str) -> List[Proposal]:
@@ -680,7 +698,7 @@ def list_pending(paths: MemoryPaths, project_key: str) -> List[Proposal]:
         if not name.endswith(".md"):
             continue
         try:
-            found.append(_load_proposal(paths, project_key, name[: -len(".md")], refuse_hidden=True))
+            found.append(_load_proposal(paths, project_key, name[: -len(".md")]))
         except (PageError, OSError):
             continue
     return sorted(found, key=lambda proposal: proposal.id)
@@ -701,17 +719,13 @@ def _checked_target(paths: MemoryPaths, project_key: str, proposal: Proposal) ->
     return target
 
 
-def _current_text(path: str, target: Path) -> Optional[str]:
-    if not target.exists():
+def _snapshot_text(path: str, snapshot: Optional[bytes]) -> Optional[str]:
+    if snapshot is None:
         return None
-    if not target.is_file():
-        raise PageError(f"{path} is not a regular file")
     try:
-        text = target.read_bytes().decode("utf-8")
+        text = snapshot.decode("utf-8")
     except UnicodeDecodeError as error:
         raise PageError(f"{path}: not UTF-8") from error
-    except OSError as error:
-        raise PageError(f"{path}: cannot be read") from error
     if _has_hidden_characters(text):
         raise PageError(f"{path}: contains control or format characters")
     return text
@@ -721,10 +735,11 @@ def approve(paths: MemoryPaths, project_key: str, ids: Sequence[str], expected: 
             redactor: Redactor, now: str) -> List[str]:
     planned: List[Tuple[Proposal, Optional[str]]] = []
     for proposal_id in _unique(ids):
-        proposal = _load_proposal(paths, project_key, proposal_id, refuse_hidden=True)
+        proposal = _load_proposal(paths, project_key, proposal_id)
         if expected.get(proposal_id) != proposal.digest:
             raise PageError(f"proposal {proposal_id} changed after it was shown")
-        _current_text(proposal.target, _checked_target(paths, project_key, proposal))
+        _checked_target(paths, project_key, proposal)
+        _snapshot_text(proposal.target, proposal.target_snapshot)
         page = proposal.page
         text = _render_checked(proposal.target, page.meta, page.body)[0] if page is not None else None
         planned.append((proposal, text))
@@ -751,17 +766,19 @@ def approve(paths: MemoryPaths, project_key: str, ids: Sequence[str], expected: 
 
 
 def reject(paths: MemoryPaths, project_key: str, ids: Sequence[str]) -> List[str]:
-    proposals = [_load_proposal(paths, project_key, proposal_id, refuse_hidden=False) for proposal_id in _unique(ids)]
+    proposal_ids = _unique(ids)
+    for proposal_id in proposal_ids:
+        _read_pending(paths, project_key, proposal_id)
     removed: List[str] = []
-    for proposal in proposals:
-        _pending_file(paths, project_key, proposal.id).unlink()
-        removed.append(f"{_PENDING_FOLDER}/{proposal.id}.md")
+    for proposal_id in proposal_ids:
+        _pending_file(paths, project_key, proposal_id).unlink()
+        removed.append(f"{_PENDING_FOLDER}/{proposal_id}.md")
     return removed
 
 
 def proposal_diff(paths: MemoryPaths, project_key: str, proposal: Proposal) -> str:
-    target = _page_file(paths, project_key, validate_page_path(proposal.target))
-    existing = _current_text(proposal.target, target)
+    _page_file(paths, project_key, validate_page_path(proposal.target))
+    existing = _snapshot_text(proposal.target, proposal.target_snapshot)
     current = existing if existing is not None else ""
     fromfile = f"a/{proposal.target}" if existing is not None else "/dev/null"
     if proposal.page is not None:

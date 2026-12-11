@@ -1254,3 +1254,59 @@ class NestedFrontmatterAndTargetBindingTests(unittest.TestCase):
         self.assertEqual(appeared.read_text(encoding="utf-8"), "---\ntitle: N\n---\n\nmade by hand\n")
         self.assertTrue((self.fx.project_dir() / "_pending" / "notes--n.md").exists())
 
+
+
+class RejectAndSnapshotTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self)
+
+    def _hand_write(self, pending_id: str, target: str, body: str) -> Path:
+        return self.fx.put(f"_pending/{pending_id}.md",
+                           "---\npending_action: write\npending_created: 2026-12-10T14:03:22Z\n"
+                           f"pending_reason: r\npending_target: {target}\n---\n\n" + body)
+
+    def _assert_rejected(self, pending_id: str) -> None:
+        self.assertEqual(pages.reject(self.fx.paths, self.fx.key, [pending_id]), [f"_pending/{pending_id}.md"])
+        self.assertFalse((self.fx.project_dir() / "_pending" / f"{pending_id}.md").exists())
+
+    def test_reject_removes_a_proposal_whose_target_folder_is_linked(self) -> None:
+        self._hand_write("_rules--a", "_rules/a.md", "a\n")
+        (self.fx.project_dir() / "notes").mkdir()
+        os.symlink("notes", self.fx.project_dir() / "_rules")
+        self._assert_rejected("_rules--a")
+
+    def test_reject_removes_a_proposal_whose_target_is_a_directory(self) -> None:
+        self._hand_write("notes--d", "notes/d.md", "d\n")
+        (self.fx.project_dir() / "notes" / "d.md").mkdir(parents=True)
+        self._assert_rejected("notes--d")
+
+    def test_reject_removes_a_proposal_whose_target_is_unreadable(self) -> None:
+        self._hand_write("notes--l", "notes/l.md", "l\n")
+        locked = self.fx.put("notes/l.md", "---\ntitle: L\n---\n\nl\n")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o600)
+        self._assert_rejected("notes--l")
+
+    def test_reject_removes_a_proposal_with_a_nested_frontmatter_body(self) -> None:
+        self._hand_write("notes--n", "notes/n.md", "---\n---\n---\npinned: true\ntitle: Real\n---\n\ns\n")
+        self._assert_rejected("notes--n")
+
+    def test_reject_removes_a_proposal_that_smuggles_pending_keys(self) -> None:
+        self._hand_write("notes--y", "notes/y.md", "---\npending_target: _rules/z.md\n---\n\ny\n")
+        self._assert_rejected("notes--y")
+
+    def test_proposal_diff_shows_the_snapshot_the_digest_binds(self) -> None:
+        note = self.fx.put("notes/a.md", "---\ntitle: A\n---\n\nold line\n")
+        page = Page("notes/a.md", {"title": "A"}, "new line\n")
+        pages.propose(self.fx.paths, self.fx.key, "notes/a.md", "write", page, "from session", None,
+                      self.fx.redactor, NOW)
+        listed = pages.list_pending(self.fx.paths, self.fx.key)[0]
+        self.assertEqual(listed.digest, shown(self.fx.paths, self.fx.key, ["notes--a"])["notes--a"])
+        note.write_text("---\ntitle: A\n---\n\nswapped after show\n", encoding="utf-8")
+        self.assertEqual(
+            pages.proposal_diff(self.fx.paths, self.fx.key, listed),
+            "--- a/notes/a.md\n+++ b/notes/a.md\n@@ -2,4 +2,4 @@\n title: A\n ---\n \n-old line\n+new line",
+        )
+        with self.assertRaises(PageError):
+            pages.approve(self.fx.paths, self.fx.key, ["notes--a"], {"notes--a": listed.digest}, self.fx.redactor, NOW)
+        self.assertEqual(note.read_text(encoding="utf-8"), "---\ntitle: A\n---\n\nswapped after show\n")
