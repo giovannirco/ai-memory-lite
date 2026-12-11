@@ -11,7 +11,7 @@ from aiml import capture, health, hooks
 from aiml.adapters.base import apply_changes
 from aiml.adapters.claude_code import ClaudeCodeAdapter
 from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN, BriefInputs, compose_brief
-from aiml.config import RedactPattern
+from aiml.config import ProjectSettings, RedactPattern
 from aiml.event import EventKind, parse_ts
 from aiml.handoff import Handoff, HandoffError, list_open, write_open
 from aiml.hooks import HookResult, handle_event
@@ -498,6 +498,74 @@ class HandleEventTests(MemoryCase):
         self.send(EventKind.TOOL_RESULT, "2026-12-10T14:02:00Z", tool="Read", tool_ok=True,
                   text="PRIVATE CONTENT", file_path=str(private / "gone" / "deleted.md"))
         self.assertEqual([event.kind for event in self.events()], [EventKind.USER_PROMPT])
+
+    def with_projects(self, entries: Any) -> None:
+        self.config = self.make_config(projects=entries)
+
+    def test_config_excluded_session_is_only_noted_and_stays_excluded(self) -> None:
+        private = self.make_repo("private")
+        self.with_projects({private: ProjectSettings(project=None, capture=False, ignore_paths=())})
+        self.assertEqual(self.send(EventKind.SESSION_START, cwd=private, source="startup"), HookResult())
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", cwd=private, text="private work")
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:02:00Z", text="moved")
+        self.assertEqual((self.paths.state_dir() / "skipped-sessions.txt").read_text(encoding="utf-8"), SID + "\n")
+        self.assertEqual(capture.list_project_keys(self.paths), [])
+
+    def test_capture_is_off_when_either_the_config_or_the_marker_says_so(self) -> None:
+        by_marker = self.make_repo("by-marker", {"capture": False})
+        by_config = self.make_repo("by-config", {"capture": True})
+        self.with_projects({by_marker: ProjectSettings(project=None, capture=True, ignore_paths=()),
+                            by_config: ProjectSettings(project=None, capture=False, ignore_paths=())})
+        for number, repo in enumerate((by_marker, by_config)):
+            self.send(EventKind.USER_PROMPT, cwd=repo, session_id="sess-%04d" % (number + 10), text="private")
+        self.assertEqual(capture.list_project_keys(self.paths), [])
+
+    def test_config_cannot_turn_capture_on_outside_the_capture_roots(self) -> None:
+        outside = support.make_git_repo(self.tmp / "outside")
+        self.with_projects({outside: ProjectSettings(project="Outside", capture=True, ignore_paths=())})
+        self.assertEqual(self.send(EventKind.USER_PROMPT, cwd=outside, text="hello"), HookResult())
+        self.assertEqual(self.tree(), [])
+
+    def test_config_names_the_captured_project(self) -> None:
+        self.with_projects({self.repo: ProjectSettings(project="Payments", capture=None, ignore_paths=())})
+        self.send(EventKind.USER_PROMPT, text="hello")
+        self.assertEqual(capture.list_project_keys(self.paths), ["payments"])
+
+    def test_moving_into_a_config_excluded_repo_captures_nothing_there(self) -> None:
+        private = self.make_repo("private")
+        self.with_projects({private: ProjectSettings(project=None, capture=False, ignore_paths=())})
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="before")
+        self.assertEqual(self.send(EventKind.USER_PROMPT, "2026-12-10T14:02:00Z", cwd=private, text="private"),
+                         HookResult())
+        self.assertEqual([event.text for event in self.events()], ["before"])
+
+    def test_config_ignore_paths_join_the_marker_ones_for_every_event(self) -> None:
+        vault = self.make_repo("vault", {"ignore_paths": ["secrets/**"]})
+        self.with_projects({vault: ProjectSettings(project=None, capture=None, ignore_paths=("*.pem",))})
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", cwd=vault, text="look")
+        for name in ("secrets/a.txt", "certs/b.pem", "src/c.py"):
+            self.send(EventKind.TOOL_RESULT, "2026-12-10T14:02:00Z", cwd=self.tmp, tool="Read", tool_ok=True,
+                      file_path=str(vault / name))
+        stored = capture.read_events(self.paths, "vault", SID)
+        self.assertEqual([event.file_path for event in stored if event.file_path], [str(vault / "src" / "c.py")])
+
+    def test_tool_result_from_a_config_excluded_repo_is_dropped(self) -> None:
+        private = support.make_git_repo(self.work / "private")
+        (private / "notes.md").write_text("PRIVATE CONTENT", encoding="utf-8")
+        self.with_projects({private: ProjectSettings(project=None, capture=False, ignore_paths=())})
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="look around")
+        result = self.send(EventKind.TOOL_RESULT, "2026-12-10T14:02:00Z", tool="Read", tool_ok=True,
+                           text="PRIVATE CONTENT", file_path=str(private / "notes.md"))
+        self.assertEqual(result, HookResult())
+        self.assertEqual([event.kind for event in self.events()], [EventKind.USER_PROMPT])
+        self.assertNotIn("PRIVATE CONTENT", self.paths.raw_file("api", SID).read_text(encoding="utf-8"))
+
+    def test_first_tool_result_from_a_config_excluded_repo_starts_nothing(self) -> None:
+        private = support.make_git_repo(self.work / "private")
+        self.with_projects({private: ProjectSettings(project=None, capture=False, ignore_paths=())})
+        self.send(EventKind.TOOL_RESULT, tool="Read", tool_ok=True, text="PRIVATE CONTENT",
+                  file_path=str(private / "notes.md"))
+        self.assertEqual(capture.list_project_keys(self.paths), [])
 
     def test_non_string_file_path_is_not_an_exclusion(self) -> None:
         event = ev(EventKind.TOOL_RESULT, cwd=str(self.repo), tool="Read", tool_ok=True, file_path=123)

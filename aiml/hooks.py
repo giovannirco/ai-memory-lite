@@ -6,12 +6,12 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
 from aiml import capture, distill, gitrepo, health, pages, worklog
 from aiml.adapters.claude_code import ClaudeCodeAdapter
 from aiml.brief import INJECTION_HARD_CAP, BriefInputs, brief_includes_handoff, compose_brief
-from aiml.config import Config
+from aiml.config import Config, ProjectSettings
 from aiml.event import Event, EventKind, parse_ts
 from aiml.frontmatter import render_frontmatter
 from aiml.handoff import Handoff, HandoffError, build_auto_handoff, claim, select_for_session, write_open
@@ -56,13 +56,13 @@ def handle_event(event: Event, config: Config, budget_seconds: Optional[float] =
     stored_key = state.get("project_key")
     if stored_key is None:
         cwd = Path(event.cwd)
-        identity = resolve_project(cwd)
+        identity = resolve_project(cwd, config.projects)
         if not capture.is_captured(identity, cwd, config):
             if _inside_capture_root(identity, cwd, config):
                 ensure_memory_root(paths)
                 health.record_skipped_session(paths, event.session_id)
             return HookResult()
-        if health.is_skipped_session(paths, event.session_id) or _file_excluded_by_marker(event):
+        if health.is_skipped_session(paths, event.session_id) or _file_excluded_by_marker(event, config.projects):
             return HookResult()
         try:
             state = _start_session_state(paths, state_file, identity, event)
@@ -71,11 +71,12 @@ def handle_event(event: Event, config: Config, budget_seconds: Optional[float] =
                 raise
             health.log_error(paths, "hook:session", error)
             return HookResult(inject=_tool_lines_only(paths, config) or None)
-        identity = _stored_identity(state, identity)
+        identity = _stored_identity(state, identity, config)
     else:
-        if _excluded_by_marker(Path(event.cwd)) or _file_excluded_by_marker(event):
+        if (_excluded_by_marker(Path(event.cwd), config.projects)
+                or _file_excluded_by_marker(event, config.projects)):
             return HookResult()
-        identity = _stored_identity(state, None)
+        identity = _stored_identity(state, None, config)
     ignored = event.kind is EventKind.TOOL_RESULT and capture.is_path_ignored(identity, event.file_path)
     now = parse_ts(event.ts)
     redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
@@ -155,19 +156,22 @@ def _record_commit_result(event: Event, result: gitrepo.CommitResult, state_file
     health.reset_misses(paths, health.COMMIT_MISSES_KEY)
 
 
-def _excluded_by_marker(cwd: Path) -> bool:
-    return _marker_excludes(find_repo_root(cwd) or cwd.resolve())
+def _excluded_by_marker(cwd: Path, projects: Optional[Mapping[Path, ProjectSettings]] = None) -> bool:
+    return _marker_excludes(find_repo_root(cwd) or cwd.resolve(), projects)
 
 
-def _file_excluded_by_marker(event: Event) -> bool:
+def _file_excluded_by_marker(event: Event, projects: Optional[Mapping[Path, ProjectSettings]] = None) -> bool:
     if event.kind is not EventKind.TOOL_RESULT or not isinstance(event.file_path, str) or not event.file_path:
         return False
     path = Path(event.cwd) / event.file_path
     repo_root = find_repo_root(path)
-    return repo_root is not None and _marker_excludes(repo_root)
+    return repo_root is not None and _marker_excludes(repo_root, projects)
 
 
-def _marker_excludes(repo_root: Path) -> bool:
+def _marker_excludes(repo_root: Path, projects: Optional[Mapping[Path, ProjectSettings]]) -> bool:
+    settings = (projects or {}).get(repo_root)
+    if settings is not None and settings.capture is False:
+        return True
     marker = read_marker(repo_root)
     return marker is not None and marker.capture is False
 
@@ -190,12 +194,12 @@ def _start_session_state(paths: MemoryPaths, state_file: Path, identity: Project
     return read_json(state_file, {})
 
 
-def _stored_identity(state: Dict[str, Any], resolved: Optional[ProjectIdentity]) -> ProjectIdentity:
+def _stored_identity(state: Dict[str, Any], resolved: Optional[ProjectIdentity], config: Config) -> ProjectIdentity:
     key = state["project_key"]
     repo_root = state["repo_root"]
     if resolved is not None and resolved.key == key and str(resolved.repo_root) == repo_root:
         return resolved
-    return dataclasses.replace(resolve_project(Path(repo_root)), key=key)
+    return dataclasses.replace(resolve_project(Path(repo_root), config.projects), key=key)
 
 
 def _route(event: Event, ignored: bool, identity: ProjectIdentity, state: Dict[str, Any], state_file: Path,
