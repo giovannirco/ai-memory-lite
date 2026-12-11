@@ -416,7 +416,7 @@ def _commit_files(config: Config, paths: MemoryPaths, contents: Mapping[Path, Op
     names = ", ".join(_repo_name(repo_root, file) for file in contents)
     try:
         result = _commit_with_retries(config, paths, repo_root, contents, message)
-    except (gitrepo.GitError, OSError) as error:
+    except (gitrepo.GitError, OSError, ValueError) as error:
         _report_commit(paths, f"not committed (git error): {names}", str(error))
         return
     if result.reason == "index-stale" and not result.committed:
@@ -427,7 +427,7 @@ def _commit_files(config: Config, paths: MemoryPaths, contents: Mapping[Path, Op
         return
     try:
         mismatched = _mismatched(repo_root, contents, result.skipped_files)
-    except (gitrepo.GitError, OSError) as error:
+    except (gitrepo.GitError, OSError, ValueError) as error:
         _report_commit(paths, "could not check the committed content: " + names, str(error))
         return
     if result.reason == "partial":

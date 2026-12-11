@@ -281,6 +281,23 @@ class CommitFilesTests(unittest.TestCase):
     def log_name(self) -> str:
         return "projects/shop-api/" + sorted(self.fx.project_dir().glob("log-*.md"))[0].name
 
+    def test_a_linked_contents_record_is_reported_and_logged(self) -> None:
+        self.fx.paths.commit_lock().parent.mkdir(parents=True, exist_ok=True)
+        record = self.fx.paths.commit_lock().parent / gitrepo.CONTENTS_RECORD_NAME
+        record.symlink_to(self.fx.home / "elsewhere.json")
+        code, out, err = self.write_note()
+        self.assertEqual((code, out), (0, "written notes/x.md\n"))
+        self.assertTrue(err.startswith("aiml: not committed (git error): projects/shop-api/notes/x.md"), err)
+        self.assertIn("cli:commit", self.errors())
+        self.assertIn(self.page, self.fx.dirty())
+
+    def test_a_value_error_while_checking_the_commit_is_reported(self) -> None:
+        with mock.patch("aiml.cli.gitrepo.committed_blobs", side_effect=[{}, ValueError("outside the root")]):
+            code, out, err = self.write_note()
+        self.assertEqual((code, out), (0, "written notes/x.md\n"))
+        self.assertTrue(err.startswith("aiml: could not check the committed content: "), err)
+        self.assertIn("outside the root", self.errors())
+
     def test_a_swap_while_the_commit_lock_is_held_cannot_land(self) -> None:
         holder = os.open(str(self.fx.paths.commit_lock()), os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(holder, fcntl.LOCK_EX)
