@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +19,7 @@ from aiml.storage import MemoryPaths
 
 RRF_K = 60
 SNIPPET_TOKENS = 24
+SEARCH_RAW_MAX_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -38,12 +40,13 @@ class _Record:
     kind: str
     body: str
     factor: float
+    token_path: str
 
     def id(self) -> str:
         return self.source + ":" + self.path
 
     def tokens(self) -> List[str]:
-        stem = self.path[:-3] if self.path.endswith(".md") else self.path
+        stem = self.token_path[:-3] if self.token_path.endswith(".md") else self.token_path
         return index_tokens(self.title) + index_tokens(self.body) + index_tokens(stem)
 
 
@@ -97,7 +100,7 @@ def _page_records(paths: MemoryPaths, project_key: str, now: datetime) -> List[_
         if is_expired(page, now):
             continue
         factor = authority(page.kind().strip().lower(), page.tier().strip().lower(), page.pinned(), page.tags())
-        records.append(_Record("page", page.path, page.title(), page.kind(), page.body, factor))
+        records.append(_Record("page", page.path, page.title(), page.kind(), page.body, factor, page.path))
     return records
 
 
@@ -108,9 +111,10 @@ def _records(paths: MemoryPaths, config: Config, project_key: str, now: datetime
         memory_dir = find_native_memory_dir(repo_root, config)
         if memory_dir is not None:
             for path, title, body in read_native_entries(memory_dir):
-                records.append(_Record("native", path, title, "native", body, 1.0))
+                relative = Path(path).relative_to(memory_dir).as_posix()
+                records.append(_Record("native", path, title, "native", body, 1.0, relative))
     for path, title, body in _worklog_documents(config, project_key):
-        records.append(_Record("worklog", path, title, "worklog", body, 1.0))
+        records.append(_Record("worklog", path, title, "worklog", body, 1.0, path))
     return records
 
 
@@ -122,12 +126,54 @@ def _page_list(records: Sequence[_Record], terms: Sequence[str]) -> List[Tuple[f
     return sorted(ranked, key=lambda item: (-item[0], item[1].path))
 
 
+def _linked_raw_folder(paths: MemoryPaths, project_key: str) -> bool:
+    local = paths.root / "local"
+    return any(folder.is_symlink() for folder in (local, local / "raw", local / "raw" / project_key))
+
+
+def _raw_file_size(raw_dir: Path, session_id: str) -> Optional[Tuple[int, int]]:
+    try:
+        info = (raw_dir / (session_id + ".jsonl")).lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_mtime_ns, info.st_size
+
+
+def _budgeted_session_ids(paths: MemoryPaths, project_key: str) -> List[str]:
+    try:
+        if _linked_raw_folder(paths, project_key):
+            return []
+        raw_dir = paths.raw_dir(project_key)
+        session_ids = list_session_ids(paths, project_key)
+    except (OSError, ValueError):
+        return []
+    files: List[Tuple[int, str, int]] = []
+    for session_id in session_ids:
+        found = _raw_file_size(raw_dir, session_id)
+        if found is not None:
+            files.append((found[0], session_id, found[1]))
+    files.sort(key=lambda item: (-item[0], item[1]))
+    chosen: List[str] = []
+    used = 0
+    for _, session_id, size in files:
+        if used >= SEARCH_RAW_MAX_BYTES:
+            break
+        chosen.append(session_id)
+        used += size
+    return chosen
+
+
 def _session_matches(paths: MemoryPaths, project_key: str, terms: Sequence[str]) -> List[_SessionMatch]:
     sessions: List[Tuple[str, List[Event]]] = []
     documents: List[List[str]] = []
     owners: List[Tuple[int, Event]] = []
-    for session_id in list_session_ids(paths, project_key):
-        events = read_events(paths, project_key, session_id)
+    for session_id in _budgeted_session_ids(paths, project_key):
+        try:
+            events = read_events(paths, project_key, session_id)
+        except (OSError, ValueError):
+            continue
         if not events:
             continue
         for event in events:
@@ -204,6 +250,6 @@ def search(paths: MemoryPaths, config: Config, project_key: str, query: str, lim
         for record, _ in ordered
     ]
     if kinds is not None:
-        wanted = set(kinds)
-        hits = [hit for hit in hits if hit.kind in wanted]
+        wanted = {kind.casefold() for kind in kinds}
+        hits = [hit for hit in hits if hit.kind.casefold() in wanted]
     return hits[:limit]
