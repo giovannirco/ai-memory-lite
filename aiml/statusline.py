@@ -20,6 +20,7 @@ GIT_TIMEOUT_SECONDS = 0.5
 LABEL_MAX_CHARS = 200
 DEFAULT_CONTEXT_SIZE = 200000
 BAR_CELLS = 10
+TOOL_DIR = Path(__file__).resolve().parent.parent
 
 RESET = "\x1b[0m"
 DIM = "\x1b[2m"
@@ -390,5 +391,17 @@ def parse_payload(data: bytes) -> Any:
         return {}
 
 
+def _memory_segment(payload: Any, now: float) -> str:
+    from aiml import statusline_memory
+    from aiml.config import load_config
+    try:
+        config = load_config()
+        inputs = read_inputs(payload)
+        return statusline_memory.segment(config, inputs.cwd, inputs.session_id, now, TOOL_DIR)
+    except Exception:
+        return ""
+
+
 def command_output(data: bytes, now: float) -> str:
-    return render(parse_payload(data), now)
+    payload = parse_payload(data)
+    return render(payload, now, segment=_memory_segment(payload, now))

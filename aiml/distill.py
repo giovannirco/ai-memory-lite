@@ -635,6 +635,14 @@ def waiting_count(paths: MemoryPaths, now: datetime) -> int:
     return len(_unleased(read_queue(paths), _read_claims(paths), now))
 
 
+def queue_status(paths: MemoryPaths, now: datetime) -> Tuple[int, bool]:
+    """Sessions waiting without a live lease, and whether a distill job holds a live lease, read without locking."""
+    queue = read_queue(paths)
+    claims = _read_claims(paths)
+    running = any(_is_leased(claims.get(item.session_id), now) for item in queue)
+    return len(_unleased(queue, claims, now)), running
+
+
 def stop_check(state: Dict[str, Any], queue_len: int) -> Optional[str]:
     if queue_len <= 0 or state.get("distill_requested") is True:
         return None
