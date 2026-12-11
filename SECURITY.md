@@ -34,7 +34,7 @@ distillation) will add rows to each section below.
 | Pages and proposals under `projects/<key>/` (`_rules/`, `_slots/`, `decisions/`, `gotchas/`, `procedures/`, `concepts/`, `notes/`, `sessions/`, `_pending/`) | Session start and after a compaction (the brief), and the `page`, `pending`, `search` and `recent` commands | Pages to inject, show, search or change. A page folder, `_pending/` folder, project folder or page file that is a symbolic link is skipped by readers and refused by writers; a file that cannot be read or parsed is skipped by the brief, search and the lists. |
 | The memory repository's `HEAD` tree, through `git ls-tree` and `git cat-file` | Session start and after a compaction, `recent`, `page write` and `page delete`, and after each commit made by the `page` and `pending` commands | Which pages are committed and with which content, and whether a commit recorded the bytes written (section 4). |
 | Raw event files `local/raw/<key>/*.jsonl` | `aiml search` (besides the hook reads above) | Full-text search over captured events. Search reads files newest first (by modification time, then name) until 16 MiB have been read; the file that crosses that budget is still read whole. A raw file or folder that is a symbolic link is skipped. |
-| Claude Code's built-in memory: `*.md` files under `~/.claude/projects/<encoded repository path>/memory/`, or under `native_memory_dir` from the config | `aiml search` only, and only when the project searched is the project of the current folder | Search. Only regular files of at most 262,144 bytes are read, none reached through a symbolic link. A file matches through its text and its path relative to that folder, not through its absolute path. Nothing there is ever written. |
+| Claude Code's built-in memory: `*.md` files under `~/.claude/projects/<encoded repository path>/memory/`, or under `native_memory_dir` from the config | `aiml search` only, and only when the project searched is the project of the current folder | Search. Only regular files of at most 262,144 bytes are read; the memory folder itself and anything below it that is a symbolic link are skipped, but folders above it (`~/.claude`, or the parents of `native_memory_dir`) are followed. A file matches through its text and its path relative to that folder, not through its absolute path. Nothing there is ever written. |
 | `~/.claude/settings.json`, `~/.claude/ai-memory-lite/install.json` (manifest), `~/.claude/ai-memory-lite/settings.backup.json` and any file the installer would overwrite or delete | `install` and `uninstall` only | To plan the change and to check that nothing changed between planning and applying. |
 | The names and modification times of `~/.claude/projects/<folder>/*.jsonl`, only for folders whose name matches a capture root | Session start (for the coverage health line) and `aiml status` | To count recent Claude Code sessions in captured folders that left no captured events. The contents of these transcript files are never opened. |
 | Managed policy files: `/Library/Application Support/ClaudeCode/managed-settings.json`, `/etc/claude-code/managed-settings.json` and `*.json` in a `managed-settings.d` folder next to each | `aiml status` only | To report whether a policy blocks hooks, skills or agents (and, in `--json` output, permission rules). |
@@ -59,7 +59,7 @@ The memory root (`memory_root` in the config) has this layout:
 | `projects/<key>/decisions/`, `gotchas/`, `procedures/`, `concepts/`, `notes/` (`<slug>.md`) | Pages written by `page write`, or by `pending approve` for an approved proposal (pinned pages, and any page proposed with `page propose`) | Committed |
 | `projects/<key>/_rules/<slug>.md`, `projects/<key>/_slots/<slug>.md` | Rules and slots, written only by `pending approve` | Committed |
 | `projects/<key>/_pending/<id>.md` | Proposals waiting for approval | Committed |
-| `projects/<key>/log-YYYY-MM.md` | One line per page written, deleted or approved: time, action and title (redacted, on one line) | Committed |
+| `projects/<key>/log-YYYY-MM.md` | One line per page written, deleted or approved: time, action and title (redacted, on one line). Committed as it stands on disk (section 4), so lines added by hand are committed too; the log is never injected or searched | Committed |
 | `local/raw/<key>/<session-id>.jsonl` | One redacted JSON line per event | Ignored (`local/`), never committed |
 | `local/state/sessions/<session-id>.json` and `.json.lock` | Per-session state: project key, repository root, last commit time, whether the brief was shown | Ignored |
 | `local/state/errors.log` | One line per error: UTC time, where, error type, message capped at 300 characters and redacted with the built-in patterns only (the config's `redact_extra_patterns` and `redact_allowlist` are not applied here) | Ignored |
@@ -139,7 +139,10 @@ which receives the bytes to store through a pipe), and:
   `GIT_COMMON_DIR`, `GIT_NAMESPACE`, the pathspec variables, the author and committer variables and
   `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*` and `GIT_CONFIG_VALUE_*` removed.
   `GIT_INDEX_FILE` is set by the tool only for the calls that build a commit in a temporary index;
-- a time budget. A hook has 2 seconds in total; a commit gets what is left minus a 0.7 second margin and
+- a time budget. For a read-only call, each limit below is when git is asked to stop; a call that
+  ignores the request is killed 0.5 seconds later, so it can return up to 0.5 seconds after its limit
+  (write commands are never stopped, see below).
+  A hook has 2 seconds in total; a commit gets what is left minus a 0.7 second margin and
   is skipped when less than 0.6 seconds would remain. The `handoff` commands give their commit 1.5
   seconds. The `page` and `pending` commands give each commit attempt 10 seconds and, while the commit
   lock, `.git/index.lock` or the branch's ref lock is held, try again every 0.1 seconds for up to 5
@@ -156,7 +159,8 @@ The git subcommands it runs are:
 - `rev-parse -q --verify HEAD` and `rev-parse <commit>^{tree}` (read only);
 - `ls-tree -r -z HEAD -- <path>` (read only), with `symbolic-ref -q HEAD` and `show-ref --exists <ref>`
   (read only) to tell a repository with no commit yet. The session-start hook, and the recap after a
-  compaction, run it on the project folder before printing, with a 0.8 second limit, to check which pages
+  compaction, run it on the project folder before printing, with a limit of 0.8 seconds (up to about 1.3
+  seconds when git has to be stopped, see below), to check which pages
   are committed and unmodified; when it fails or overruns, the output goes out without pages and the
   error is logged. `recent` runs it on the project folder, `page write` and `page delete` on the target
   page, and the `page` and `pending` commands on each file they committed;
@@ -194,7 +198,10 @@ that is not UTF-8, a file larger than 262,144 bytes, a symbolic link or any othe
 out of the commit and the omission is written to the error log. Only the named files are staged and
 committed; files the owner has staged elsewhere in the repository are left staged and are not committed.
 
-The `page` and `pending` commands commit the exact bytes they wrote, never the working tree: the bytes
+The `page` and `pending` commands commit the exact bytes they wrote for pages and proposals, never the
+working tree. The one exception is the month's log file `log-YYYY-MM.md`: it is read back from disk after
+the tool appends its line and committed as it stands, so lines added to it by hand reach `HEAD` too. The
+log is never injected into a session and never searched. For pages and proposals, the bytes
 are stored with `hash-object`, the commit is built in a temporary index from `HEAD`, and `HEAD` is moved
 only if it still points where it did. The same redaction scan runs over those bytes, with the same
 limits (a finding, non-UTF-8 text or more than 262,144 bytes leaves that file out). A file swapped on disk
@@ -268,8 +275,8 @@ starts with `reload context`. Nothing is injected on any other event.
   `aiml: handoff --file and other projects need a terminal` and read nothing. Text piped on standard
   input into the current project's handoff needs no terminal. That text is read up to 65,536 bytes plus
   one; anything longer is refused.
-- `page write`, `page delete` and `page propose` with `--file`, or with a `--project` that is not the
-  project of the current folder, refuse to run unless standard input is a terminal; they exit 2 with
+- `page write` and `page propose` with `--file`, and `page write`, `page delete` and `page propose` with a
+  `--project` that is not the project of the current folder, refuse to run unless standard input is a terminal; they exit 2 with
   `aiml: page --file and other projects need a terminal` and read nothing. `page read`, `search`,
   `recent` and `pending list` and `show` are not gated, for any project (section 9).
 - The commands print stored text only inside the same markers: `handoff list` and `claim`, `page read`,
@@ -279,8 +286,9 @@ starts with `reload context`. Nothing is injected on any other event.
   `approved <n>`, the `<id>: +N -M lines` counts and the `y/N` question).
   `search`, `recent` and the `pending` commands first strip control and invisible characters from every
   stored field (C0 controls other than tab and newline, C1 controls, DEL, ESC, the Unicode categories
-  `Cf`, `Co`, `Cn`, `Zl` and `Zp`, and default-ignorable code points); `search` caps each snippet at 400
-  characters, and `--json` escapes each field before encoding, so the output stays valid JSON.
+  `Cf`, `Co`, `Cn`, `Zl` and `Zp`, and default-ignorable code points); `search` cuts each snippet to 400
+  characters before marker look-alikes are escaped, so an escaped snippet can come out slightly longer,
+  and `--json` escapes each field before encoding, so the output stays valid JSON.
 
 Protected pages and the approval gate:
 
@@ -297,11 +305,13 @@ Protected pages and the approval gate:
   together with the current target as shown; if either changes before the write, approve refuses.
 - `pending approve` refuses any proposal whose displayed block would differ from the stored text (for
   example because escaping changed it) and tells the human to reject it.
-- New text with hidden characters cannot become a proposal (a protected `page write` that holds them
-  exits 1), and a hand-written pending file holding them is skipped by `pending list` and refused by
-  approve: C0 and C1 controls other than
-  tab and newline, DEL, format (`Cf`), private-use (`Co`) and unassigned (`Cn`) characters, line and
-  paragraph separators, and default-ignorable code points such as variation selectors.
+- Hidden characters never become part of a proposal. The redactor first removes, silently, C0 and C1
+  controls other than tab, newline and carriage return (line endings are then normalised), DEL, terminal escape sequences, bidirectional controls, zero-width
+  characters (such as U+200B) and the byte order mark. Of what is left, new text holding a format
+  (`Cf`), private-use (`Co`) or unassigned (`Cn`) character, a line or paragraph separator, or a
+  default-ignorable code point such as a variation selector is refused: a protected `page write`
+  holding one exits 1 and stores nothing. A hand-written pending file holding any of these characters is
+  skipped by `pending list` and refused by approve.
 - The current text of a target is shown with each such character as a visible `<U+XXXX>` escape and a
   note saying so, so a human can still replace or remove a protected page that already holds them.
 - `pending reject` removes any well-formed proposal, judged by the pending file's structure only, also
@@ -508,7 +518,9 @@ still treat the path as protected because `HEAD` holds it as pinned. `_rules/` a
 against every file `HEAD` holds there, so a missing or changed rule or slot is counted.
 
 **`core.autocrlf=true` checkouts never inject pages.** When git converts line endings on checkout, the
-working file no longer equals its blob, so no page is injected. This fails closed.
+working file no longer equals its blob, so no page is injected. This fails closed, but every committed
+rule and slot is then also counted in the brief's line about protected page files changed outside the
+approval commands: a false tamper warning.
 
 **Search reads working files and some files whole.** Search runs only on request, prints inside the
 markers and never feeds the brief, so it reads pages as they are on disk, committed or not: the agent can

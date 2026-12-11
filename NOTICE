@@ -31,6 +31,7 @@ What was ported so far, and where it lives:
 | Upstream source | Here |
 |---|---|
 | `crates/ai-memory-core/src/sanitize.rs` | `aiml/redact.py` (plan 01) |
+| `crates/ai-memory-wiki/src/atomic.rs` | `aiml/storage.py` (`write_atomic`, plan 01) |
 | `crates/ai-memory-core/src/repository_identity.rs` | `aiml/identity.py` (plan 01) |
 | `crates/ai-memory-hooks/src/payload.rs`, `capture_policy.rs` (Claude Code cases) | `aiml/adapters/claude_code.py`, `aiml/capture.py` |
 | `crates/ai-memory-hooks/src/synth.rs`, `crates/ai-memory-core/src/scaffolding.rs` | `aiml/session_page.py` |
@@ -42,4 +43,5 @@ What was ported so far, and where it lives:
 | `crates/ai-memory-core/src/routing_skills/` (retrieval, durable-pages, handoff) | `skills/claude-code/memory-search`, `memory-save`, `memory-handoff` |
 | `evals/src/retrieval/grep.rs` (baseline definition) | `tests/test_retrieval.py` |
 
-Ideas taken from the author's own `daily-work` engine: the redactor, atomic writes, the coverage alarm.
+Ideas taken from the author's own `daily-work` engine: the redactor, the coverage alarm. Atomic writes
+follow upstream `atomic.rs` (above).
