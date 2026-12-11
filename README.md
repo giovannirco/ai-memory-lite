@@ -200,7 +200,8 @@ than the tool.
 
 The command never fails the bar: a part that cannot be read is left out, it exits 0 and prints nothing
 on standard error. It writes nothing. It reads at most the last 256 KiB of the transcript and the first
-64 MiB of the session's raw file, and runs one `git status` with a 0.5 second limit.
+64 MiB of the session's raw file, and runs one `git status`, asked to stop after 0.5 seconds and killed 0.5 seconds later, so it takes at most
+1 second.
 
 To add machine-specific parts without changing this repository, set `statusline_command` in the config
 to an absolute or `~` path of a program. It gets the same JSON on standard input and has one second;

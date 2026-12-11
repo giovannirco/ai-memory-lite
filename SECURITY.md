@@ -224,7 +224,7 @@ The git subcommands it runs are:
 - `status --porcelain=v2 --branch` (read only), only for `aiml statusline`, in the folder Claude Code
   names as the current one, with the options and environment above (so neither a repository hook nor a
   configured file system monitor runs: `tests/test_statusline.py::GitPartTests::test_a_repository_hook_or_fsmonitor_is_not_run`)
-  and a 0.5 second limit; on any failure the branch is left out;
+  and a 0.5 second limit (at most 1 second with the kill grace above); on any failure the branch is left out;
 - `status --porcelain -z --untracked-files=all -- <paths>` (read only);
 - `rev-parse -q --verify HEAD` and `rev-parse <commit>^{tree}` (read only);
 - `ls-tree -r -z HEAD -- <path>` (read only), with `symbolic-ref -q HEAD` and `show-ref --exists <ref>`
@@ -317,6 +317,13 @@ one call site, `subprocess.Popen([<statusline_command>], shell=False, start_new_
 arguments, no shell, the status-line JSON on standard input, standard error discarded. The program gets
 one second, counted from the start of `aiml statusline`; when it overruns, its whole process group is
 killed with SIGKILL (`tests/test_statusline_command.py::RunTests::test_a_slow_command_is_stopped_with_its_children`).
+The group is also killed when the program exits in time, so a helper it left in the background does not
+outlive the run (`tests/test_statusline_command.py::RunTests::test_a_background_helper_does_not_outlive_a_successful_run`),
+and when `aiml statusline` gets SIGTERM or SIGHUP while the program runs: handlers installed for that
+time kill the group and exit, and the previous handlers are put back afterwards
+(`tests/test_statusline_command.py::SignalTests::test_a_terminated_status_line_kills_the_extra_command`).
+SIGKILL cannot be caught: if `aiml statusline` itself is killed that way, the program and its children
+run on until they exit.
 Its output is ignored unless it exits 0; then its first two lines are kept with colour codes only, every
 other escape sequence and control character dropped, cut at 200 visible characters
 (`tests/test_statusline_command.py::CleanLineTests::test_colour_codes_stay_and_other_controls_go`).
