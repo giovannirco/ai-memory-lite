@@ -126,9 +126,10 @@ A later plan adds distillation of finished sessions into proposed pages that you
 - **Day file.** With `worklog_root` set, `YYYY/MM/DD/_day.md` in the work log lists every captured
   session of that local day (in `timezone`), by project: title, time, files touched and next steps. It
   is rewritten by code in the finish step of every reply that ends a turn, after the hook has printed
-  its output, and at session end. The day files and task files in the day folders of today and
-  yesterday are committed at session start, at session end and at most every `commit_interval_minutes`
-  after a turn.
+  its output, and at session end. The first such rewrite of a session after local midnight also
+  rebuilds the day before when the session has events on it. The day files and task files in the day
+  folders of today and yesterday are committed at session start, at session end and at most every
+  `commit_interval_minutes` after a turn.
 - **Task file.** On Stop, when the session has at least `worklog_min_new_events` new prompts, tool
   results and replies since its task file was last written, Claude Code is asked once to run the
   `memory-worklog` skill in the background. It is asked again at most every `worklog_interval_minutes`.

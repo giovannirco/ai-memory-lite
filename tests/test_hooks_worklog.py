@@ -111,6 +111,18 @@ class LocalDayHookTests(WorklogHookCase):
         self.assertTrue(self.day_file.exists())
         self.assertFalse((self.repo / "log" / "2026" / "03" / "11").exists())
 
+    def test_turn_crossing_midnight_rebuilds_both_days(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-03-10T02:50:00Z", text="Late fix")
+        self.send(EventKind.TOOL_RESULT, "2026-03-10T02:55:00Z", tool="Edit", tool_ok=True,
+                  file_path=self.cwd["api"] + "/src/a.py", text="ok")
+        self.send(EventKind.ASSISTANT_TEXT, "2026-03-10T03:10:00Z", finish=True, text="Done.")
+        earlier = (self.repo / "log" / "2026" / "03" / "09" / "_day.md").read_text(encoding="utf-8")
+        self.assertIn("### Late fix\n- Session: s1\n- Time: 23:50 to 23:55\n- Files:\n  - src/a.py\n", earlier)
+        self.assertIn("### Late fix\n- Session: s1\n- Time: 00:10 to 00:10\n", self.day_file.read_text(encoding="utf-8"))
+        self.assertEqual(self.state()["worklog_day"], "2026-03-10")
+        self.assertEqual(sorted(subject for subject in support.git_log(self.repo) if subject.startswith("worklog: ")),
+                         ["worklog: 2026-03-09", "worklog: 2026-03-10"])
+
 
 class StopHookTests(WorklogHookCase):
     def first_block(self) -> hooks.HookResult:

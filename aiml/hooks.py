@@ -4,7 +4,7 @@ import dataclasses
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -424,21 +424,42 @@ def _finish_extra(event: Event, state: Dict[str, Any], config: Config, paths: Me
         return
     turn_ended = event.kind is EventKind.ASSISTANT_TEXT and event.subagent_id is None and not event.stop_hook_active
     refresh_due = turn_ended or event.kind is EventKind.SESSION_END
-    if refresh_due:
-        if deadline - time.monotonic() < COMMIT_MIN_SECONDS:
-            _count_worklog_miss(paths)
-            return
-        _refresh_worklog_day(event, config, paths)
+    if refresh_due and not _refresh_worklog_days(event, state, config, paths, deadline):
+        _count_worklog_miss(paths)
+        return
     _commit_worklog(event, config, paths, deadline)
 
 
-def _refresh_worklog_day(event: Event, config: Config, paths: MemoryPaths) -> None:
-    if config.worklog_root is None:
-        return
+def _refresh_worklog_days(event: Event, state: Dict[str, Any], config: Config, paths: MemoryPaths,
+                          deadline: float) -> bool:
+    if deadline - time.monotonic() < COMMIT_MIN_SECONDS:
+        return False
+    today = worklog.local_day(event.ts, config.timezone)
+    yesterday = today - timedelta(days=1)
+    state_file = paths.session_state_file(event.session_id)
+    mark = read_json(state_file, {}).get("worklog_day") != today.isoformat()
+    if mark and _session_has_day(event, state, config, paths, yesterday):
+        mark = _refresh_worklog_day(yesterday, config, paths)
+        if deadline - time.monotonic() < COMMIT_MIN_SECONDS:
+            return False
+    _refresh_worklog_day(today, config, paths)
+    if mark:
+        update_json(state_file, {"worklog_day": today.isoformat()})
+    return True
+
+
+def _session_has_day(event: Event, state: Dict[str, Any], config: Config, paths: MemoryPaths, day: date) -> bool:
+    events = capture.read_events(paths, state["project_key"], event.session_id)
+    return any(worklog.local_day(item.ts, config.timezone) == day for item in events)
+
+
+def _refresh_worklog_day(day: date, config: Config, paths: MemoryPaths) -> bool:
     try:
-        worklog.write_day_file(paths, config, worklog.local_day(event.ts, config.timezone))
+        worklog.write_day_file(paths, config, day)
     except Exception as error:
         health.log_error(paths, "worklog", error)
+        return False
+    return True
 
 
 def _worklog_stop_reason(event: Event, state: Dict[str, Any], events: Sequence[Event], config: Config,
