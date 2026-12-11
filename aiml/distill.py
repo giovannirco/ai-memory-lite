@@ -23,6 +23,7 @@ from aiml.storage import FILE_MODE, MemoryPaths, append_line, confine, ensure_di
 
 IDLE_MINUTES_BEFORE_ENQUEUE = 30
 LEASE_MINUTES = 30
+POISON_ATTEMPTS = 3
 SWEEP_WINDOW_DAYS = 7
 STOP_INSTRUCTION = ("ai-memory-lite: {n} finished sessions are waiting to be distilled. Run the memory-distill "
                     "skill now in the background, then continue or finish as you were.")
@@ -444,17 +445,42 @@ def claim_batch(paths: MemoryPaths, config: Config, now: datetime) -> List[Lease
     with _locked(paths):
         queue = read_queue(paths)
         claims = _read_claims(paths)
-        batch = _unleased(queue, claims, now)[:config.distill_max_sessions_per_run]
         queued = {item.session_id for item in queue}
         kept = {session_id: entry for session_id, entry in claims.items() if session_id in queued}
-        leases = []
-        for item in batch:
+        leases: List[Lease] = []
+        for item in _unleased(queue, claims, now):
+            if len(leases) >= config.distill_max_sessions_per_run:
+                break
+            attempts = _attempts(kept.get(item.session_id))
+            if attempts >= POISON_ATTEMPTS:
+                _mark_poisoned(paths, item, attempts)
+                kept.pop(item.session_id, None)
+                continue
             token = os.urandom(_LEASE_TOKEN_BYTES).hex()
-            kept[item.session_id] = {"claimed": _format_ts(now), "lease": token}
+            kept[item.session_id] = {"claimed": _format_ts(now), "lease": token, "attempts": attempts + 1}
             leases.append(Lease(project_key=item.project_key, session_id=item.session_id, enqueued=item.enqueued,
                                 token=token))
         write_json_atomic(_claims_file(paths), kept)
         return leases
+
+
+def _attempts(entry: Any) -> int:
+    count = entry.get("attempts") if isinstance(entry, dict) else None
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
+
+
+def _current_count(paths: MemoryPaths, item: QueueItem) -> int:
+    try:
+        return main_event_count(capture.read_events(paths, item.project_key, item.session_id))
+    except (OSError, ValueError):
+        return events_seen(paths, item.session_id)
+
+
+def _mark_poisoned(paths: MemoryPaths, item: QueueItem, attempts: int) -> None:
+    _append_done(paths, item, _current_count(paths, item))
+    health.log_error(paths, "distill.poison", DistillError(
+        f"session {item.session_id} of {item.project_key} was handed out {attempts} times without distill done; "
+        "marked as distilled"))
 
 
 def waiting_count(paths: MemoryPaths, now: datetime) -> int:
@@ -524,7 +550,7 @@ def _worklog_part(paths: MemoryPaths, config: Config, item: QueueItem, main: Seq
         return part
     try:
         task = worklog.task_context(paths, config, item.project_key, item.session_id)
-    except (worklog.WorklogError, FrontmatterError) as error:
+    except (worklog.WorklogError, FrontmatterError, OSError, ValueError) as error:
         health.log_error(paths, "distill.context", error)
         return _disabled_worklog()
     task_path = task.get("task_path")
@@ -547,6 +573,15 @@ def _native_part(config: Config, events: Sequence[Event], redactor: Redactor) ->
          "body": _clean(redactor, body, CONTEXT_NATIVE_CHARS)}
         for path, title, body in read_native_entries(memory_dir)[:CONTEXT_MAX_NATIVE]
     ]
+
+
+def _guarded_native_part(paths: MemoryPaths, config: Config, events: Sequence[Event],
+                         redactor: Redactor) -> List[Dict[str, str]]:
+    try:
+        return _native_part(config, events, redactor)
+    except (OSError, ValueError) as error:
+        health.log_error(paths, "distill.context", error)
+        return []
 
 
 def render_context(context: Dict[str, Any]) -> str:
@@ -629,7 +664,10 @@ def leased_context(paths: MemoryPaths, config: Config, session_id: str, lease: s
         raise DistillError(f"session {session_id} is not in the distill queue")
     if not _holds_lease(_read_claims(paths).get(session_id), lease):
         raise _not_live(session_id)
-    context, covered = build_context(paths, config, item)
+    try:
+        context, covered = build_context(paths, config, item)
+    except (OSError, ValueError) as error:
+        raise DistillError(f"cannot build the context of session {session_id}: {error}") from error
     _record_context_count(paths, session_id, lease, covered)
     return context
 
@@ -649,7 +687,7 @@ def build_context(paths: MemoryPaths, config: Config, item: QueueItem) -> Tuple[
         "existing_pages_total": pages_total,
         "existing_pages": existing,
         "worklog": _worklog_part(paths, config, item, main, bool(new), redactor),
-        "native_memory": _native_part(config, events, redactor),
+        "native_memory": _guarded_native_part(paths, config, events, redactor),
     }
     shown = [_context_event(event, redactor) for event in new]
     context["existing_pages"] = _fit_pages(context, shown)

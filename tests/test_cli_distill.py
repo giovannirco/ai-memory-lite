@@ -99,6 +99,17 @@ class DistillCommandTest(CliCase):
         self.assertIsNone(distill.context_event_count(self.paths, "s1"))
         self.assertEqual([item.session_id for item in distill.read_queue(self.paths)], ["s1", "s2"])
 
+    def test_context_that_cannot_be_built_is_one_line_and_exit_1(self) -> None:
+        store_session(self.paths, "acme-api", make_events(3, 20))
+        lease = self.leases()["s1"]
+        for error in (ValueError("bad bytes"), PermissionError("denied"), UnicodeDecodeError("utf-8", b"x", 0, 1, "bad")):
+            with self.subTest(error=type(error).__name__):
+                with mock.patch("aiml.capture.read_events", side_effect=error):
+                    code, out, err = self.run_cli("distill", "context", "--session", "s1", "--lease", lease)
+                self.assertEqual((code, out), (1, ""))
+                self.assertTrue(err.startswith("aiml: cannot build the context of session s1"), err)
+                self.assertEqual(len(err.strip().splitlines()), 1)
+
     def test_done_without_a_context_is_refused(self) -> None:
         store_session(self.paths, "acme-api", make_events(3, 20))
         lease = self.leases()["s1"]

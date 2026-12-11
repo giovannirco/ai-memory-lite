@@ -267,6 +267,10 @@ All commands run as `python3 aiml.py <command>` from the checkout.
 - **Too many work log reminders.** There is no separate switch. Raise `worklog_interval_minutes` (the
   least time between two reminders) or `worklog_min_new_events` in the config, or remove `worklog_root`
   to turn the whole work log off.
+- **A session that cannot be distilled.** A queued session handed out 3 times without
+  `distill done` (its context failed or its job never finished) is marked as distilled at the next
+  hand-out instead of starting another job, and `local/state/errors.log` gets a `distill.poison` line
+  naming it, which the next brief counts as an error.
 - **Health lines.** The brief can also say that the memory or work log repository has a remote, that
   the health state is unreadable, or that recent Claude Code sessions in captured folders left no
   captured events.

@@ -377,6 +377,86 @@ class LeaseTest(DistillTestCase):
         self.assertEqual(distill.events_seen(self.paths, "s1"), 16)
 
 
+class PoisonTest(DistillTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        store_session(self.paths, KEY, make_events(10, 20))
+        distill.enqueue(self.paths, KEY, "s1", stamp(300))
+
+    def claim(self, minutes: int) -> List[str]:
+        leases = distill.claim_batch(self.paths, self.config, BASE + timedelta(minutes=minutes))
+        return [lease.session_id for lease in leases]
+
+    def error_lines(self) -> List[str]:
+        log = self.paths.errors_log()
+        return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+    def test_a_session_whose_lease_ends_three_times_without_done_is_marked_done_and_logged(self) -> None:
+        for attempt in range(3):
+            self.assertEqual(self.claim(attempt * 30), ["s1"])
+        self.assertEqual(self.error_lines(), [])
+        self.assertEqual(self.claim(90), [])
+        self.assertEqual(self.queued_ids(), [])
+        self.assertEqual(distill.events_seen(self.paths, "s1"), 10)
+        lines = self.error_lines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("distill.poison", lines[0])
+        self.assertIn("s1", lines[0])
+        self.assertEqual(distill.waiting_count(self.paths, BASE + timedelta(hours=3)), 0)
+
+    def test_a_poisoned_session_with_an_unreadable_raw_file_keeps_its_previous_count(self) -> None:
+        for attempt in range(3):
+            self.claim(attempt * 30)
+        raw = self.paths.raw_file(KEY, "s1")
+        raw.unlink()
+        raw.mkdir()
+        self.assertEqual(self.claim(90), [])
+        self.assertEqual(self.queued_ids(), [])
+        self.assertEqual(distill.events_seen(self.paths, "s1"), 0)
+
+    def test_done_resets_the_attempts(self) -> None:
+        for attempt in range(2):
+            self.claim(attempt * 30)
+        self.assertTrue(distill.mark_done(self.paths, "s1", 10))
+        store_session(self.paths, KEY, make_events(8, 1, start=4000))
+        distill.enqueue(self.paths, KEY, "s1", stamp(5000))
+        for attempt in range(3):
+            self.assertEqual(self.claim(120 + attempt * 30), ["s1"])
+        self.assertEqual(self.error_lines(), [])
+
+    def test_a_damaged_state_file_gives_a_context_without_the_work_log_and_is_logged(self) -> None:
+        worklog_root = self.base / "worklog"
+        worklog_root.mkdir()
+        self.config = make_config(self.paths.root, worklog_root=worklog_root)
+        state_file = self.paths.session_state_file("s1")
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text("{broken", encoding="utf-8")
+        lease = distill.claim_batch(self.paths, self.config, BASE)[0]
+        context = distill.leased_context(self.paths, self.config, "s1", lease.token)
+        self.assertEqual(context["events_total"], 10)
+        self.assertEqual(context["worklog"], {"enabled": False, "task_path": None, "task_text": None, "day": None})
+        self.assertEqual(len([line for line in self.error_lines() if "distill.context" in line]), 1)
+
+    def test_an_unreadable_native_memory_gives_no_entries_and_is_logged(self) -> None:
+        lease = distill.claim_batch(self.paths, self.config, BASE)[0]
+        with mock.patch("aiml.distill.read_native_entries", side_effect=PermissionError("denied")), \
+                mock.patch("aiml.distill.find_native_memory_dir", return_value=self.base):
+            context = distill.leased_context(self.paths, self.config, "s1", lease.token)
+        self.assertEqual(context["native_memory"], [])
+        self.assertEqual(len([line for line in self.error_lines() if "distill.context" in line]), 1)
+
+    def test_a_raw_file_that_cannot_be_read_is_a_distill_error(self) -> None:
+        lease = distill.claim_batch(self.paths, self.config, BASE)[0]
+        raw = self.paths.raw_file(KEY, "s1")
+        raw.unlink()
+        raw.mkdir()
+        with self.assertRaises(distill.DistillError):
+            distill.leased_context(self.paths, self.config, "s1", lease.token)
+        with mock.patch("aiml.capture.read_events", side_effect=ValueError("bad bytes")):
+            with self.assertRaises(distill.DistillError):
+                distill.leased_context(self.paths, self.config, "s1", lease.token)
+
+
 class InstructionTest(unittest.TestCase):
     def test_stop_check_text(self) -> None:
         state = {}
