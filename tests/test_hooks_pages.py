@@ -71,6 +71,17 @@ class BriefPagesWiringTests(unittest.TestCase):
                 self.assertIn(line, text)
         self.assertNotIn("Proposed body text", text)
 
+    def test_unreadable_pending_files_are_counted_without_their_text(self) -> None:
+        folder = self.fx.project_dir() / "_pending"
+        folder.mkdir()
+        (folder / "notes--secret-name.md").write_text("---\ntitle: Leaked title\n---\n\nLeaked body\n",
+                                                      encoding="utf-8")
+        text = start(self.fx, "startup")
+        self.assertIn(health.unreadable_pending_line(1), text)
+        self.assertLess(text.index(health.unreadable_pending_line(1)), text.index(UNTRUSTED_OPEN))
+        for absent in ("secret-name", "Leaked title", "Leaked body"):
+            self.assertNotIn(absent, text)
+
     def test_compaction_injects_the_recap_and_then_the_committed_pages(self) -> None:
         start(self.fx, "startup", "s-compact", "2026-12-10T14:00:00Z")
         for kind, ts, extra in (

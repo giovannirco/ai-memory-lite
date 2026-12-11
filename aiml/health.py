@@ -31,6 +31,8 @@ _GROUP_AND_OTHER_BITS = 0o077
 _COMMIT_MISSES = "commit_misses"
 _UNAPPROVED_LINE = ("ai-memory-lite: %d protected page file(s) changed outside the approval commands and not injected. "
                     "Check git status in the memory folder.")
+_UNREADABLE_PENDING_LINE = ("ai-memory-lite: %d file(s) in _pending/ cannot be read as proposals. "
+                            "Remove them by hand from the memory folder.")
 
 
 class HealthStateError(ValueError):
@@ -294,6 +296,12 @@ def unapproved_line(count: int) -> Optional[str]:
     if count <= 0:
         return None
     return _UNAPPROVED_LINE % count
+
+
+def unreadable_pending_line(count: int) -> Optional[str]:
+    if count <= 0:
+        return None
+    return _UNREADABLE_PENDING_LINE % count
 
 
 def health_lines(paths: MemoryPaths, config: Config, memory_has_remote: bool, worklog_has_remote: bool) -> List[str]:

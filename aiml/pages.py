@@ -744,6 +744,25 @@ def pending_entries(paths: MemoryPaths, project_key: str) -> List[PendingEntry]:
     return found
 
 
+def count_unreadable_pending(paths: MemoryPaths, project_key: str) -> int:
+    project = _readable_project(paths, project_key)
+    if project is None:
+        return 0
+    directory = project / PENDING_FOLDER
+    count = 0
+    for proposal_id in _pending_ids(paths, project_key):
+        try:
+            if not stat.S_ISREG(os.lstat(directory / f"{proposal_id}.md").st_mode):
+                continue
+        except OSError:
+            continue
+        try:
+            _read_pending(paths, project_key, proposal_id)
+        except (PageError, OSError):
+            count += 1
+    return count
+
+
 def _unique(ids: Sequence[str]) -> List[str]:
     seen: List[str] = []
     for proposal_id in ids:

@@ -582,9 +582,11 @@ brief or its claim fails (a failure is logged), the brief tries the next one, up
 goes out without a handoff. A file that is read but is not UTF-8, cannot be parsed, or whose id does not match its file name is still
 skipped without an error: it is never shown. The same goes for pages and proposals: a page file that
 cannot be read or parsed is left out of the brief, search, `recent` and the lists without an error, and
-a hook logs an error only when a whole page reader or the git check fails. A file in `_pending/` that
-cannot be read or parsed is not shown and not counted in the brief's line about proposals waiting for
-approval; remove it by hand.
+a hook logs an error only when a whole page reader or the git check fails. A regular `.md` file in
+`_pending/` that cannot be read as a proposal (not UTF-8, frontmatter that cannot be parsed, missing
+keys, or a name that does not match its target) is not shown and not counted in the brief's line about
+proposals waiting for approval; the brief counts such files in a separate fixed line that names no file
+and tells the owner to remove them by hand.
 
 **Config errors are quiet in hooks.** If the config file is missing or invalid, hooks do nothing, print
 `{}`, and say so only on standard error, because there is no memory root to log to. `aiml status` then

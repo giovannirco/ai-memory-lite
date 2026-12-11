@@ -336,3 +336,11 @@ class UnapprovedLineTests(unittest.TestCase):
             "ai-memory-lite: 3 protected page file(s) changed outside the approval commands and not injected. "
             "Check git status in the memory folder.",
         )
+
+    def test_unreadable_pending_line_text(self) -> None:
+        self.assertIsNone(health.unreadable_pending_line(0))
+        self.assertEqual(
+            health.unreadable_pending_line(2),
+            "ai-memory-lite: 2 file(s) in _pending/ cannot be read as proposals. "
+            "Remove them by hand from the memory folder.",
+        )

@@ -706,6 +706,29 @@ def page_text(title: str, extra: str = "") -> str:
     return "---\ntitle: " + title + "\n" + extra + "---\n\n" + title + " body.\n"
 
 
+class UnreadablePendingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self)
+
+    def test_only_regular_md_files_that_cannot_be_read_as_proposals_are_counted(self) -> None:
+        self.assertEqual(pages.count_unreadable_pending(self.fx.paths, self.fx.key), 0)
+        pages.propose(self.fx.paths, self.fx.key, "notes/ok.md", "write", Page("notes/ok.md", {"title": "Ok"}, "b\n"),
+                      "r", None, self.fx.redactor, NOW)
+        folder = self.fx.project_dir() / "_pending"
+        (folder / "notes--bad-utf8.md").write_bytes(b"---\npending_target: notes/bad-utf8.md\n---\n\xff\n")
+        (folder / "notes--no-keys.md").write_text("---\ntitle: T\n---\n\nb\n", encoding="utf-8")
+        (folder / "notes--broken.md").write_text("---\ntitle: [unclosed\n---\n\nb\n", encoding="utf-8")
+        (folder / "notes--other.md").write_text(HAND_WRITTEN_PENDING.format(title="T", target="notes/x.md", body="b"),
+                                                 encoding="utf-8")
+        (folder / "README.txt").write_text("not a proposal", encoding="utf-8")
+        (folder / "folder.md").mkdir()
+        outside = self.fx.home / "outside.md"
+        outside.write_text("x", encoding="utf-8")
+        (folder / "linked.md").symlink_to(outside)
+        self.assertEqual(len(pages.pending_entries(self.fx.paths, self.fx.key)), 1)
+        self.assertEqual(pages.count_unreadable_pending(self.fx.paths, self.fx.key), 4)
+
+
 class BriefPagesTests(unittest.TestCase):
     now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
 

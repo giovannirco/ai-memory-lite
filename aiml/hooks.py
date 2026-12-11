@@ -257,7 +257,8 @@ def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], st
     titles = _recent_titles(paths, key, now, committed)
     pending_count = _pending_count(paths, key)
     lines = tuple(health.health_lines(paths, config, _has_remote(config.memory_root),
-                                      _has_remote(config.worklog_root))) + unapproved
+                                      _has_remote(config.worklog_root)))
+    lines += unapproved + _unreadable_pending_lines(paths, key)
     inputs = BriefInputs(lines, None, pinned, titles, _distill_queue_len(paths), pending_count,
                          _brief_instructions(paths, state))
     with_handoff = [(candidate, compose_brief(dataclasses.replace(inputs, handoff=candidate), config.brief_max_chars))
@@ -350,6 +351,15 @@ def _pending_count(paths: MemoryPaths, project_key: str) -> int:
     except (OSError, ValueError, PageError) as error:
         health.log_error(paths, "hooks.pages", error)
         return 0
+
+
+def _unreadable_pending_lines(paths: MemoryPaths, project_key: str) -> Tuple[str, ...]:
+    try:
+        line = health.unreadable_pending_line(pages.count_unreadable_pending(paths, project_key))
+    except (OSError, ValueError, PageError) as error:
+        health.log_error(paths, "hooks.pages", error)
+        return ()
+    return (line,) if line is not None else ()
 
 
 def _distill_queue_len(paths: MemoryPaths) -> int:
