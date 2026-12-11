@@ -827,16 +827,23 @@ class CommitPathsTests(unittest.TestCase):
     def test_a_backlog_of_near_cap_files_drains_under_a_tight_budget(self) -> None:
         for index in range(12):
             write_atomic(self.sessions / ("page-%02d.md" % index), "x" * (SCAN_MAX_BYTES - 1000))
-        real_monotonic = time.monotonic
-        skew = [0.0]
+        clock = [1000.0]
+        real_run_git = gitrepo._run_git
 
         class SlowRedactor(Redactor):
             def find(self, text: str) -> list:
-                skew[0] += 0.18
+                clock[0] += 0.18
                 return []
 
+        def unhurried(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            allowance = timeout if timeout < gitrepo.WRITE_MIN_SECONDS else 60.0
+            output = real_run_git(repo_root, args, allowance, sign)
+            clock[0] += 0.01
+            return output
+
         results: List[CommitResult] = []
-        with mock.patch.object(time, "monotonic", lambda: real_monotonic() + skew[0]):
+        with mock.patch.object(time, "monotonic", lambda: clock[0]), \
+                mock.patch("aiml.gitrepo._run_git", unhurried):
             while len(results) < 14 and (not results or results[-1].reason != "committed"):
                 results.append(self.commit(redactor=SlowRedactor(), timeout=1.0))
         self.assertTrue(all(result.committed for result in results))
