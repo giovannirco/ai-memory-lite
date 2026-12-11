@@ -227,6 +227,14 @@ class CommitHookTests(WorklogHookCase):
     def test_symlinked_month_folder_is_not_committed(self) -> None:
         self.linked_folder_is_not_committed(self.repo / "log" / "2026" / "03", self.repo / "src" / "10")
 
+    def test_file_where_yesterdays_month_folder_should_be_does_not_stop_todays_commit(self) -> None:
+        (self.repo / "log" / "2026").mkdir(parents=True)
+        (self.repo / "log" / "2026" / "02").write_text("mine\n", encoding="utf-8")
+        self.send(EventKind.USER_PROMPT, "2026-03-01T14:03:22Z", text="Fix the login timeout")
+        self.send(EventKind.SESSION_END, "2026-03-01T14:20:00Z", finish=True, source="other")
+        self.assertEqual(self.worklog_subjects(), ["worklog: 2026-03-01"])
+        self.assertIn("is not a folder", self.paths.errors_log().read_text(encoding="utf-8"))
+
     def test_yesterdays_folder_is_committed_too(self) -> None:
         self.send(EventKind.USER_PROMPT, "2026-03-09T23:50:00Z", text="Late fix")
         self.send(EventKind.ASSISTANT_TEXT, "2026-03-09T23:55:00Z", finish=True, text="Done.")

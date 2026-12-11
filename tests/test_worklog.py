@@ -227,8 +227,17 @@ class WriteDayFileTests(WorklogCase):
             worklog.write_day_file(self.paths, self.config, date(2026, 3, 10))
         self.assertEqual(list((month / "09").iterdir()), [])
 
+    def test_file_where_the_month_folder_should_be_is_refused(self) -> None:
+        add_events(self.paths, "api", api_session())
+        month = self.base / "worklog" / "2026" / "03"
+        month.parent.mkdir(parents=True)
+        month.write_text("mine\n", encoding="utf-8")
+        with self.assertRaises(worklog.WorklogError):
+            worklog.write_day_file(self.paths, self.config, date(2026, 3, 10))
+        self.assertEqual(month.read_text(encoding="utf-8"), "mine\n")
 
-BODY = "# Fix login timeout\nStatus: in-progress\n\n## Summary\nRaise the timeout.\n"
+
+BODY ="# Fix login timeout\nStatus: in-progress\n\n## Summary\nRaise the timeout.\n"
 NOW = "2026-03-10T15:00:00Z"
 
 
@@ -461,6 +470,14 @@ class WriteTaskTests(WorklogCase):
         with self.assertRaises(worklog.WorklogError):
             self.write()
         self.assertEqual(list((month / "09").iterdir()), [])
+
+    def test_file_where_the_year_folder_should_be_is_refused(self) -> None:
+        year = self.day_folder.parent.parent
+        year.parent.mkdir(parents=True)
+        year.write_text("mine\n", encoding="utf-8")
+        with self.assertRaises(worklog.WorklogError):
+            self.write()
+        self.assertEqual(year.read_text(encoding="utf-8"), "mine\n")
 
     def test_scan_skips_entries_that_are_not_regular_files(self) -> None:
         outside = self.base / "outside.md"

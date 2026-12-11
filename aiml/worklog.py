@@ -321,6 +321,8 @@ def refuse_symlinked_day(worklog_root: Path, day: date) -> None:
             return
         if stat.S_ISLNK(mode):
             raise WorklogError(f"work log folder {current} is a symlink")
+        if not stat.S_ISDIR(mode):
+            raise WorklogError(f"work log folder {current} is not a folder")
 
 
 def _markdown_names(folder: Path) -> List[str]:
