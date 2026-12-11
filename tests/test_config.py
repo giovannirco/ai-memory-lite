@@ -122,6 +122,17 @@ class LoadConfigTests(unittest.TestCase):
         self.assertEqual(load_config(self.write(self.base(redact_allowlist=["12345678"]))).redact_allowlist,
                          ("12345678",))
 
+    def test_model_names_are_limited_to_a_safe_character_set(self) -> None:
+        for name in ("haiku", "opus", "inherit", "claude-sonnet-4-5-20250929", "claude-x[1m]", "a" * 100):
+            with self.subTest(name=name):
+                config = load_config(self.write(self.base(models={"worklog": name, "distill": name})))
+                self.assertEqual(config.models, Models(worklog=name, distill=name))
+        for name in ("haiku\ntools: Read", "haiku\n", "my model", "a" * 101, "haiku;id", "{{AIML}}"):
+            for key in ("worklog", "distill"):
+                with self.subTest(name=name, key=key):
+                    with self.assertRaisesRegex(ConfigError, r"models\.%s" % key):
+                        load_config(self.write(self.base(models={key: name})))
+
     def test_path_argument_defaults_to_config_path(self) -> None:
         os.environ[CONFIG_ENV_VAR] = str(self.write(self.base()))
         self.assertEqual(load_config().memory_root, Path("/srv/memory"))
