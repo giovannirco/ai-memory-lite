@@ -42,6 +42,7 @@ What was ported so far, and where it lives:
 | `crates/ai-memory-core/src/page.rs` (`parse_expires_at_instant`), `crates/ai-memory-wiki/src/markdown.rs` (title derivation) | `aiml/pages.py` |
 | `crates/ai-memory-core/src/routing_skills/` (retrieval, durable-pages, handoff) | `skills/claude-code/memory-search`, `memory-save`, `memory-handoff` |
 | `evals/src/retrieval/grep.rs` (baseline definition) | `tests/test_retrieval.py` |
+| `crates/ai-memory-consolidate/prompts/batch_consolidate_system.md` (security boundary, faithfulness, terminal state, output language), `crates/ai-memory-core/src/routing_skills/ai-memory-durable-pages/SKILL.md` (page layout), `docs/design-rules-promotion.md` (rule criteria) | `agents/claude-code/memory-distill.md.tmpl` (output is `aiml page propose` commands, no session page, rules only when broad, imperative, durable and one or two lines) |
 
 Ideas taken from the author's own `daily-work` engine: the redactor, the coverage alarm. Atomic writes
 follow upstream `atomic.rs` (above).

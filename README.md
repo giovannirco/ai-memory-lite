@@ -142,6 +142,33 @@ A later plan adds distillation of finished sessions into proposed pages that you
   tool redacts the text, sets the frontmatter and writes `YYYY/MM/DD/<slug>.md`, one file per session
   and day, and commits it.
 
+## Reviewing what the agent proposes
+
+When a session ends, or is found idle for 30 minutes, it joins a queue. At the
+start of your next session the agent is asked to run the `memory-distill`
+skill in the background. It reads the finished sessions and writes proposed
+pages: decisions, gotchas, procedures, concepts, notes and, rarely, rules.
+
+A proposal changes nothing. It is not injected into sessions and not searched
+until you approve it.
+
+- `aiml status` shows `distill_queue`, `pending_proposals` and one
+  `pending_by_project.<project>` line per project with proposals.
+- `aiml pending list` lists the proposals for the current project
+  (`--project K` for another one).
+- `aiml pending show <id>` prints one proposal.
+- `aiml pending approve <id>...` or `aiml pending approve --all` shows the
+  diff, asks for confirmation, writes the pages and commits them in one commit.
+- `aiml pending reject <id>...` deletes proposals.
+
+`approve` and `reject` only work in a terminal you are typing in. The agent
+cannot run them: its shell has no terminal, and the installed permission rules
+deny the commands. An approved rule, slot or pinned page appears in the brief
+of the next session.
+
+If the queue keeps growing, the agent is not acting on the request. Run the
+skill yourself with `/memory-distill`, and see `docs/acceptance/05-distill.md`.
+
 ## The per-repository marker
 
 A repository can carry `.ai-memory-lite.json` at its root:
