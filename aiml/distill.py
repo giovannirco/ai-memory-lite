@@ -6,15 +6,20 @@ import os
 import re
 import stat
 import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Type
 
-from aiml import capture, health
+from aiml import capture, health, pages, worklog
+from aiml.brief import IGNORABLE_CODE_POINTS, UNTRUSTED_CLOSE, UNTRUSTED_OPEN, escape_untrusted
 from aiml.config import Config
-from aiml.event import SESSION_ID_PATTERN, Event, parse_ts, utc_now
-from aiml.identity import slugify_key
+from aiml.event import SESSION_ID_PATTERN, Event, event_to_json, parse_ts, utc_now
+from aiml.frontmatter import FrontmatterError
+from aiml.identity import find_repo_root, slugify_key
+from aiml.native_memory import find_native_memory_dir, read_native_entries
+from aiml.redact import Redactor
 from aiml.storage import FILE_MODE, MemoryPaths, append_line, confine, ensure_dir, read_json, write_json_atomic
 
 IDLE_MINUTES_BEFORE_ENQUEUE = 30
@@ -24,10 +29,25 @@ STOP_INSTRUCTION = ("ai-memory-lite: {n} finished sessions are waiting to be dis
                     "skill now in the background, then continue or finish as you were.")
 BRIEF_INSTRUCTION = ("ai-memory-lite: {n} finished sessions are waiting to be distilled. Run the memory-distill "
                      "skill now in the background, then carry on with the user's request.")
+CONTEXT_MAX_CHARS = 28000
+CONTEXT_PROMPT_CHARS = 2000
+CONTEXT_REPLY_CHARS = 1000
+CONTEXT_TOOL_CHARS = 200
+CONTEXT_MAX_PAGES = 150
+CONTEXT_MAX_NATIVE = 5
+CONTEXT_NATIVE_CHARS = 800
+CONTEXT_TASK_CHARS = 3000
 
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _SCAN_CHECK_EVERY = 256
 _COUNT_CHUNK_BYTES = 1024 * 1024
+_HEREDOC_DELIMITERS = ("AIML_PAGE", "AIML_TASK")
+_CUT_MARK = "…"
+_PENDING_PREFIX = "_pending/"
+_EVENT_DROPPED_KEYS = ("agent", "cwd", "session_id")
+_EVENT_CLEANED_KEYS = ("text", "file_path", "tool", "source")
+_EVENT_TEXT_CHARS = {"user_prompt": CONTEXT_PROMPT_CHARS, "assistant_text": CONTEXT_REPLY_CHARS,
+                     "tool_result": CONTEXT_TOOL_CHARS}
 
 
 @dataclass(frozen=True)
@@ -404,3 +424,149 @@ def brief_instruction(queue_len: int) -> Optional[str]:
     if queue_len <= 0:
         return None
     return BRIEF_INSTRUCTION.format(n=queue_len)
+
+
+def _printable(text: str) -> str:
+    return "".join(character for character in text if character in pages.ALLOWED_CONTROLS or (
+        ord(character) not in IGNORABLE_CODE_POINTS and unicodedata.category(character) not in pages.HIDDEN_CATEGORIES))
+
+
+def _without_heredoc_delimiters(text: str) -> str:
+    return "\n".join("[" + line.strip() + "]" if line.strip() in _HEREDOC_DELIMITERS else line
+                     for line in text.split("\n"))
+
+
+def _cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + _CUT_MARK
+
+
+def _clean(redactor: Redactor, text: str, limit: Optional[int] = None) -> str:
+    cleaned = _without_heredoc_delimiters(escape_untrusted(_printable(redactor.scrub(text))))
+    return cleaned if limit is None else _cut(cleaned, limit)
+
+
+def _context_event(event: Event, redactor: Redactor) -> Dict[str, Any]:
+    data = json.loads(event_to_json(event))
+    for key in _EVENT_DROPPED_KEYS:
+        data.pop(key, None)
+    for key in _EVENT_CLEANED_KEYS:
+        if isinstance(data.get(key), str):
+            limit = _EVENT_TEXT_CHARS.get(data.get("kind", "")) if key == "text" else None
+            data[key] = _clean(redactor, data[key], limit)
+    return data
+
+
+def _existing_pages(paths: MemoryPaths, project_key: str, redactor: Redactor) -> Tuple[int, List[Dict[str, str]]]:
+    try:
+        found = pages.list_pages(paths, project_key, include_sessions=False)
+    except pages.PageError as error:
+        health.log_error(paths, "distill.context", error)
+        return 0, []
+    listed = sorted((page for page in found if not page.path.startswith(_PENDING_PREFIX)), key=lambda page: page.path)
+    return len(listed), [
+        {"path": _clean(redactor, page.path), "title": _clean(redactor, page.title()),
+         "kind": _clean(redactor, page.kind())}
+        for page in listed[:CONTEXT_MAX_PAGES]
+    ]
+
+
+def _disabled_worklog() -> Dict[str, Any]:
+    return {"enabled": False, "task_path": None, "task_text": None, "day": None}
+
+
+def _worklog_part(paths: MemoryPaths, config: Config, item: QueueItem, main: Sequence[Event], has_new: bool,
+                  redactor: Redactor) -> Dict[str, Any]:
+    if config.worklog_root is None:
+        return _disabled_worklog()
+    day = worklog.local_day(main[-1].ts, config.timezone).isoformat() if main else None
+    part: Dict[str, Any] = {"enabled": True, "task_path": None, "task_text": "", "day": day}
+    if not has_new:
+        return part
+    try:
+        task = worklog.task_context(paths, config, item.project_key, item.session_id)
+    except (worklog.WorklogError, FrontmatterError) as error:
+        health.log_error(paths, "distill.context", error)
+        return _disabled_worklog()
+    task_path = task.get("task_path")
+    task_text = task.get("task_text")
+    part["task_path"] = _clean(redactor, task_path) if isinstance(task_path, str) else None
+    part["task_text"] = _clean(redactor, task_text, CONTEXT_TASK_CHARS) if isinstance(task_text, str) else ""
+    return part
+
+
+def _native_part(config: Config, events: Sequence[Event], redactor: Redactor) -> List[Dict[str, str]]:
+    if not events:
+        return []
+    cwd = Path(events[0].cwd)
+    repo_root = find_repo_root(cwd)
+    memory_dir = find_native_memory_dir(repo_root if repo_root is not None else cwd, config)
+    if memory_dir is None:
+        return []
+    return [
+        {"path": _clean(redactor, path), "title": _clean(redactor, title),
+         "body": _clean(redactor, body, CONTEXT_NATIVE_CHARS)}
+        for path, title, body in read_native_entries(memory_dir)[:CONTEXT_MAX_NATIVE]
+    ]
+
+
+def render_context(context: Dict[str, Any]) -> str:
+    return json.dumps(context, ensure_ascii=False, sort_keys=True)
+
+
+def _fit_events(context: Dict[str, Any], events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    limit = CONTEXT_MAX_CHARS - len(UNTRUSTED_OPEN) - len(UNTRUSTED_CLOSE) - 3
+    budget = limit - len(render_context(dict(context, events=[])))
+    first = next((index for index, event in enumerate(events) if event.get("kind") == "user_prompt"), None)
+    chosen = set() if first is None else {first}
+    used = sum(len(render_context(events[index])) + 2 for index in chosen)
+    for index in range(len(events) - 1, -1, -1):
+        if index in chosen:
+            continue
+        size = len(render_context(events[index])) + 2
+        if used + size > budget:
+            break
+        chosen.add(index)
+        used += size
+    return [events[index] for index in sorted(chosen)]
+
+
+def _record_context_count(paths: MemoryPaths, session_id: str, count: int) -> None:
+    with _locked(paths):
+        claims = _read_claims(paths)
+        previous = claims.get(session_id)
+        entry = dict(previous) if isinstance(previous, dict) else {}
+        entry["context_events"] = count
+        claims[session_id] = entry
+        write_json_atomic(_claims_file(paths), claims)
+
+
+def distill_context(paths: MemoryPaths, config: Config, item: QueueItem) -> Dict[str, Any]:
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    events = capture.read_events(paths, item.project_key, item.session_id)
+    main = _main_events(events)
+    seen = events_seen(paths, item.session_id)
+    new = main[seen:]
+    pages_total, existing = _existing_pages(paths, item.project_key, redactor)
+    context: Dict[str, Any] = {
+        "project": item.project_key,
+        "session_id": item.session_id,
+        "events_total": len(new),
+        "events": [],
+        "existing_pages_total": pages_total,
+        "existing_pages": existing,
+        "worklog": _worklog_part(paths, config, item, main, bool(new), redactor),
+        "native_memory": _native_part(config, events, redactor),
+    }
+    context["events"] = _fit_events(context, [_context_event(event, redactor) for event in new])
+    _record_context_count(paths, item.session_id, seen + len(new))
+    return context
+
+
+def context_event_count(paths: MemoryPaths, session_id: str) -> Optional[int]:
+    entry = _read_claims(paths).get(session_id)
+    if not isinstance(entry, dict):
+        return None
+    count = entry.get("context_events")
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        return None
+    return count
