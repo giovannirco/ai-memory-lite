@@ -219,6 +219,25 @@ class QueueTest(DistillTestCase):
         self.assertTrue(distill.enqueue(self.paths, KEY, "s1", stamp(1200)))
         self.assertEqual(self.queued_ids(), ["s2", "s1"])
 
+    def test_compaction_is_skipped_when_a_raw_folder_cannot_be_listed(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s1"))
+        with mock.patch.object(distill, "COMPACT_MIN_LINES", 2):
+            distill.enqueue(self.paths, KEY, "s1", stamp(0))
+            self.assertTrue(distill.mark_done(self.paths, "s1", 8))
+            before = self.done_file.read_text()
+            distill.enqueue(self.paths, KEY, "s2", stamp(10))
+            real_scandir = os.scandir
+
+            def failing_scandir(path: Any) -> Any:
+                if Path(path) == self.paths.raw_dir(KEY):
+                    raise PermissionError("denied")
+                return real_scandir(path)
+
+            with mock.patch("aiml.distill.os.scandir", side_effect=failing_scandir):
+                self.assertTrue(distill.mark_done(self.paths, "s2", 3))
+        self.assertTrue(self.done_file.read_text().startswith(before))
+        self.assertEqual(distill.events_seen(self.paths, "s1"), 8)
+
     def test_queue_file_linked_outside_the_root_is_refused(self) -> None:
         outside = self.base / "outside.jsonl"
         self.queue_file.symlink_to(outside)
@@ -685,6 +704,25 @@ class SweepTest(DistillTestCase):
         self.assertEqual(swept, 0)
         self.assertEqual(self.incomplete()["not_visited"], 1)
         self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 1)
+
+    def test_an_already_distilled_large_file_is_ruled_out_and_remembered(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        distill.enqueue(self.paths, KEY, "s1", stamp(0))
+        self.assertTrue(distill.mark_done(self.paths, "s1", 8))
+        with mock.patch.object(distill, "SWEEP_PARSE_BYTES_PER_SECOND", 1):
+            for hours in (1, 20, 30, 50):
+                distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=hours),
+                                            stop_at=time.monotonic() + 5)
+        self.assertIsNone(self.incomplete())
+        self.assertEqual(self.error_lines(), [])
+
+    def test_a_calendar_invalid_done_stamp_does_not_break_enqueue_or_the_sweep(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        self.done_file.parent.mkdir(parents=True, exist_ok=True)
+        with self.done_file.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"done": "2027-02-30T10:00:00Z", "events_seen": 0, "session_id": "s1"}) + "\n")
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 1)
+        self.assertEqual(self.queued_ids(), ["s1"])
 
     def test_processed_session_with_few_new_lines_is_not_parsed(self) -> None:
         store_session(self.paths, KEY, make_events(8, 20))

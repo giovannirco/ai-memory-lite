@@ -26,7 +26,8 @@ IDLE_MINUTES_BEFORE_ENQUEUE = 30
 LEASE_MINUTES = 30
 POISON_ATTEMPTS = 3
 COMPACT_MIN_LINES = 1000
-SWEEP_PARSE_BYTES_PER_SECOND = 20 * 1024 * 1024
+_ALWAYS_VALID_DAY = "28"
+SWEEP_PARSE_BYTES_PER_SECOND = 40 * 1024 * 1024
 SWEEP_WINDOW_DAYS = 7
 STOP_INSTRUCTION = ("ai-memory-lite: {n} finished sessions are waiting to be distilled. Run the memory-distill "
                     "skill now with the Skill tool in the background, then continue or finish as you were.")
@@ -172,7 +173,15 @@ def _valid_ts(value: Any) -> Optional[datetime]:
 
 
 def _is_stamp(value: Any) -> bool:
-    return isinstance(value, str) and _STAMP.fullmatch(value) is not None
+    if not isinstance(value, str) or _STAMP.fullmatch(value) is None:
+        return False
+    if value[8:10] <= _ALWAYS_VALID_DAY:
+        return True
+    try:
+        parse_ts(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _valid_session_id(value: Any) -> bool:
@@ -283,14 +292,18 @@ def _append_done(paths: MemoryPaths, item: QueueItem, events_seen: int) -> None:
     _compact(paths)
 
 
-def _raw_session_ids(paths: MemoryPaths) -> Set[str]:
+def _raw_session_ids(paths: MemoryPaths) -> Optional[Set[str]]:
     found: Set[str] = set()
-    for project_key in _raw_project_keys(paths):
-        try:
+    try:
+        with os.scandir(paths.raw_root()) as roots:
+            project_keys = [entry.name for entry in roots if entry.is_dir(follow_symlinks=False)]
+        for project_key in project_keys:
             with os.scandir(paths.raw_dir(project_key)) as entries:
                 found.update(session_id for session_id in map(_session_id_of, entries) if session_id is not None)
-        except (OSError, ValueError):
-            continue
+    except FileNotFoundError:
+        return found
+    except (OSError, ValueError):
+        return None
     return found
 
 
@@ -303,17 +316,19 @@ def _compact(paths: MemoryPaths) -> None:
     processed = _processed_lines(paths)
     if len(entries) + len(processed) < COMPACT_MIN_LINES:
         return
+    raw_ids = _raw_session_ids(paths)
+    if raw_ids is None:
+        return
     waiting = _waiting(entries, processed)
-    keep = _raw_session_ids(paths) | {item.session_id for item in waiting}
-    latest: Dict[str, _Processed] = {}
-    for line in processed:
-        if line.session_id in keep and (line.session_id not in latest or line.done >= latest[line.session_id].done):
-            latest[line.session_id] = line
+    keep = raw_ids | {item.session_id for item in waiting}
+    latest_done = _latest_done(processed)
+    seen_counts = _seen_counts(processed)
+    kept = [session_id for session_id in dict.fromkeys(line.session_id for line in reversed(processed))
+            if session_id in keep][::-1]
     _rewrite_lines(_queue_file(paths), [{"enqueued": item.enqueued, "project_key": item.project_key,
                                          "session_id": item.session_id} for item in waiting])
-    _rewrite_lines(_done_file(paths), [{"done": line.done, "events_seen": line.events_seen,
-                                        "session_id": line.session_id}
-                                       for line in sorted(latest.values(), key=lambda line: line.done)])
+    _rewrite_lines(_done_file(paths), [{"done": latest_done[session_id], "events_seen": seen_counts[session_id],
+                                        "session_id": session_id} for session_id in kept])
 
 
 def _drop_claim(paths: MemoryPaths, session_id: str) -> None:
@@ -360,6 +375,10 @@ def _seen_counts(processed: Sequence[_Processed]) -> Dict[str, int]:
 
 
 class _SweepStopped(Exception):
+    pass
+
+
+class _TooLarge(Exception):
     pass
 
 
@@ -451,6 +470,8 @@ def _idle_events(paths: MemoryPaths, config: Config, candidate: _Candidate, seen
         lines = _count_lines(paths.raw_file(candidate.project_key, candidate.session_id), stop_at)
         if lines - seen < config.distill_min_events:
             return []
+        if _too_large(candidate, stop_at):
+            raise _TooLarge()
         events = capture.read_events(paths, candidate.project_key, candidate.session_id)
         if not events:
             return []
@@ -499,10 +520,11 @@ def _sweep(paths: MemoryPaths, config: Config, now: datetime, stop_at: Optional[
         if progress.memo.get(candidate.session_id) == candidate.signature:
             progress.visited += 1
             continue
-        if _too_large(candidate, stop_at):
-            continue
         seen = seen_counts.get(candidate.session_id, 0)
-        events = _idle_events(paths, config, candidate, seen, now, stop_at)
+        try:
+            events = _idle_events(paths, config, candidate, seen, now, stop_at)
+        except _TooLarge:
+            continue
         progress.visited += 1
         if events == []:
             progress.memo[candidate.session_id] = candidate.signature
