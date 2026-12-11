@@ -51,7 +51,11 @@ Built so far (plans 01 to 05), for Claude Code:
      "worklog_root": "~/work-log",
      "capture_roots": ["~/work"],
      "timezone": "UTC",
-     "models": {"worklog": "haiku", "distill": "opus"}
+     "models": {"worklog": "haiku", "distill": "opus"},
+     "projects": {
+       "~/work/billing": {"project": "billing-api", "ignore_paths": ["secrets/**", "*.pem"]},
+       "~/work/hr-records": {"capture": false}
+     }
    }
    ```
 
@@ -69,7 +73,9 @@ Built so far (plans 01 to 05), for Claude Code:
    `distill context` find Claude Code's built-in memory, when not in the default place; when set,
    `distill context` reads that one folder for the queued sessions of every project). `distill context`
    reads built-in memory only when the session's state names the queued project and its recorded
-   repository folder still resolves to that project.
+   repository folder still resolves to that project. `projects` maps a repository root (absolute or
+   starting with `~`) to the settings of the per-repository marker described below; for a linked
+   worktree, use the root of the main repository.
 
 3. Create the memory folder and make it a git repository:
 
@@ -222,6 +228,13 @@ A repository can carry `.ai-memory-lite.json` at its root:
 
 A malformed marker makes the hook fail for that event; the error shows in the next brief.
 
+The same settings can live in `projects` in your own `config.json` instead (setup step 2), so nothing
+has to be added to a repository you share with others. When both exist, the config's `project` wins,
+capture is off if either says `"capture": false`, and the `ignore_paths` of both apply.
+
+The tool never writes or commits any file in the repositories you work in, the marker included: it only
+reads them. It writes only under `memory_root` and `worklog_root`, and under `~/.claude` at install.
+
 ## Commands
 
 All commands run as `python3 aiml.py <command>` from the checkout.
@@ -296,8 +309,8 @@ All commands run as `python3 aiml.py <command>` from the checkout.
   the health state is unreadable, or that recent Claude Code sessions in captured folders left no
   captured events.
   Run `aiml status` for details.
-- **Nothing is captured.** Check that the repository is under a capture root and has no marker with
-  `"capture": false`, and that the config file is valid: without a valid config, hooks report the
+- **Nothing is captured.** Check that the repository is under a capture root and that neither its
+  marker nor its `projects` entry in the config has `"capture": false`, and that the config file is valid: without a valid config, hooks report the
   problem only on standard error, and `aiml status` shows the error.
 - **Another memory system.** `install` stops when `~/.claude/settings.json` already has hooks of
   another memory system; remove them first (setup step 5). `install` does not manage
