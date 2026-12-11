@@ -1,22 +1,35 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
+import re
 import signal
 import sys
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from aiml import health
-from aiml.adapters.base import get_adapter
-from aiml.config import Config, load_config
-from aiml.event import Event, utc_now
+from aiml import gitrepo, health
+from aiml.adapters.base import ForeignHooksError, InstallChange, InstallError, apply_changes, get_adapter
+from aiml.brief import wrap_untrusted
+from aiml.config import Config, ConfigError, load_config
+from aiml.event import SESSION_ID_PATTERN, Event, utc_now
+from aiml.handoff import HandoffError, build_manual_handoff, cancel, claim, list_open, render_handoff, write_open
 from aiml.hooks import HookResult, finish_event, handle_event
-from aiml.storage import MemoryPaths
+from aiml.identity import MarkerError, resolve_project, slugify_key
+from aiml.redact import Redactor
+from aiml.storage import MemoryPaths, ensure_memory_root
 
 HOOK_DEADLINE_SECONDS = 2.0
 _EMPTY_RESULT = "{}"
+_AGENT = "claude-code"
+_DEFAULT_SESSION = "manual"
+_NEEDS_TERMINAL = "install and uninstall need a terminal"
+_CONFIRM_PROMPT = "Apply these changes? [y/N] "
+_LOCAL_SETTINGS_NAME = "settings.local.json"
+_MEMORY_HOOK_MARKERS = ("aiml.py", "ai-memory hook")
 
 
 class _Deadline(BaseException):
@@ -100,13 +113,263 @@ def _run_hook(agent: str, event_name: str) -> int:
     return 0
 
 
+class _UserError(Exception):
+    pass
+
+
+def _tool_dir() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _python_path() -> Path:
+    return Path(os.path.abspath(sys.executable))
+
+
+def _fail(message: str) -> int:
+    sys.stderr.write("aiml: " + " ".join(message.splitlines()) + "\n")
+    return 1
+
+
+def _status_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if value is None:
+        return "none"
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value) if value else "none"
+    return str(value)
+
+
+def _memory_hook_count(data: Dict[str, Any]) -> int:
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return 0
+    count = 0
+    for groups in hooks.values():
+        for group in groups if isinstance(groups, list) else []:
+            inner = group.get("hooks") if isinstance(group, dict) else None
+            for entry in inner if isinstance(inner, list) else []:
+                command = entry.get("command") if isinstance(entry, dict) else None
+                if isinstance(command, str) and any(marker in command for marker in _MEMORY_HOOK_MARKERS):
+                    count += 1
+    return count
+
+
+def _local_settings_report(path: Path) -> Dict[str, Any]:
+    report: Dict[str, Any] = {"path": str(path), "memory_hooks": 0, "unreadable": False}
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8"))
+    except FileNotFoundError:
+        return report
+    except (OSError, ValueError):
+        report["unreadable"] = True
+        return report
+    if not isinstance(data, dict):
+        report["unreadable"] = True
+        return report
+    report["memory_hooks"] = _memory_hook_count(data)
+    return report
+
+
+def _status_lines(report: Dict[str, Any]) -> List[str]:
+    lines: List[str] = []
+    for key in sorted(report):
+        if key != "claude_code":
+            lines.append(f"{key}: {_status_value(report[key])}")
+            continue
+        claude = report[key]
+        policy = claude["managed_policy"]
+        local = claude["local_settings"]
+        lines.append(f"claude_code.installed: {_status_value(claude['installed'])}")
+        for name in ("present", "hooks_blocked", "skills_blocked", "agents_blocked", "unreadable"):
+            lines.append(f"claude_code.managed_policy.{name}: {_status_value(policy[name])}")
+        lines.append(f"claude_code.local_settings.memory_hooks: {local['memory_hooks']}")
+        lines.append(f"claude_code.local_settings.unreadable: {_status_value(local['unreadable'])}")
+    local = report["claude_code"]["local_settings"]
+    if local["memory_hooks"] > 0:
+        lines.append("warning: %d hook command(s) of a memory system are in %s; install does not manage that file"
+                     % (local["memory_hooks"], local["path"]))
+    return lines
+
+
+def _run_status(config: Config, as_json: bool) -> int:
+    paths = MemoryPaths(config.memory_root)
+    report = health.status_report(paths, config)
+    report["errors_log"] = str(paths.errors_log())
+    adapter: Any = get_adapter(_AGENT)
+    claude = adapter.status()
+    claude["local_settings"] = _local_settings_report(adapter.claude_dir / _LOCAL_SETTINGS_NAME)
+    report["claude_code"] = claude
+    if as_json:
+        sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        return 0
+    sys.stdout.write("".join(line + "\n" for line in _status_lines(report)))
+    return 0
+
+
+def _project_key(value: Optional[str]) -> str:
+    if value is None:
+        try:
+            return resolve_project(Path.cwd()).key
+        except (MarkerError, OSError) as error:
+            raise _UserError(f"cannot name the project here: {error}") from error
+    if slugify_key(value) != value:
+        raise _UserError(f"invalid project key {value!r}")
+    return value
+
+
+def _session_id(value: Optional[str]) -> str:
+    if value is None:
+        return _DEFAULT_SESSION
+    if re.fullmatch(SESSION_ID_PATTERN, value) is None:
+        raise _UserError(f"invalid session id {value!r}")
+    return value
+
+
+def _commit_handoffs(config: Config, paths: MemoryPaths, key: str, action: str, handoff_id: str) -> None:
+    repo_root = gitrepo.find_git_root(paths.root)
+    if repo_root is None:
+        return
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    problem = ""
+    try:
+        result = gitrepo.commit_paths(repo_root=repo_root, pathspecs=[paths.handoffs_open_dir(key).parent],
+                                      message=f"handoff({key}): {action} {handoff_id}",
+                                      lock_file=paths.commit_lock(), redactor=redactor, sign=config.git_sign_commits)
+    except gitrepo.GitError as error:
+        problem = str(error)
+    else:
+        if result.reason not in ("committed", "partial", "nothing"):
+            problem = f"commit {result.reason}"
+        elif result.skipped_files or result.unstaged_files:
+            problem = "left out of the commit: " + ", ".join(result.skipped_files + result.unstaged_files)
+    if problem:
+        health.log_error(paths, "handoff:" + action, RuntimeError(problem))
+        sys.stderr.write("aiml: the handoff change was not fully committed; see aiml status\n")
+
+
+def _handoff_text(file: Optional[str]) -> str:
+    if file is None:
+        return sys.stdin.read()
+    try:
+        return Path(file).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise _UserError(f"cannot read {file}: {error}") from error
+
+
+def _run_handoff(config: Config, parsed: argparse.Namespace) -> int:
+    paths = MemoryPaths(config.memory_root)
+    key = _project_key(parsed.project)
+    if parsed.action == "list":
+        for handoff in list_open(paths, key):
+            first = handoff.summary.splitlines()[0] if handoff.summary else ""
+            sys.stdout.write(f"{handoff.id}\t{handoff.kind}\t{handoff.updated}\t{first}\n")
+        return 0
+    if parsed.action == "create":
+        session_id = _session_id(parsed.session)
+        redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+        handoff = build_manual_handoff(_handoff_text(parsed.file), key, session_id, _AGENT, utc_now(), redactor)
+        ensure_memory_root(paths)
+        write_open(paths, handoff)
+        _commit_handoffs(config, paths, key, "create", handoff.id)
+        sys.stdout.write(handoff.id + "\n")
+        return 0
+    if parsed.action == "claim":
+        found = [handoff for handoff in list_open(paths, key) if handoff.id == parsed.id]
+        if not found or not claim(paths, found[0]):
+            raise _UserError(f"no open handoff {parsed.id!r} in project {key}")
+        sys.stdout.write(wrap_untrusted(render_handoff(found[0])) + "\n")
+        sys.stdout.flush()
+        _commit_handoffs(config, paths, key, "claim", found[0].id)
+        return 0
+    if not cancel(paths, key, parsed.id):
+        raise _UserError(f"no open handoff {parsed.id!r} in project {key}")
+    _commit_handoffs(config, paths, key, "cancel", parsed.id)
+    return 0
+
+
+def _print_changes(changes: Sequence[InstallChange]) -> None:
+    for change in changes:
+        sys.stdout.write(f"{change.description} ({change.path})\n")
+        if change.path.name != "settings.json":
+            continue
+        diff = difflib.unified_diff((change.old_text or "").splitlines(), (change.new_text or "").splitlines(),
+                                    fromfile=str(change.path), tofile=str(change.path), lineterm="")
+        sys.stdout.write("".join(line + "\n" for line in diff))
+
+
+def _confirmed(skip_question: bool) -> bool:
+    if skip_question:
+        return True
+    try:
+        answer = input(_CONFIRM_PROMPT)
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _run_install(config: Config, uninstall: bool, skip_question: bool) -> int:
+    adapter = get_adapter(_AGENT)
+    try:
+        changes = adapter.plan_uninstall() if uninstall else adapter.plan_install(_tool_dir(), _python_path(), config)
+    except ForeignHooksError as error:
+        sys.stderr.write("aiml: hooks of another memory system are installed; remove them first:\n")
+        sys.stderr.write("".join(command + "\n" for command in error.commands))
+        return 2
+    if not changes:
+        sys.stdout.write("nothing to uninstall\n")
+        return 0
+    _print_changes(changes)
+    if not _confirmed(skip_question):
+        sys.stdout.write("nothing was changed\n")
+        return 0
+    apply_changes(changes)
+    sys.stdout.write("done\n")
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="aiml")
     commands = parser.add_subparsers(dest="command", required=True)
     hook = commands.add_parser("hook")
     hook.add_argument("--agent", required=True)
     hook.add_argument("--event", required=True)
+    status = commands.add_parser("status")
+    status.add_argument("--json", action="store_true")
+    handoff = commands.add_parser("handoff")
+    actions = handoff.add_subparsers(dest="action", required=True)
+    create = actions.add_parser("create")
+    create.add_argument("--project")
+    create.add_argument("--session")
+    create.add_argument("--file")
+    listing = actions.add_parser("list")
+    listing.add_argument("--project")
+    for name in ("claim", "cancel"):
+        action = actions.add_parser(name)
+        action.add_argument("id")
+        action.add_argument("--project")
+    for name in ("install", "uninstall"):
+        command = commands.add_parser(name)
+        command.add_argument("--agent", required=True, choices=[_AGENT])
+        command.add_argument("--yes", action="store_true")
     return parser
+
+
+def _run_command(parsed: argparse.Namespace) -> int:
+    if parsed.command in ("install", "uninstall") and not sys.stdin.isatty():
+        return _fail(_NEEDS_TERMINAL)
+    try:
+        config = load_config()
+    except ConfigError as error:
+        return _fail(str(error))
+    try:
+        if parsed.command == "status":
+            return _run_status(config, parsed.json)
+        if parsed.command == "handoff":
+            return _run_handoff(config, parsed)
+        return _run_install(config, parsed.command == "uninstall", parsed.yes)
+    except (_UserError, HandoffError, InstallError, OSError) as error:
+        return _fail(str(error))
 
 
 def main(argv: Sequence[str]) -> int:
@@ -119,4 +382,6 @@ def main(argv: Sequence[str]) -> int:
             sys.stdout.flush()
             return 0
         return 0 if exit_request.code == 0 else 1
-    return _run_hook(parsed.agent, parsed.event)
+    if parsed.command == "hook":
+        return _run_hook(parsed.agent, parsed.event)
+    return _run_command(parsed)

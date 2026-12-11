@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, List, Tuple
+from unittest import mock
+
+from aiml import health
+from aiml.adapters.claude_code import ClaudeCodeAdapter
+from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
+from aiml.cli import main
+from aiml.gitrepo import CommitResult
+from aiml.handoff import list_open
+from tests.builders import MemoryCase, git_last_message
+
+
+class CommandCase(MemoryCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_config_file()
+        self.tool = self.tmp / "ai-memory-lite"
+        self.tool.mkdir()
+        self.adapter = ClaudeCodeAdapter(home=self.home, policy_files=[])
+        for target, value in (("aiml.cli.get_adapter", lambda name: self.adapter),
+                              ("aiml.cli._tool_dir", lambda: self.tool),
+                              ("aiml.cli._python_path", lambda: Path("/usr/bin/python3"))):
+            patcher = mock.patch(target, side_effect=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_cli(self, argv: List[str], stdin_text: str = "", tty: bool = False, answer: str = "") -> Tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        stdin = io.StringIO(stdin_text)
+        stdin.isatty = lambda: tty
+        with mock.patch("sys.stdin", stdin), mock.patch("builtins.input", return_value=answer), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+
+class StatusTests(CommandCase):
+    def test_json(self) -> None:
+        code, out, _ = self.run_cli(["status", "--json"])
+        report = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertEqual((report["memory_root"], report["projects"]), (str(self.root), 0))
+        self.assertEqual(report["claude_code"]["installed"], False)
+        self.assertEqual(report["claude_code"]["managed_policy"]["present"], False)
+
+    def test_status_reports_missing_git_repo(self) -> None:
+        code, out, _ = self.run_cli(["status"])
+        self.assertEqual(code, 0)
+        self.assertIn("memory_git_repo: no\n", out)
+        self.assertIn("claude_code.installed: no\n", out)
+        self.init_memory_git()
+        self.assertIn("memory_git_repo: yes\n", self.run_cli(["status"])[1])
+
+    def test_missing_config_is_a_user_error(self) -> None:
+        self.config_file.unlink()
+        code, out, err = self.run_cli(["status"])
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(len(err.strip().splitlines()), 1)
+
+    def test_error_log_path_and_unseen_count(self) -> None:
+        health.log_error(self.paths, "hook:stop", RuntimeError("boom"))
+        code, out, _ = self.run_cli(["status"])
+        self.assertEqual(code, 0)
+        self.assertIn("errors_log: %s\n" % (self.root / "local" / "state" / "errors.log"), out)
+        self.assertIn("new_errors: 1\n", out)
+        self.assertEqual(json.loads(self.run_cli(["status", "--json"])[1])["errors_log"],
+                         str(self.root / "local" / "state" / "errors.log"))
+
+    def test_damaged_health_state_is_reported(self) -> None:
+        state = self.root / "local" / "state"
+        state.mkdir(parents=True)
+        (state / "health.json").write_text("{not json", encoding="utf-8")
+        code, out, _ = self.run_cli(["status"])
+        self.assertEqual(code, 0)
+        self.assertIn("health_state_damaged: yes\n", out)
+        self.assertIn("claude_code.installed: no\n", out)
+        code, out, _ = self.run_cli(["status", "--json"])
+        self.assertEqual((code, json.loads(out)["health_state_damaged"]), (0, True))
+
+    def test_unreadable_managed_policy_is_listed(self) -> None:
+        self.assertIn("claude_code.managed_policy.unreadable: none\n", self.run_cli(["status"])[1])
+        policy = self.tmp / "managed-settings.json"
+        policy.write_text("{broken", encoding="utf-8")
+        self.adapter = ClaudeCodeAdapter(home=self.home, policy_files=[policy])
+        code, out, _ = self.run_cli(["status"])
+        self.assertEqual(code, 0)
+        self.assertIn("claude_code.managed_policy.unreadable: %s\n" % policy, out)
+        self.assertIn("claude_code.managed_policy.present: yes\n", out)
+
+
+class LocalSettingsStatusTests(CommandCase):
+    def local_settings(self) -> Path:
+        return self.home / ".claude" / "settings.local.json"
+
+    def write_local(self, text: str) -> None:
+        self.local_settings().parent.mkdir(parents=True, exist_ok=True)
+        self.local_settings().write_text(text, encoding="utf-8")
+
+    def hooks(self, *commands: str) -> str:
+        return json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}
+                                                         for command in commands]}]}})
+
+    def test_absent_file_is_clean(self) -> None:
+        code, out, _ = self.run_cli(["status"])
+        self.assertEqual(code, 0)
+        self.assertIn("claude_code.local_settings.memory_hooks: 0\n", out)
+        self.assertIn("claude_code.local_settings.unreadable: no\n", out)
+        self.assertNotIn("warning:", out)
+
+    def test_other_hooks_are_clean(self) -> None:
+        self.write_local(self.hooks("echo done"))
+        out = self.run_cli(["status"])[1]
+        self.assertIn("claude_code.local_settings.memory_hooks: 0\n", out)
+        self.assertNotIn("warning:", out)
+
+    def test_memory_hooks_are_warned_about(self) -> None:
+        secret_word = "do-not-echo-this"
+        self.write_local(self.hooks("/usr/bin/python3 /opt/ai-memory-lite/aiml.py hook --event stop " + secret_word,
+                                    "/opt/bin/ai-memory hook --event stop", "echo done"))
+        code, out, _ = self.run_cli(["status"])
+        self.assertEqual(code, 0)
+        self.assertIn("claude_code.local_settings.memory_hooks: 2\n", out)
+        self.assertIn("claude_code.local_settings.unreadable: no\n", out)
+        warnings = [line for line in out.splitlines() if line.startswith("warning:")]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(str(self.local_settings()), warnings[0])
+        self.assertNotIn(secret_word, out)
+        report = json.loads(self.run_cli(["status", "--json"])[1])
+        self.assertEqual(report["claude_code"]["local_settings"],
+                         {"path": str(self.local_settings()), "memory_hooks": 2, "unreadable": False})
+
+    def test_unparseable_file_is_reported_not_warned(self) -> None:
+        for text in ("{broken", "[]"):
+            self.write_local(text)
+            code, out, _ = self.run_cli(["status"])
+            self.assertEqual(code, 0, text)
+            self.assertIn("claude_code.local_settings.unreadable: yes\n", out, text)
+            self.assertIn("claude_code.local_settings.memory_hooks: 0\n", out, text)
+            self.assertNotIn("warning:", out, text)
+
+
+class HandoffCommandTests(CommandCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.init_memory_git()
+
+    def create(self, text: str = "Half way through the retry rework.") -> str:
+        code, out, _ = self.run_cli(["handoff", "create", "--project", "api", "--session", "sess-0001"], text)
+        self.assertEqual(code, 0)
+        return out.strip()
+
+    def test_create_from_stdin_commits(self) -> None:
+        handoff_id = self.create()
+        self.assertRegex(handoff_id, r"^manual-\d{8}T\d{6}Z-sess-000$")
+        self.assertEqual([handoff.summary for handoff in list_open(self.paths, "api")],
+                         ["Half way through the retry rework."])
+        self.assertEqual(git_last_message(self.root), "handoff(api): create " + handoff_id)
+
+    def test_create_from_file_and_default_project(self) -> None:
+        source = self.tmp / "note.md"
+        source.write_text("From a file.", encoding="utf-8")
+        previous = os.getcwd()
+        os.chdir(str(self.repo))
+        self.addCleanup(os.chdir, previous)
+        code, _, _ = self.run_cli(["handoff", "create", "--file", str(source)])
+        self.assertEqual(code, 0)
+        self.assertEqual(list_open(self.paths, "api")[0].summary, "From a file.")
+
+    def test_list_claim_cancel(self) -> None:
+        handoff_id = self.create()
+        code, out, _ = self.run_cli(["handoff", "list", "--project", "api"])
+        self.assertEqual(out.split("\t")[0::3], [handoff_id, "Half way through the retry rework.\n"])
+        code, out, _ = self.run_cli(["handoff", "claim", handoff_id, "--project", "api"])
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith(UNTRUSTED_OPEN) and out.rstrip().endswith(UNTRUSTED_CLOSE))
+        self.assertIn("Half way through the retry rework.", out)
+        self.assertEqual(git_last_message(self.root), "handoff(api): claim " + handoff_id)
+        self.assertEqual(self.run_cli(["handoff", "claim", handoff_id, "--project", "api"])[0], 1)
+        second = self.create("Another one.")
+        self.assertEqual(self.run_cli(["handoff", "cancel", second, "--project", "api"])[0], 0)
+        self.assertEqual(self.run_cli(["handoff", "cancel", second, "--project", "api"])[0], 1)
+
+    def test_claim_prints_the_handoff_before_committing(self) -> None:
+        handoff_id = self.create()
+        printed: List[str] = []
+
+        def record(*args: Any, **kwargs: Any) -> CommitResult:
+            printed.append(sys.stdout.getvalue())
+            return CommitResult(True, "committed")
+
+        with mock.patch("aiml.cli.gitrepo.commit_paths", side_effect=record):
+            code, _, _ = self.run_cli(["handoff", "claim", handoff_id, "--project", "api"])
+        self.assertEqual(code, 0)
+        self.assertIn("Half way through the retry rework.", printed[0])
+
+    def test_bad_input_is_a_user_error(self) -> None:
+        for argv, text in ((["handoff", "create", "--project", "api"], "   "),
+                           (["handoff", "create", "--project", "../x"], "text"),
+                           (["handoff", "create", "--project", "api", "--session", "../x"], "text"),
+                           (["handoff", "cancel", "../victim", "--project", "api"], "")):
+            code, _, err = self.run_cli(argv, text)
+            self.assertEqual(code, 1, argv)
+            self.assertEqual(len(err.strip().splitlines()), 1, argv)
+        self.assertEqual(list_open(self.paths, "api"), [])
+
+
+class InstallCommandTests(CommandCase):
+    def settings(self) -> Path:
+        return self.home / ".claude" / "settings.json"
+
+    def test_yes_applies_and_shows_the_change(self) -> None:
+        code, out, _ = self.run_cli(["install", "--agent", "claude-code", "--yes"], tty=True)
+        self.assertEqual(code, 0)
+        self.assertIn(str(self.settings()), out)
+        command = "/usr/bin/python3 %s/aiml.py hook --agent claude-code --event stop" % self.tool
+        self.assertTrue(any(line.startswith("+") and command in line for line in out.splitlines()))
+        self.assertTrue(self.settings().is_file())
+
+    def test_without_terminal_and_without_yes_nothing_is_applied(self) -> None:
+        code, _, err = self.run_cli(["install", "--agent", "claude-code"], tty=False)
+        self.assertEqual(code, 1)
+        self.assertIn("install and uninstall need a terminal", err)
+        self.assertFalse(self.settings().exists())
+
+    def test_yes_without_terminal_is_refused(self) -> None:
+        code, out, err = self.run_cli(["install", "--agent", "claude-code", "--yes"], tty=False)
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err.strip().splitlines(), ["aiml: install and uninstall need a terminal"])
+        self.assertFalse((self.home / ".claude").exists())
+        self.run_cli(["install", "--agent", "claude-code", "--yes"], tty=True)
+        installed = self.settings().read_text(encoding="utf-8")
+        code, out, err = self.run_cli(["uninstall", "--agent", "claude-code", "--yes"], tty=False)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("install and uninstall need a terminal", err)
+        self.assertEqual(self.settings().read_text(encoding="utf-8"), installed)
+        self.assertTrue(self.adapter.status()["installed"])
+
+    def test_confirmation(self) -> None:
+        self.assertEqual(self.run_cli(["install", "--agent", "claude-code"], tty=True, answer="n")[0], 0)
+        self.assertFalse(self.settings().exists())
+        self.assertEqual(self.run_cli(["install", "--agent", "claude-code"], tty=True, answer="y")[0], 0)
+        self.assertTrue(self.settings().is_file())
+
+    def test_foreign_hooks_are_listed_and_refused(self) -> None:
+        foreign = "/opt/bin/ai-memory hook --event stop --agent claude-code"
+        self.settings().parent.mkdir(parents=True)
+        self.settings().write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": foreign}]}]}}), encoding="utf-8")
+        code, out, err = self.run_cli(["install", "--agent", "claude-code", "--yes"], tty=True)
+        self.assertEqual(code, 2)
+        self.assertIn(foreign, out + err)
+
+    def test_uninstall_restores_and_reports_when_nothing_is_installed(self) -> None:
+        original = '{"theme":   "dark"}\n'
+        self.settings().parent.mkdir(parents=True)
+        self.settings().write_text(original, encoding="utf-8")
+        self.run_cli(["install", "--agent", "claude-code", "--yes"], tty=True)
+        self.assertEqual(self.run_cli(["uninstall", "--agent", "claude-code", "--yes"], tty=True)[0], 0)
+        self.assertEqual(self.settings().read_text(encoding="utf-8"), original)
+        code, out, _ = self.run_cli(["uninstall", "--agent", "claude-code", "--yes"], tty=True)
+        self.assertEqual((code, out.strip()), (0, "nothing to uninstall"))
