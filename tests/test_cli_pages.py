@@ -23,7 +23,8 @@ NOTE_TEXT = "---\ntitle: X\n---\n\nb\n"
 TRICKY_TEXT = "---\ntitle: Deploy\n---\n\nDeploying to prod ≠ needs the user's OK. Café ｒｍ.\n"
 FORGED_PENDING = ("---\npending_target: _rules/f.md\npending_action: write\npending_reason: r\x1b[2Kq\n"
                   "pending_created: 2026-12-10T14:03:22Z\n---\n\nhidden\x1b[8m text\n")
-BAD_TARGET_TEXT = "---\ntitle: T\n---\n\n\x1b[2Kx\n"
+HIDDEN_NOTE = "note: the current text is shown with <U+XXXX> escapes for hidden characters"
+BAD_TARGET_BYTES = b"---\ntitle: T\n---\n\n\xffx\n"
 REAL_COMMIT_PATHS = gitrepo.commit_paths
 REAL_COMMIT_CONTENTS = gitrepo.commit_contents
 
@@ -722,7 +723,7 @@ class PendingCommandTests(unittest.TestCase):
         self.assertEqual(self.fx.dirty(), [])
 
     def test_reject_by_id_when_the_target_cannot_be_shown(self) -> None:
-        self.fx.put("_rules/always-utc.md", BAD_TARGET_TEXT)
+        self.fx.put("_rules/always-utc.md", "").write_bytes(BAD_TARGET_BYTES)
         code, out, _ = run_main("pending", "show", "_rules--always-utc", "--project", "shop-api")
         self.assertEqual(code, 0)
         self.assertIn("target: _rules/always-utc.md\n", out)
@@ -737,7 +738,7 @@ class PendingCommandTests(unittest.TestCase):
         self.assertEqual(self.fx.last_subject(), "pending(shop-api): reject 1")
 
     def test_reject_all_with_one_bad_target_rejects_every_proposal(self) -> None:
-        self.fx.put("_rules/always-utc.md", BAD_TARGET_TEXT)
+        self.fx.put("_rules/always-utc.md", "").write_bytes(BAD_TARGET_BYTES)
         self._propose("notes/a.md", "r", NOTE_TEXT)
         forged = self.fx.put("_pending/_rules--f.md", FORGED_PENDING)
         code, out, _ = self._as_terminal("pending", "reject", "--all", "--project", "shop-api", answer="y\n")
@@ -832,6 +833,58 @@ class PendingCommandTests(unittest.TestCase):
                               "was committed; see aiml status\n")
         self.assertTrue(self.target.exists())
         self.assertIn("approve stopped partway", self.fx.paths.errors_log().read_text(encoding="utf-8"))
+
+    def test_a_committed_rule_with_hidden_characters_can_be_updated_and_deleted(self) -> None:
+        for name, character in (("vs", "\ufe0f"), ("pua", "\ue000")):
+            with self.subTest(character=f"U+{ord(character):04X}"):
+                path = f"_rules/{name}.md"
+                target = self.fx.put(path, f"---\ntitle: Done\n---\n\nShip \u2705{character} when green.\n")
+                self.fx.commit(path)
+                clean = "---\ntitle: Done\n---\n\nShip when green.\n"
+                self.assertEqual(run_main("page", "write", path, "--project", "shop-api", stdin=clean)[0], 2)
+                code, out, _ = self._as_terminal("pending", "approve", f"_rules--{name}", "--project", "shop-api",
+                                                 answer="y\n")
+                self.assertEqual(code, 0)
+                self.assertIn(f"\n-Ship \u2705<U+{ord(character):04X}> when green.\n", out)
+                self.assertIn(HIDDEN_NOTE, out)
+                self.assertEqual(target.read_text(encoding="utf-8"), clean)
+                target.write_text(f"---\ntitle: Done\n---\n\nShip \u2705{character} when green.\n",
+                                  encoding="utf-8")
+                self.fx.commit(path)
+                self.assertEqual(run_main("page", "delete", path, "--project", "shop-api")[0], 2)
+                code, out, _ = self._as_terminal("pending", "approve", f"_rules--{name}", "--project", "shop-api",
+                                                 answer="y\n")
+                self.assertEqual(code, 0)
+                self.assertIn(f"<U+{ord(character):04X}>", out)
+                self.assertFalse(target.exists())
+                self.assertEqual(self.fx.dirty(), [])
+                self.assertEqual(self.fx.last_subject(), "pending(shop-api): approve 1")
+
+    def test_hidden_characters_in_the_new_text_are_still_refused(self) -> None:
+        self.fx.put("_rules/vs.md", "---\ntitle: Done\n---\n\nShip \u2705\ufe0f.\n")
+        self.fx.commit("_rules/vs.md")
+        code, out, _ = run_main("page", "write", "_rules/vs.md", "--project", "shop-api",
+                                stdin="---\ntitle: Done\n---\n\nShip \u2705\ufe0f now.\n")
+        self.assertEqual((code, out), (1, ""))
+        self.assertFalse((self.fx.project_dir() / "_pending" / "_rules--vs.md").exists())
+
+    def test_an_unusable_target_is_named_in_fixed_text(self) -> None:
+        self.target.parent.mkdir(parents=True, exist_ok=True)
+        self.target.write_bytes(b"---\ntitle: T\n---\n\n\xff\n")
+        for argv in (("pending", "approve", "_rules--always-utc", "--project", "shop-api"),
+                     ("pending", "approve", "--all", "--project", "shop-api")):
+            with self.subTest(argv=argv):
+                code, out, err = self._as_terminal(*argv, answer="y\n")
+                self.assertEqual((code, out), (1, ""))
+                self.assertEqual(err, "aiml: pending approve: the current _rules/always-utc.md is not UTF-8; fix or "
+                                      "remove it by hand, or reject it with aiml pending reject _rules--always-utc\n")
+        self.target.unlink()
+        os.symlink(str(self.fx.home / "elsewhere.md"), str(self.target))
+        code, _, err = self._as_terminal("pending", "approve", "_rules--always-utc", "--project", "shop-api",
+                                         answer="y\n")
+        self.assertEqual(code, 1)
+        self.assertIn("the current _rules/always-utc.md is a symbolic link;", err)
+        self.assertTrue(self.pending.exists())
 
     def test_control_characters_are_stripped_before_printing(self) -> None:
         listed = pages.list_pending(self.fx.paths, self.fx.key)

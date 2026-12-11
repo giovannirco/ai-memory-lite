@@ -57,6 +57,7 @@ _STRIPPED_CATEGORIES = ("Cc", "Cf", "Co", "Cn", "Zl", "Zp")
 _KEPT_CONTROLS = ("\t", "\n")
 _DIFF_UNAVAILABLE = "diff: not available (the proposal or its target cannot be shown)"
 _APPROVE_STOPPED = "pending approve stopped partway"
+_HIDDEN_NOTE = "note: the current text is shown with <U+XXXX> escapes for hidden characters"
 _RECENT_GIT_FAILED = "cannot read the committed pages; see aiml status"
 _SNIPPET_MAX_CHARS = 400
 
@@ -595,6 +596,8 @@ def _proposal_block(proposal: pages.Proposal, diff: str) -> str:
     if proposal.session_id is not None:
         lines.append(f"session: {proposal.session_id}")
     lines.append(f"created: {proposal.created}")
+    if pages.snapshot_is_escaped(proposal):
+        lines.append(_HIDDEN_NOTE)
     return "\n".join(lines) + "\n\n" + diff
 
 
@@ -675,12 +678,31 @@ def _approve_started(paths: MemoryPaths, key: str, chosen: Sequence[pages.Propos
     return any(not os.path.lexists(folder / f"{proposal.id}.md") for proposal in chosen)
 
 
+def _unusable_target(paths: MemoryPaths, key: str, proposal_id: str, target: str) -> Optional[_UserError]:
+    problem = pages.target_problem(paths, key, target)
+    if problem is None:
+        return None
+    return _UserError(f"pending approve: the current {target} {problem}; fix or remove it by hand, "
+                      f"or reject it with aiml pending reject {proposal_id}")
+
+
+def _shown_diff(paths: MemoryPaths, key: str, proposal: pages.Proposal) -> str:
+    try:
+        return pages.proposal_diff(paths, key, proposal)
+    except PageError:
+        unusable = _unusable_target(paths, key, proposal.id, proposal.target)
+        if unusable is not None:
+            raise unusable from None
+        raise
+
+
 def _pending_approve(config: Config, paths: MemoryPaths, key: str, parsed: argparse.Namespace) -> int:
     listed = {proposal.id: proposal for proposal in pages.list_pending(paths, key)}
-    entries = [entry.id for entry in pages.pending_entries(paths, key)]
+    entries = {entry.id: entry for entry in pages.pending_entries(paths, key)}
     for proposal_id in parsed.ids:
         if proposal_id in entries and proposal_id not in listed:
-            raise _not_shown_exactly(proposal_id)
+            unusable = _unusable_target(paths, key, proposal_id, entries[proposal_id].target)
+            raise unusable if unusable is not None else _not_shown_exactly(proposal_id)
     unshowable = [proposal_id for proposal_id in entries if proposal_id not in listed]
     if parsed.all and unshowable:
         note = (f"{len(unshowable)} proposal(s) cannot be shown exactly and were left out; reject them with "
@@ -691,7 +713,7 @@ def _pending_approve(config: Config, paths: MemoryPaths, key: str, parsed: argpa
     chosen = [listed[proposal_id] for proposal_id in _selected_ids(key, list(listed), parsed.ids, parsed.all)]
     shown: List[Tuple[str, str]] = []
     for proposal in chosen:
-        diff = pages.proposal_diff(paths, key, proposal)
+        diff = _shown_diff(paths, key, proposal)
         block = _proposal_block(proposal, diff)
         if escape_untrusted(_printable(block)) != block:
             raise _not_shown_exactly(proposal.id)

@@ -616,13 +616,18 @@ def _proposal_id(target: str) -> str:
     return target[: -len(".md")].replace("/", "--")
 
 
+def _is_hidden(character: str) -> bool:
+    if character in _ALLOWED_CONTROLS:
+        return False
+    return ord(character) in IGNORABLE_CODE_POINTS or unicodedata.category(character) in _HIDDEN_CATEGORIES
+
+
 def _has_hidden_characters(text: str) -> bool:
-    for character in text:
-        if character in _ALLOWED_CONTROLS:
-            continue
-        if ord(character) in IGNORABLE_CODE_POINTS or unicodedata.category(character) in _HIDDEN_CATEGORIES:
-            return True
-    return False
+    return any(_is_hidden(character) for character in text)
+
+
+def _escaped_hidden(text: str) -> str:
+    return "".join(f"<U+{ord(character):04X}>" if _is_hidden(character) else character for character in text)
 
 
 def _pending_file(paths: MemoryPaths, project_key: str, proposal_id: str) -> Path:
@@ -752,9 +757,39 @@ def _snapshot_text(path: str, snapshot: Optional[bytes]) -> Optional[str]:
         text = snapshot.decode("utf-8")
     except UnicodeDecodeError as error:
         raise PageError(f"{path}: not UTF-8") from error
-    if _has_hidden_characters(text):
-        raise PageError(f"{path}: contains control or format characters")
     return text
+
+
+def snapshot_is_escaped(proposal: Proposal) -> bool:
+    if proposal.target_snapshot is None:
+        return False
+    try:
+        return _has_hidden_characters(proposal.target_snapshot.decode("utf-8"))
+    except UnicodeDecodeError:
+        return False
+
+
+def target_problem(paths: MemoryPaths, project_key: str, target: str) -> Optional[str]:
+    folder, name = validate_page_path(target).split("/", 1)
+    directory = _project(paths, project_key) / folder
+    if directory.is_symlink():
+        return "is in a linked folder"
+    candidate = directory / name
+    if candidate.is_symlink():
+        return "is a symbolic link"
+    if not candidate.exists():
+        return None
+    if not candidate.is_file():
+        return "is not a regular file"
+    try:
+        data = candidate.read_bytes()
+    except OSError:
+        return "cannot be read"
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "is not UTF-8"
+    return None
 
 
 def approved_text(proposal: Proposal) -> Optional[str]:
@@ -809,7 +844,7 @@ def reject(paths: MemoryPaths, project_key: str, ids: Sequence[str]) -> List[str
 def proposal_diff(paths: MemoryPaths, project_key: str, proposal: Proposal) -> str:
     _page_file(paths, project_key, validate_page_path(proposal.target))
     existing = _snapshot_text(proposal.target, proposal.target_snapshot)
-    current = existing if existing is not None else ""
+    current = _escaped_hidden(existing) if existing is not None else ""
     fromfile = f"a/{proposal.target}" if existing is not None else "/dev/null"
     if proposal.page is not None:
         proposed = _render(proposal.target, proposal.page.meta, proposal.page.body)
