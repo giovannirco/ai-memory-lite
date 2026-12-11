@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import unittest
 from pathlib import Path
+from typing import List
 
 from aiml.adapters.claude_code import ClaudeCodeAdapter
 from aiml.config import Models
@@ -15,11 +16,34 @@ SKILL = TOOL_DIR / "skills" / "claude-code" / "memory-worklog" / "SKILL.md.tmpl"
 COMMAND_TOKEN = re.compile(
     r"(\{\{AIML\}\}|cd|ls|cat|git|bash|sh|zsh|echo|grep|find|rm|sed|awk|env|sudo|[\w./-]*python[\d.]*|[/.$~]\S*)$")
 TOOL_COMMAND = re.compile(r"\{\{AIML\}\} worklog (context|write)( --[a-z]+ <[a-z-]+>)+( <<'AIML_TASK')?")
+SKILL_MENTIONS = ("{{AIML}} worklog context", "{{AIML}} worklog write")
+TASK_SHAPE_LINE = re.compile(r"(# <[^>]+>|Status: in-progress|## [A-Z][a-z]+|- (\[[x ]\] )?<[^>]+>|<[^>]+>)?")
 
 
 def frontmatter_lines(text: str) -> list:
     lines = text.split("\n")
     return lines[1:lines.index("---", 1)]
+
+
+def indented_blocks(text: str) -> List[List[str]]:
+    lines = text.split("\n")
+    blocks: List[List[str]] = []
+    current: List[str] = []
+    for index, line in enumerate(lines):
+        if line.startswith("    "):
+            current.append(line[4:])
+        elif line == "" and current and index + 1 < len(lines) and lines[index + 1].startswith("    "):
+            current.append("")
+        elif current:
+            blocks.append(current)
+            current = []
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def prose_of(text: str) -> str:
+    return "\n".join(line for line in text.split("\n") if not line.startswith("    "))
 
 
 class TemplateTests(unittest.TestCase):
@@ -83,3 +107,21 @@ class TemplateTests(unittest.TestCase):
                 self.assertEqual(len([command for command in commands if "<<" in command]), heredocs)
                 if heredocs:
                     self.assertIn("\n    AIML_TASK\n", text)
+                prose = prose_of(text)
+                self.assertEqual(prose.count("{{AIML}}"), prose.count("`{{AIML}} "))
+                spans = re.findall(r"`(\{\{AIML\}\} [^`\n]*)`", prose)
+                self.assertEqual(len(spans), prose.count("{{AIML}}"))
+                for span in spans:
+                    self.assertTrue(path == SKILL and span in SKILL_MENTIONS, span)
+        blocks = indented_blocks(AGENT.read_text(encoding="utf-8"))
+        self.assertEqual(len(blocks), 3)
+        context, shape, write = blocks
+        self.assertEqual(len(context), 1)
+        self.assertIsNotNone(TOOL_COMMAND.fullmatch(context[0]), context[0])
+        self.assertNotIn("<<", context[0])
+        for line in shape:
+            self.assertIsNotNone(TASK_SHAPE_LINE.fullmatch(line), line)
+        self.assertEqual(len(write), 3)
+        self.assertIsNotNone(TOOL_COMMAND.fullmatch(write[0]), write[0])
+        self.assertTrue(write[0].endswith(" <<'AIML_TASK'"), write[0])
+        self.assertEqual(write[1:], ["<the whole task file>", "AIML_TASK"])
