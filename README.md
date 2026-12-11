@@ -150,7 +150,8 @@ Built so far (plans 01 to 05), for Claude Code:
 
 When a session ends, or is found idle for 30 minutes at the start of a later
 session, it joins a queue if it has at least `distill_min_events` events of the
-main agent (subagent events and replies after a Stop block do not count) and
+main agent (session start and end, compaction, subagent events, replies after
+a Stop block and the launches and reports of the tool's own jobs do not count) and
 lasted at least `distill_min_minutes` (a session distilled before needs
 `distill_min_events` new ones). The queue
 covers all projects. At the start of your next session the brief asks the agent

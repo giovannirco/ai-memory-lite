@@ -115,6 +115,42 @@ class ParseTests(unittest.TestCase):
                        [{"type": "text", "text": "<agent-message from=\"a1\">\nreport"}]):
             self.assertIsNone(self.parse("user-prompt-submit", prompt=prompt), repr(prompt))
 
+    def test_task_notification_prompt_is_dropped(self) -> None:
+        payload = fixture("user-prompt-submit-task-notification")
+        self.assertIsNone(self.adapter.parse("user-prompt-submit", payload, NOW))
+        for prompt in ("<task-notification>\n<task-id>a1</task-id>", "  \n<task-notification>",
+                       [{"type": "text", "text": "<task-notification>\n<status>completed</status>"}]):
+            self.assertIsNone(self.parse("user-prompt-submit", prompt=prompt), repr(prompt))
+        for prompt in ("what is a <task-notification>?", "<task-notifications>", "task-notification"):
+            self.assertEqual(self.parse("user-prompt-submit", prompt=prompt),
+                             expected(EventKind.USER_PROMPT, text=prompt), repr(prompt))
+
+    def test_launches_of_own_jobs_are_dropped(self) -> None:
+        for name in ("post-tool-use-own-agent-launch", "post-tool-use-own-skill-launch"):
+            for event_name in ("post-tool-use", "post-tool-use-failure"):
+                with self.subTest(name=name, event_name=event_name):
+                    self.assertIsNone(self.adapter.parse(event_name, fixture(name), NOW))
+        agent = fixture("post-tool-use-own-agent-launch")
+        for subagent_type in ("memory-worklog", "memory-distill"):
+            for tool in ("Agent", "Task"):
+                payload = dict(agent, tool_name=tool, tool_input=dict(agent["tool_input"], subagent_type=subagent_type))
+                self.assertIsNone(self.adapter.parse("post-tool-use", payload, NOW), (tool, subagent_type))
+        skill = fixture("post-tool-use-own-skill-launch")
+        payload = dict(skill, tool_input=dict(skill["tool_input"], skill="memory-distill"))
+        self.assertIsNone(self.adapter.parse("post-tool-use", payload, NOW))
+
+    def test_launches_of_other_agents_and_skills_are_kept(self) -> None:
+        agent = fixture("post-tool-use-own-agent-launch")
+        skill = fixture("post-tool-use-own-skill-launch")
+        for payload in (dict(agent, tool_input=dict(agent["tool_input"], subagent_type="Explore")),
+                        dict(agent, tool_input="memory-distill"),
+                        dict(agent, tool_name="Bash"),
+                        dict(skill, tool_input=dict(skill["tool_input"], skill="memory-save")),
+                        dict(skill, tool_name="Agent")):
+            event = self.adapter.parse("post-tool-use", payload, NOW)
+            self.assertIsNotNone(event, payload["tool_name"])
+            self.assertEqual(event.tool, payload["tool_name"])
+
     def test_prompts_that_only_mention_agent_messages_are_kept(self) -> None:
         for prompt in ("fix the login timeout", "why is <agent-message from=\"a1\"> in my page?",
                        "<agent-messages>", "<agent-message-x>", "agent-message"):

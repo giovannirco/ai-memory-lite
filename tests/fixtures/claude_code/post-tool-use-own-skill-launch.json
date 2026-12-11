@@ -1,0 +1,21 @@
+{
+  "session_id": "3f6c2a1e-0d4b-4c58-9a57-1b2c3d4e5f60",
+  "transcript_path": "/home/dev/.claude/projects/-w-api/3f6c2a1e-0d4b-4c58-9a57-1b2c3d4e5f60.jsonl",
+  "cwd": "/w/api",
+  "permission_mode": "auto",
+  "prompt_id": "prompt-0005",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Skill",
+  "tool_input": {
+    "skill": "memory-worklog",
+    "args": "--project api --session 3f6c2a1e"
+  },
+  "tool_response": {
+    "agentId": "ada1e170e9864e02b",
+    "background": true,
+    "commandName": "memory-worklog",
+    "status": "forked",
+    "success": true
+  },
+  "tool_use_id": "toolu_06"
+}

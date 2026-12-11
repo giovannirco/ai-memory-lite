@@ -100,15 +100,16 @@ class DistillWiringTest(unittest.TestCase):
 
     def test_session_end_after_distill_needs_new_events(self) -> None:
         self.play("s1")
-        self.assertTrue(distill.mark_done(self.paths, "s1", 10))
-        self.send(EventKind.SESSION_START, 4000, "s1", source="resume")
-        self.send(EventKind.SESSION_END, 4010, "s1", source="exit")
+        self.assertTrue(distill.mark_done(self.paths, "s1", 8))
+        for offset in (4000, 4100, 4200, 4300):
+            self.send(EventKind.SESSION_START, offset, "s1", source="resume")
+            self.send(EventKind.SESSION_END, offset + 10, "s1", source="exit")
         self.assertEqual(self.queued(), [])
         self.send(EventKind.SESSION_START, 5000, "s1", source="resume")
         self.turns("s1", 5000)
         self.send(EventKind.SESSION_END, 5180, "s1", source="exit")
         self.assertEqual(self.queued(), [(self.key, "s1")])
-        self.assertEqual(distill.events_seen(self.paths, "s1"), 10)
+        self.assertEqual(distill.events_seen(self.paths, "s1"), 8)
 
     def test_session_start_sweeps_idle_sessions(self) -> None:
         self.play("s1", end=False)
@@ -233,3 +234,24 @@ class DistillWiringTest(unittest.TestCase):
             hooks.handle_event(end, self.config)
         self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=2)), 0)
         self.assertEqual(self.queued(), [])
+
+    def test_a_session_that_only_hosted_a_distill_job_does_not_queue_itself(self) -> None:
+        adapter = get_adapter("claude-code")
+        common = {"session_id": "host1", "transcript_path": "/x", "cwd": str(self.repo)}
+        launch = {"tool_name": "Agent", "tool_response": {"agentId": "a1", "isAsync": True},
+                  "tool_input": {"subagent_type": "memory-distill", "prompt": "process the queue"}}
+        skill = {"tool_name": "Skill", "tool_response": {"commandName": "memory-worklog", "status": "forked"},
+                 "tool_input": {"skill": "memory-worklog"}}
+        bash = {"tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_response": "README.md"}
+        steps = [("session-start", {"source": "startup"}), ("user-prompt-submit", {"prompt": "what is in this repo?"}),
+                 ("post-tool-use", launch), ("post-tool-use", skill), ("post-tool-use", bash),
+                 ("post-tool-use", bash), ("stop", {"last_assistant_message": "It holds a README."}),
+                 ("user-prompt-submit", {"prompt": "<task-notification>\n<status>completed</status>"}),
+                 ("stop", {"last_assistant_message": "The distill job reported 1 proposal."}),
+                 ("session-end", {"reason": "exit"})]
+        for index, (name, fields) in enumerate(steps):
+            event = adapter.parse(name, dict(common, **fields), stamp(index * 30))
+            if event is not None:
+                hooks.handle_event(event, self.config)
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=2)), 0)

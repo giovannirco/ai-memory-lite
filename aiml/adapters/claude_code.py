@@ -31,7 +31,9 @@ LABEL_MAX_CHARS = 200
 _CLI_NAMES = frozenset(cli for _, cli in HOOK_EVENTS)
 _INJECT_LABELS = {"session-start": "SessionStart", "user-prompt-submit": "UserPromptSubmit"}
 _SOURCE_KEYS = {"session-start": "source", "pre-compact": "trigger", "session-end": "reason"}
-_HAND_BACK_PREFIXES = ("<agent-message ", "<agent-message>")
+_HAND_BACK_PREFIXES = ("<agent-message ", "<agent-message>", "<task-notification>")
+_AGENT_TOOLS = ("Agent", "Task")
+_SKILL_TOOL = "Skill"
 _HAND_BACK_TOOL = "SubagentHandback"
 SAFE_PATH_PATTERN = r"[A-Za-z0-9_./+@-]+"
 _SAFE_ABSOLUTE_PATTERN = r"/[A-Za-z0-9_./+@-]*"
@@ -87,6 +89,14 @@ def _subagent_id(value: Any) -> Optional[str]:
     if isinstance(value, str) and value.strip():
         return value[:LABEL_MAX_CHARS]
     return None
+
+
+def _launches_own_job(tool: str, tool_input: Any) -> bool:
+    if not isinstance(tool_input, dict):
+        return False
+    if tool in _AGENT_TOOLS:
+        return tool_input.get("subagent_type") in OWN_AGENT_TYPES
+    return tool == _SKILL_TOOL and tool_input.get("skill") in OWN_AGENT_TYPES
 
 
 def _check_install_path(path: Path) -> None:
@@ -423,6 +433,8 @@ class ClaudeCodeAdapter:
         if not isinstance(tool, str):
             return None
         tool_input = payload.get("tool_input")
+        if _launches_own_job(tool, tool_input):
+            return None
         file_path = _string_or_none(tool_input.get("file_path")) if isinstance(tool_input, dict) else None
         succeeded = event_name == "post-tool-use"
         text = _tool_text(payload.get("tool_response") if succeeded else payload.get("error"))

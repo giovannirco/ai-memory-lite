@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Type
 from aiml import agent_text, capture, health, pages, worklog
 from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
 from aiml.config import Config
-from aiml.event import SESSION_ID_PATTERN, Event, event_to_json, parse_ts, utc_now
+from aiml.event import SESSION_ID_PATTERN, Event, EventKind, event_to_json, parse_ts, utc_now
 from aiml.frontmatter import FrontmatterError
 from aiml.identity import find_repo_root, slugify_key
 from aiml.native_memory import find_native_memory_dir, read_native_entries
@@ -46,6 +46,7 @@ _COUNT_CHUNK_BYTES = 1024 * 1024
 _HEREDOC_DELIMITERS = ("AIML_PAGE", "AIML_TASK")
 _PENDING_PREFIX = "_pending/"
 _EVENT_DROPPED_KEYS = ("agent", "cwd", "session_id")
+_UNCOUNTED_KINDS = (EventKind.SESSION_START, EventKind.SESSION_END, EventKind.PRE_COMPACT)
 
 
 class DistillError(Exception):
@@ -115,7 +116,8 @@ def _lock_file(paths: MemoryPaths) -> Path:
 
 
 def _main_events(events: Sequence[Event]) -> List[Event]:
-    return [event for event in events if event.subagent_id is None and not event.stop_hook_active]
+    return [event for event in events if event.subagent_id is None and not event.stop_hook_active
+            and event.kind not in _UNCOUNTED_KINDS]
 
 
 def main_event_count(events: Sequence[Event]) -> int:

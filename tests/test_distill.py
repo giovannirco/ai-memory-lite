@@ -84,6 +84,14 @@ class ShouldEnqueueTest(DistillTestCase):
         self.assertFalse(distill.should_enqueue(make_events(7, 30) + replies, self.config))
         self.assertEqual(distill.main_event_count(make_events(7, 30) + replies), 7)
 
+    def test_start_end_and_compaction_events_do_not_count(self) -> None:
+        chatter = [Event(kind=kind, agent="claude-code", session_id="s1", cwd="/w/api", ts=stamp(offset), source="x")
+                   for kind, offset in ((EventKind.SESSION_START, 0), (EventKind.PRE_COMPACT, 100),
+                                        (EventKind.SESSION_END, 400))]
+        events = chatter[:1] + make_events(6, 30, start=10) + chatter[1:]
+        self.assertEqual(distill.main_event_count(events), 6)
+        self.assertFalse(distill.should_enqueue(events, self.config))
+
     def test_main_event_count(self) -> None:
         events = make_events(7, 30) + make_events(5, 30, subagent_id="a1", start=300)
         self.assertEqual(distill.main_event_count(events), 7)
@@ -606,7 +614,7 @@ class ContextTest(DistillTestCase):
                                               "task_text": "Status: in-progress [REDACTED:ticket]",
                                               "day": "2026-12-09"})
 
-    def test_short_session_keeps_every_event(self) -> None:
+    def test_short_session_keeps_every_counted_event(self) -> None:
         store_session(self.paths, KEY, [
             one_event(EventKind.SESSION_START, 0, source="startup"),
             one_event(EventKind.USER_PROMPT, 10, text="fix login"),
@@ -614,10 +622,9 @@ class ContextTest(DistillTestCase):
             one_event(EventKind.SESSION_END, 30, source="exit"),
         ])
         context = self.context()
-        self.assertEqual(context["events_total"], 4)
-        self.assertEqual([event["kind"] for event in context["events"]],
-                         ["session_start", "user_prompt", "assistant_text", "session_end"])
-        self.assertEqual(context["events"][0], {"kind": "session_start", "ts": stamp(0), "source": "startup"})
+        self.assertEqual(context["events_total"], 2)
+        self.assertEqual(context["events"], [{"kind": "user_prompt", "ts": stamp(10), "text": "fix login"},
+                                             {"kind": "assistant_text", "ts": stamp(20), "text": "done"}])
 
     def test_missing_raw_file_gives_empty_events(self) -> None:
         context = self.context()
