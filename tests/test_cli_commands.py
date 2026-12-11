@@ -14,6 +14,7 @@ from aiml import health
 from aiml.adapters.claude_code import ClaudeCodeAdapter
 from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN, wrap_untrusted
 from aiml.cli import main
+from aiml.config import ProjectSettings
 from aiml.gitrepo import CommitResult
 from aiml.handoff import build_manual_handoff, list_open, write_open
 from aiml.redact import Redactor
@@ -300,6 +301,15 @@ class HandoffCommandTests(CommandCase):
                                       tty=True)[0], 0)
         self.assertEqual(len(list_open(self.paths, "web")), 1)
         self.assertEqual(self.run_cli(["handoff", "list"])[0], 0)
+
+    def test_the_config_project_name_is_the_current_project(self) -> None:
+        settings = ProjectSettings(project="Payments", capture=None, ignore_paths=())
+        self.config = self.make_config(projects={self.repo: settings})
+        self.write_config_file()
+        self.assertEqual(self.run_cli(["handoff", "create", "--project", "payments"], "Same project.")[0], 0)
+        self.assertEqual(len(list_open(self.paths, "payments")), 1)
+        code, out, err = self.run_cli(["handoff", "create", "--project", "api"], "Folder name.")
+        self.assertEqual((code, out, err), (2, "", "aiml: handoff --file and other projects need a terminal\n"))
 
     def test_list_claim_cancel(self) -> None:
         handoff_id = self.create()
