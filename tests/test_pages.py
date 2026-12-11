@@ -711,7 +711,7 @@ class UnreadablePendingTests(unittest.TestCase):
         self.fx = MemoryFixture(self)
 
     def test_only_regular_md_files_that_cannot_be_read_as_proposals_are_counted(self) -> None:
-        self.assertEqual(pages.count_unreadable_pending(self.fx.paths, self.fx.key), 0)
+        self.assertEqual(self.counts(), (0, 0))
         pages.propose(self.fx.paths, self.fx.key, "notes/ok.md", "write", Page("notes/ok.md", {"title": "Ok"}, "b\n"),
                       "r", None, self.fx.redactor, NOW)
         folder = self.fx.project_dir() / "_pending"
@@ -726,7 +726,10 @@ class UnreadablePendingTests(unittest.TestCase):
         outside.write_text("x", encoding="utf-8")
         (folder / "linked.md").symlink_to(outside)
         self.assertEqual(len(pages.pending_entries(self.fx.paths, self.fx.key)), 1)
-        self.assertEqual(pages.count_unreadable_pending(self.fx.paths, self.fx.key), 4)
+        self.assertEqual(self.counts(), (1, 4))
+
+    def counts(self) -> Tuple[int, int]:
+        return pages.count_pending(self.fx.paths, self.fx.key, pages.pending_ids(self.fx.paths, self.fx.key))
 
 
 class BriefPagesTests(unittest.TestCase):
