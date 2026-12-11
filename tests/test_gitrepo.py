@@ -23,6 +23,7 @@ from aiml.gitrepo import (
     find_git_root,
     has_remote,
     init_repo,
+    read_blob,
 )
 from aiml.redact import Redactor
 from aiml.storage import TEMP_FILE_PREFIX, ConfinementError, MemoryPaths, ensure_memory_root, write_atomic
@@ -1247,6 +1248,37 @@ class CommittedBlobsTests(unittest.TestCase):
         (self.repo / ".git" / "HEAD").write_text("1" * 40 + "\n", encoding="utf-8")
         with self.assertRaises(GitError):
             committed_blobs(self.repo, "projects/a/", GIT_TIMEOUT_SECONDS)
+
+
+class ReadBlobTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = isolate_environment(self)
+        self.repo = make_git_repo(self.tmp / "repo")
+
+    def test_returns_the_exact_bytes_of_a_committed_blob(self) -> None:
+        data = b"---\npinned: true\n---\n\n\xc3\xa9 \xff\n"
+        target = self.repo / "projects" / "a" / "notes" / "x.md"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(data)
+        git(self.repo, "add", "projects")
+        git(self.repo, "commit", "-q", "-m", "test: seed")
+        object_id = committed_blobs(self.repo, "projects/a/notes/x.md", GIT_TIMEOUT_SECONDS)["projects/a/notes/x.md"][1]
+        target.write_bytes(b"changed\n")
+        self.assertEqual(read_blob(self.repo, object_id, GIT_TIMEOUT_SECONDS), data)
+
+    def test_failures_raise_git_error(self) -> None:
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "test: init")
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}").strip()
+        for repo, object_id, timeout in ((self.tmp, "a" * 40, GIT_TIMEOUT_SECONDS),
+                                         (self.repo, "--help", GIT_TIMEOUT_SECONDS),
+                                         (self.repo, "HEAD", GIT_TIMEOUT_SECONDS),
+                                         (self.repo, "1" * 40, GIT_TIMEOUT_SECONDS),
+                                         (self.repo, tree, GIT_TIMEOUT_SECONDS),
+                                         (self.repo, "a" * 40, 0.0)):
+            with self.subTest(repo=str(repo), object_id=object_id, timeout=timeout):
+                with self.assertRaises(GitError):
+                    read_blob(repo, object_id, timeout)
+
 
 if __name__ == "__main__":
     unittest.main()

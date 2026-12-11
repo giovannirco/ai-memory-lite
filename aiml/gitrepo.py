@@ -30,6 +30,7 @@ COMMIT_USER_EMAIL = "ai-memory-lite@localhost"
 
 _REMOTE_SECTION = re.compile(r'(?im)^[ \t]*\[[ \t]*remote[ \t]+"')
 _GITDIR_LINE = re.compile(r"(?m)^gitdir:[ \t]*(.+?)[ \t]*$")
+_OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CLEARED_ENV = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -284,6 +285,15 @@ def committed_blobs(repo: Path, prefix: str, timeout: float) -> Dict[str, Tuple[
             raise GitError("unexpected git ls-tree output")
         blobs[path] = (fields[0], fields[2])
     return blobs
+
+
+def read_blob(repo: Path, object_id: str, timeout: float) -> bytes:
+    root = repo.resolve()
+    if not os.path.lexists(root / ".git"):
+        raise GitError("not the top-level of a git repository: " + str(root))
+    if _OBJECT_ID.fullmatch(object_id) is None:
+        raise GitError("invalid object id: " + object_id)
+    return _run_git(root, ["cat-file", "blob", object_id], timeout).encode("utf-8", errors="surrogateescape")
 
 
 def dirty_paths(repo_root: Path, pathspecs: Sequence[Path]) -> List[Path]:
