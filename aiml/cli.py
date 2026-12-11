@@ -921,7 +921,7 @@ def _commit_worklog_files(config: Config, paths: MemoryPaths, files: Sequence[Pa
             if result.reason != "locked" or time.monotonic() >= deadline:
                 break
             time.sleep(LOCK_RETRY_INTERVAL_SECONDS)
-    except (gitrepo.GitError, OSError) as error:
+    except (gitrepo.GitError, OSError, ValueError) as error:
         _report_worklog_commit(paths, f"not committed (git error): {names}", str(error))
         return
     if not (result.committed or result.reason == "nothing"):

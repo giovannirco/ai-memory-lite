@@ -12,6 +12,7 @@ from aiml import cli, gitrepo, worklog
 from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
 from aiml.event import EventKind
 from aiml.gitrepo import CommitResult, GitError
+from aiml.storage import ConfinementError
 from tests import support
 from tests.worklog_fixtures import (add_events, git_out, make_event, make_paths, make_repo_with_commit,
                                     make_worklog_config)
@@ -204,6 +205,24 @@ class WorklogCommandTests(unittest.TestCase):
         relative = self.task_files()[0].relative_to(self.repo).as_posix()
         self.assertEqual((code, err), (0, f"aiml: not committed (git error): {relative}\n"))
         self.assertIn("boom", self.errors())
+        self.assertIn("cli:worklog", self.errors())
+
+    def test_a_confined_lock_path_is_reported_after_the_write(self) -> None:
+        with mock.patch("aiml.cli.worklog.worklog_commit_lock", side_effect=ConfinementError("outside")):
+            code, out, err = self.write()
+        files = self.task_files()
+        self.assertEqual([p.name for p in files], ["fix-login.md"])
+        relative = files[0].relative_to(self.repo).as_posix()
+        self.assertEqual((code, out.strip()), (0, relative[len("log/"):]))
+        self.assertEqual(err, f"aiml: not committed (git error): {relative}\n")
+        self.assertIn("outside", self.errors())
+
+    def test_an_os_error_from_commit_is_reported_and_logged(self) -> None:
+        with mock.patch("aiml.cli.gitrepo.commit_paths", side_effect=OSError("disk gone")):
+            code, _, err = self.write()
+        relative = self.task_files()[0].relative_to(self.repo).as_posix()
+        self.assertEqual((code, err), (0, f"aiml: not committed (git error): {relative}\n"))
+        self.assertIn("disk gone", self.errors())
         self.assertIn("cli:worklog", self.errors())
 
     def test_a_secret_scan_skip_is_reported(self) -> None:
