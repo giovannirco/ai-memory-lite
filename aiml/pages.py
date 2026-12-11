@@ -6,7 +6,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from aiml.event import SESSION_ID_PATTERN
 from aiml.frontmatter import FrontmatterError, parse_frontmatter, render_frontmatter
@@ -276,6 +276,99 @@ def _listed_page(project: Path, folder: str, name: str) -> Optional[Page]:
         return _parse_file(f"{folder}/{name}", target)
     except (PageError, OSError):
         return None
+
+
+def _resolved_set(dirty: Sequence[Path]) -> Set[Path]:
+    return {Path(entry).resolve() for entry in dirty}
+
+
+def _is_dirty(target: Path, dirty: Set[Path]) -> bool:
+    return target.resolve() in dirty
+
+
+def brief_pages(paths: MemoryPaths, project_key: str, now: datetime, dirty: Sequence[Path] = ()) -> List[Page]:
+    project = paths.project_dir(project_key)
+    dirty_set = _resolved_set(dirty)
+    kept = [page for page in list_pages(paths, project_key, include_sessions=False)
+            if not is_expired(page, now) and not _is_dirty(project / page.path, dirty_set)]
+    pinned = [page for page in kept if page.pinned()]
+    rules = [page for page in kept if not page.pinned() and _top_folder(page.path) == "_rules"]
+    slots = [page for page in kept if not page.pinned() and _top_folder(page.path) == "_slots"]
+    return (pinned + rules + slots)[:BRIEF_MAX_PAGES]
+
+
+def _recent_candidates(project: Path) -> List[Tuple[int, str, Path]]:
+    found: List[Tuple[int, str, Path]] = []
+    for folder in KIND_BY_FOLDER:
+        directory = project / folder
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        try:
+            names = sorted(entry.name for entry in directory.iterdir())
+        except OSError:
+            continue
+        for name in names:
+            if _FILE_NAME_PATTERN.fullmatch(name) is None:
+                continue
+            try:
+                target = _guarded_file(project, folder, name)
+                if not target.is_file():
+                    continue
+                found.append((target.stat().st_mtime_ns, f"{folder}/{name}", target))
+            except (PageError, OSError):
+                continue
+    return sorted(found, key=lambda item: (-item[0], item[1]))
+
+
+def recent_pages(paths: MemoryPaths, project_key: str, limit: int = 10, dirty: Sequence[Path] = (),
+                 now: Optional[datetime] = None) -> List[Page]:
+    dirty_set = _resolved_set(dirty)
+    kept: List[Page] = []
+    for _mtime, path, target in _recent_candidates(paths.project_dir(project_key)):
+        if len(kept) >= limit:
+            break
+        if _is_dirty(target, dirty_set):
+            continue
+        try:
+            page = _parse_file(path, target)
+        except (PageError, OSError):
+            continue
+        if now is not None and is_expired(page, now):
+            continue
+        kept.append(page)
+    return kept
+
+
+def recent_titles(paths: MemoryPaths, project_key: str, limit: int = 10, dirty: Sequence[Path] = (),
+                  now: Optional[datetime] = None) -> List[str]:
+    return [page.title() for page in recent_pages(paths, project_key, limit, dirty, now)]
+
+
+def _unapproved_entry(project: Path, parts: Tuple[str, ...]) -> bool:
+    if len(parts) == 1:
+        return parts[0] in PROTECTED_FOLDERS
+    if len(parts) != 2:
+        return False
+    folder, name = parts
+    if folder in PROTECTED_FOLDERS:
+        return name.endswith(".md")
+    if folder not in KIND_BY_FOLDER or folder == "sessions":
+        return False
+    page = _listed_page(project, folder, name)
+    return page is not None and page.pinned()
+
+
+def count_unapproved(paths: MemoryPaths, project_key: str, dirty: Sequence[Path]) -> int:
+    project = paths.project_dir(project_key)
+    resolved_project = project.resolve()
+    entries: Set[Tuple[str, ...]] = set()
+    for entry in dirty:
+        try:
+            relative = Path(entry).relative_to(resolved_project)
+        except ValueError:
+            continue
+        entries.add(relative.parts)
+    return sum(1 for parts in entries if _unapproved_entry(project, parts))
 
 
 def write_page(paths: MemoryPaths, project_key: str, page: Page, redactor: Redactor, now: str) -> WriteOutcome:

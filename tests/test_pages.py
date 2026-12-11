@@ -570,3 +570,138 @@ class PendingRulingTests(unittest.TestCase):
         pages.approve(self.fx.paths, self.fx.key, ["_rules--crlf"], NOW)
         self.assertEqual((self.fx.project_dir() / "_rules" / "crlf.md").read_bytes(),
                          b"---\ntitle: Crlf\n---\n\none\ntwo\nthree\n")
+
+
+def page_text(title: str, extra: str = "") -> str:
+    return "---\ntitle: " + title + "\n" + extra + "---\n\n" + title + " body.\n"
+
+
+class BriefPagesTests(unittest.TestCase):
+    now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self)
+
+    def _brief(self, dirty: list) -> list:
+        return [page.path for page in pages.brief_pages(self.fx.paths, self.fx.key, self.now, dirty)]
+
+    def test_groups_order_and_expiry(self) -> None:
+        self.fx.put("_slots/current.md", page_text("Current"))
+        self.fx.put("_rules/b.md", page_text("B"))
+        self.fx.put("_rules/a.md", page_text("A"))
+        self.fx.put("decisions/pinned.md", page_text("Pinned", "pinned: true\n"))
+        self.fx.put("_rules/pinned-rule.md", page_text("Pinned rule", "pinned: true\n"))
+        self.fx.put("notes/plain.md", page_text("Plain"))
+        self.fx.put("_rules/expired.md", page_text("Expired", "expires_at: 2026-12-09\n"))
+        self.fx.put("decisions/expired-pin.md", page_text("Old pin", "pinned: true\nexpires_at: 2026-12-09\n"))
+        self.fx.put("sessions/2026-12-10-abc12345.md", page_text("Session", "pinned: true\n"))
+        self.fx.put("_rules/broken.md", MALFORMED)
+        self.assertEqual(
+            self._brief([]),
+            ["_rules/pinned-rule.md", "decisions/pinned.md", "_rules/a.md", "_rules/b.md", "_slots/current.md"],
+        )
+
+    def test_capped_at_brief_max_pages(self) -> None:
+        for number in range(30):
+            self.fx.put("_rules/r%02d.md" % number, page_text("R%02d" % number))
+        result = self._brief([])
+        self.assertEqual(len(result), 24)
+        self.assertEqual((result[0], result[-1]), ("_rules/r00.md", "_rules/r23.md"))
+
+    def test_dirty_files_are_left_out(self) -> None:
+        rule_a = self.fx.put("_rules/a.md", page_text("A"))
+        rule_b = self.fx.put("_rules/b.md", page_text("B"))
+        slot = self.fx.put("_slots/current.md", page_text("Current"))
+        self.assertEqual(self._brief([rule_a]), ["_rules/b.md", "_slots/current.md"])
+        self.assertEqual(self._brief([rule_a, rule_b, slot]), [])
+        unrelated = [self.fx.project_dir() / "_rules" / "other.md", self.fx.project_dir() / "notes" / "a.md"]
+        self.assertEqual(self._brief(unrelated), ["_rules/a.md", "_rules/b.md", "_slots/current.md"])
+
+    def test_count_unapproved(self) -> None:
+        rule = self.fx.put("_rules/a.md", page_text("A"))
+        pinned = self.fx.put("decisions/core.md", page_text("Core", "pinned: true\n"))
+        note = self.fx.put("notes/n.md", page_text("N"))
+        broken = self.fx.put("_slots/broken.md", MALFORMED)
+        session = self.fx.put("sessions/2026-12-10-abc12345.md", page_text("S", "pinned: true\n"))
+        gone = self.fx.project_dir() / "_slots" / "gone.md"
+        stray = self.fx.project_dir() / "_rules" / "notes.txt"
+        count = pages.count_unapproved
+        self.assertEqual(count(self.fx.paths, self.fx.key, []), 0)
+        self.assertEqual(count(self.fx.paths, self.fx.key, [note, session, stray]), 0)
+        self.assertEqual(count(self.fx.paths, self.fx.key, [rule, pinned, note]), 2)
+        self.assertEqual(count(self.fx.paths, self.fx.key, [broken]), 1)
+        self.assertEqual(count(self.fx.paths, self.fx.key, [gone]), 1)
+        self.assertEqual(count(self.fx.paths, self.fx.key, [rule, rule, pinned, broken, gone]), 4)
+
+class RecentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self)
+        self.files = {}
+        stamps = (("notes/old.md", "Old", "", 1000), ("decisions/new.md", "New", "", 3000),
+                  ("sessions/2026-12-10-abc12345.md", "Mid", "", 2000),
+                  ("notes/expired.md", "Expired", "expires_at: 2026-12-09\n", 4000))
+        for rel, title, extra, stamp in stamps:
+            self.files[rel] = self.fx.put(rel, page_text(title, extra))
+            os.utime(self.files[rel], (stamp, stamp))
+
+    def test_newest_first_with_limit(self) -> None:
+        self.assertEqual(pages.recent_titles(self.fx.paths, self.fx.key), ["Expired", "New", "Mid", "Old"])
+        self.assertEqual(pages.recent_titles(self.fx.paths, self.fx.key, limit=2), ["Expired", "New"])
+        self.assertEqual(
+            [page.path for page in pages.recent_pages(self.fx.paths, self.fx.key, limit=2)],
+            ["notes/expired.md", "decisions/new.md"],
+        )
+
+    def test_dirty_and_expired_are_left_out(self) -> None:
+        now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            pages.recent_titles(self.fx.paths, self.fx.key, 10, [self.files["decisions/new.md"]], now),
+            ["Mid", "Old"],
+        )
+
+
+class BriefRulingTests(unittest.TestCase):
+    now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+    def test_symlinked_rules_folder_is_not_injected_and_is_counted(self) -> None:
+        fx = MemoryFixture(self, with_git=True)
+        fx.put("notes/x.md", page_text("X"))
+        fx.commit("notes/x.md")
+        os.symlink("notes", fx.project_dir() / "_rules")
+        dirty = fx.dirty()
+        self.assertEqual(dirty, [fx.project_dir() / "_rules"])
+        self.assertEqual(pages.brief_pages(fx.paths, fx.key, self.now, dirty), [])
+        recent = [page.path for page in pages.recent_pages(fx.paths, fx.key, 10, dirty, self.now)]
+        self.assertEqual(recent, ["notes/x.md"])
+        self.assertEqual(pages.count_unapproved(fx.paths, fx.key, dirty), 1)
+
+    def test_protected_folder_replaced_by_a_file_or_an_outside_link_is_counted_and_not_injected(self) -> None:
+        fx = MemoryFixture(self)
+        fx.put("_slots", "not a folder\n")
+        self.assertEqual(pages.count_unapproved(fx.paths, fx.key, [fx.project_dir() / "_slots"]), 1)
+        outside = fx.home / "outside"
+        outside.mkdir()
+        (outside / "evil.md").write_text(page_text("Evil", "pinned: true\n"), encoding="utf-8")
+        os.symlink(outside, fx.project_dir() / "_rules")
+        self.assertEqual(pages.brief_pages(fx.paths, fx.key, self.now, []), [])
+        self.assertEqual(pages.recent_pages(fx.paths, fx.key), [])
+        self.assertEqual(pages.count_unapproved(fx.paths, fx.key, [fx.project_dir() / "_rules"]), 1)
+
+    def test_unreadable_page_is_skipped_by_every_reader(self) -> None:
+        fx = MemoryFixture(self)
+        fx.put("notes/a.md", page_text("A"))
+        os.utime(fx.project_dir() / "notes" / "a.md", (1000, 1000))
+        locked = fx.put("_rules/x.md", page_text("X"))
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o600)
+        self.assertEqual(pages.brief_pages(fx.paths, fx.key, self.now, []), [])
+        self.assertEqual(pages.recent_titles(fx.paths, fx.key), ["A"])
+        self.assertEqual(pages.count_unapproved(fx.paths, fx.key, [locked]), 1)
+
+    def test_symlinked_page_file_is_skipped_by_recent_pages(self) -> None:
+        fx = MemoryFixture(self)
+        outside = fx.home / "outside.md"
+        outside.write_text(page_text("Outside"), encoding="utf-8")
+        fx.put("notes/a.md", page_text("A"))
+        os.symlink(outside, fx.project_dir() / "notes" / "b.md")
+        self.assertEqual(pages.recent_titles(fx.paths, fx.key), ["A"])
