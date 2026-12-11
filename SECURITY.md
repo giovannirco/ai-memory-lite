@@ -46,11 +46,11 @@ turns queued sessions into proposals through `page propose` and fills in missing
 | The memory repository's `HEAD` tree, through `git ls-tree` and `git cat-file` | Session start and after a compaction, `recent`, `page write` and `page delete`, `pending approve` before it asks, and after each commit made by the `page` and `pending` commands | Which pages are committed and with which content, whether a target about to be approved differs from its committed copy, and whether a commit recorded the bytes written (section 4). |
 | Raw event files `local/raw/<key>/*.jsonl` | `aiml search` (besides the hook reads above) | Full-text search over captured events. Search reads files newest first (by modification time, then name) until 16 MiB have been read; the file that crosses that budget is still read whole. A raw file or folder that is a symbolic link is skipped. |
 | Claude Code's built-in memory: `*.md` files under `~/.claude/projects/<encoded repository path>/memory/`, or under `native_memory_dir` from the config | `aiml search`, only when the project searched is the project of the current folder, and `aiml distill context`, for a queued session bound to its project's repository folder (above) | Search. Only regular files of at most 262,144 bytes are read; the memory folder itself and anything below it that is a symbolic link are skipped, but folders above it (`~/.claude`, or the parents of `native_memory_dir`) are followed. A file matches through its text and its path relative to that folder, not through its absolute path. Nothing there is ever written. |
-| `~/.claude/settings.json`, `~/.claude/ai-memory-lite/install.json` (manifest), `~/.claude/ai-memory-lite/settings.backup.json` and any file the installer would overwrite or delete | `install` and `uninstall`; `aiml status` reads `settings.json` and the manifest only | To plan the change and to check that nothing changed between planning and applying. `aiml status` warns when the manifest says the tool is installed but `settings.json` cannot be parsed or lacks one of the tool's hook commands. |
+| `~/.claude/settings.json`, `~/.claude/ai-memory-lite/install.json` (manifest), `~/.claude/ai-memory-lite/settings.backup.json` and any file the installer would overwrite or delete | `install` and `uninstall`; `aiml status` reads `settings.json` and the manifest only; the session-start brief reads the manifest only | To plan the change and to check that nothing changed between planning and applying. `aiml status` warns when the manifest says the tool is installed but `settings.json` cannot be parsed or lacks one of the tool's hook commands. `aiml status` and the brief compare the manifest's hashes with the templates (next rows) to report an outdated install. |
 | The names and modification times of `~/.claude/projects/<folder>/*.jsonl`, only for folders whose name matches a capture root | Session start (for the coverage health line) and `aiml status` | To count recent Claude Code sessions in captured folders that left no captured events. The contents of these transcript files are never opened. |
 | Managed policy files: `/Library/Application Support/ClaudeCode/managed-settings.json`, `/etc/claude-code/managed-settings.json` and `*.json` in a `managed-settings.d` folder next to each | `aiml status` only | To report whether a policy blocks hooks, skills or agents (and, in `--json` output, permission rules). |
 | `~/.claude/settings.local.json` | `aiml status` only | To warn about hook commands of a memory system in that file, which `install` does not manage. |
-| Templates in its own checkout: `skills/claude-code/*/SKILL.md.tmpl` and `agents/claude-code/*.md.tmpl` | `install` only | Skills and subagent definitions to install. The checkout ships five skill templates (`memory-search`, `memory-save`, `memory-handoff`, `memory-worklog`, `memory-distill`) and two subagent templates (`memory-worklog`, `memory-distill`). |
+| Templates in its own checkout: `skills/claude-code/*/SKILL.md.tmpl` and `agents/claude-code/*.md.tmpl` | `install`; also `aiml status` and the session-start brief when the manifest exists, to tell whether the installed copies are outdated | Skills and subagent definitions to install. The checkout ships five skill templates (`memory-search`, `memory-save`, `memory-handoff`, `memory-worklog`, `memory-distill`) and two subagent templates (`memory-worklog`, `memory-distill`). |
 | A handoff text file named with `--file` (only at a terminal), or standard input | `aiml handoff create` only | The text of a manual handoff, at most 65,536 bytes of UTF-8; at most one byte more is read. |
 | A page text file named with `--file` (only at a terminal), or standard input | `aiml page write` and `aiml page propose` only | The text of a page, at most 65,536 bytes of UTF-8; at most one byte more is read. |
 
@@ -491,12 +491,14 @@ reminder.
   (`tests/test_cli_commands.py::HandoffCommandTests::test_list_and_claim_redact_secrets_joined_by_cleaning`,
   `tests/test_cli_pages.py::RecentRepositoryTests::test_recent_redacts_secrets_joined_by_cleaning`).
   The redactor itself turns a run of hidden or control characters (zero-width characters, variation
-  selectors, C0 and C1 controls, terminal escape sequences, private-use and other invisible code points)
-  between `Bearer` and a token of 16 or more token characters into a space before it strips them, so
+  selectors, C0 and C1 controls other than tab, newline and carriage return, terminal escape sequences,
+  private-use and other invisible code points) between `Bearer` and the next token character into a
+  space before it strips them, also when the token is split again further on, so
   `Bearer` joined to its token that way is redacted in raw capture and in every path to the agent, while
   prose such as "the bearer of bad news" and identifiers such as `BearerTokenAuthenticationHandler` are
   left alone
   (`tests/test_redact.py::BearerJoinerTests::test_bearer_joined_to_its_token_by_a_hidden_character_is_redacted`,
+  `tests/test_redact.py::BearerJoinerTests::test_a_joined_bearer_token_also_split_inside_is_redacted`,
   `tests/test_redact.py::BearerJoinerTests::test_prose_and_identifiers_with_bearer_are_untouched`,
   `tests/test_agent_text.py::ForAgentTest::test_bearer_joined_to_its_token_by_a_hidden_character_is_redacted`).
 
@@ -637,7 +639,7 @@ paths chosen at install time, it adds one hook group per event:
               "Bash(<python> <tool_dir>/aiml.py hook*)"]
   },
   "autoMode": {
-    "allow": ["$defaults", "ai-memory-lite background maintenance: when an ai-memory-lite hook or session brief asks for it, launching the memory-distill or memory-worklog subagent in the background, ... only run the ai-memory-lite tool (aiml.py) on the user's own memory store and work log."]
+    "allow": ["$defaults", "ai-memory-lite background maintenance: when an ai-memory-lite hook or session brief asks for it, launching the memory-distill or memory-worklog subagent in the background, directly or through the memory-distill or memory-worklog skill, is expected routine maintenance the user set up. These jobs only run the ai-memory-lite tool (aiml.py) on the user's own memory store and work log."]
   }
 }
 ```
