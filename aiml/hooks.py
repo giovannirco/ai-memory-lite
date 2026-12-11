@@ -6,9 +6,9 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from aiml import capture, gitrepo, health, pages
+from aiml import capture, gitrepo, health, pages, worklog
 from aiml.brief import INJECTION_HARD_CAP, BriefInputs, brief_includes_handoff, compose_brief
 from aiml.config import Config
 from aiml.event import Event, EventKind, parse_ts
@@ -19,8 +19,8 @@ from aiml.pages import PageError
 from aiml.recap import compose_recap
 from aiml.redact import Redactor
 from aiml.session_page import render_session_page, session_page_path
-from aiml.storage import (ConfinementError, MemoryPaths, confine, ensure_dir, ensure_memory_root, read_json,
-                          update_json, write_atomic)
+from aiml.storage import (ConfinementError, MemoryPaths, confine, ensure_dir, ensure_memory_root, modify_json,
+                          read_json, update_json, write_atomic)
 
 RECAP_MAX_CHARS = 8000
 COMMIT_STOP_MARGIN_SECONDS = 0.7
@@ -30,6 +30,7 @@ PAGES_GIT_TIMEOUT_SECONDS = 0.8
 RECENT_TITLES_SHOWN = 10
 HANDOFF_ATTEMPTS = 3
 PAGES_MIN_SECONDS = 0.6
+WORKLOG_COMMIT_MISSES_KEY = "worklog_commit_misses"
 
 Committed = Dict[str, Tuple[str, str]]
 
@@ -410,7 +411,7 @@ def _brief_instructions(paths: MemoryPaths, state: Dict[str, Any]) -> Tuple[str,
 
 def _after_turn(event: Event, state: Dict[str, Any], events: List[Event], config: Config,
                 paths: MemoryPaths) -> Optional[str]:
-    return None
+    return _worklog_stop_reason(event, state, events, config, paths)
 
 
 def _after_session_end(event: Event, state: Dict[str, Any], events: List[Event], config: Config,
@@ -419,4 +420,134 @@ def _after_session_end(event: Event, state: Dict[str, Any], events: List[Event],
 
 
 def _finish_extra(event: Event, state: Dict[str, Any], config: Config, paths: MemoryPaths, deadline: float) -> None:
-    return None
+    if config.worklog_root is None:
+        return
+    turn_ended = event.kind is EventKind.ASSISTANT_TEXT and event.subagent_id is None and not event.stop_hook_active
+    refresh_due = turn_ended or event.kind is EventKind.SESSION_END
+    if refresh_due and deadline - time.monotonic() >= COMMIT_MIN_SECONDS:
+        _refresh_worklog_day(event, config, paths)
+    _commit_worklog(event, config, paths, deadline)
+
+
+def _refresh_worklog_day(event: Event, config: Config, paths: MemoryPaths) -> None:
+    if config.worklog_root is None:
+        return
+    try:
+        worklog.write_day_file(paths, config, worklog.local_day(event.ts, config.timezone))
+    except Exception as error:
+        health.log_error(paths, "worklog", error)
+
+
+def _worklog_stop_reason(event: Event, state: Dict[str, Any], events: Sequence[Event], config: Config,
+                         paths: MemoryPaths) -> Optional[str]:
+    if config.worklog_root is None:
+        return None
+    try:
+        state_file = paths.session_state_file(event.session_id)
+        fresh = read_json(state_file, {})
+        reason = worklog.stop_check(fresh, events, config, parse_ts(event.ts), state["project_key"],
+                                    event.session_id)
+        if reason is not None:
+            update_json(state_file, {"last_stop_block_ts": event.ts})
+        return reason
+    except Exception as error:
+        health.log_error(paths, "worklog", error)
+        return None
+
+
+def _commit_worklog(event: Event, config: Config, paths: MemoryPaths, deadline: float) -> None:
+    root = config.worklog_root
+    if root is None:
+        return
+    try:
+        if event.kind not in (EventKind.SESSION_START, EventKind.ASSISTANT_TEXT, EventKind.SESSION_END):
+            return
+        state_file = paths.session_state_file(event.session_id)
+        if event.kind is EventKind.ASSISTANT_TEXT and not _worklog_commit_due(event, read_json(state_file, {}),
+                                                                              config):
+            return
+        repo = gitrepo.find_git_root(root)
+        if repo is None:
+            return
+        lock_file = worklog.worklog_commit_lock(paths, config)
+        today = worklog.local_day(event.ts, config.timezone)
+        for day in (today - timedelta(days=1), today):
+            folder = worklog.day_dir(root, day)
+            if folder.is_dir() and not _commit_worklog_folder(repo, folder, day.isoformat(), lock_file, config,
+                                                              paths, deadline):
+                return
+        if event.kind is not EventKind.SESSION_START:
+            update_json(state_file, {"worklog_last_commit_ts": event.ts})
+    except Exception as error:
+        health.log_error(paths, "worklog", error)
+
+
+def _worklog_commit_due(event: Event, state: Dict[str, Any], config: Config) -> bool:
+    try:
+        last = parse_ts(state.get("worklog_last_commit_ts"))
+    except ValueError:
+        return True
+    return parse_ts(event.ts) - last >= timedelta(minutes=config.commit_interval_minutes)
+
+
+def _commit_worklog_folder(repo: Path, folder: Path, day: str, lock_file: Path, config: Config, paths: MemoryPaths,
+                           deadline: float) -> bool:
+    remaining = deadline - time.monotonic()
+    if remaining - COMMIT_STOP_MARGIN_SECONDS < COMMIT_MIN_SECONDS:
+        _count_worklog_miss(paths)
+        return False
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    try:
+        result = gitrepo.commit_paths(repo_root=repo, pathspecs=[folder], message="worklog: " + day,
+                                      lock_file=lock_file, redactor=redactor, sign=config.git_sign_commits,
+                                      timeout=remaining - COMMIT_STOP_MARGIN_SECONDS)
+    except gitrepo.GitError as error:
+        health.log_error(paths, "worklog", error)
+        return False
+    if result.skipped_files:
+        health.log_error(paths, "worklog", RuntimeError("left out of the commit by the pre-commit checks: "
+                                                        + ", ".join(result.skipped_files)))
+    if result.unstaged_files:
+        health.log_error(paths, "worklog", RuntimeError("recovered after a git write left running: "
+                                                        + ", ".join(result.unstaged_files)))
+    if result.reason == "timeout":
+        _count_worklog_miss(paths)
+        return False
+    if result.reason not in ("committed", "partial", "nothing"):
+        return False
+    _reset_worklog_misses(paths)
+    return result.reason != "partial"
+
+
+def _count_worklog_miss(paths: MemoryPaths) -> None:
+    if _record_worklog_miss(paths) == COMMIT_MISSES_REPORTED_AT:
+        health.log_error(paths, "worklog", RuntimeError("the work log commit has not run %d times in a row"
+                                                        % COMMIT_MISSES_REPORTED_AT))
+
+
+def _record_worklog_miss(paths: MemoryPaths) -> int:
+    try:
+        ensure_dir(paths.state_dir())
+        return _worklog_miss_count(modify_json(paths.health_file(), _add_worklog_miss))
+    except (OSError, ValueError):
+        return 0
+
+
+def _reset_worklog_misses(paths: MemoryPaths) -> None:
+    try:
+        ensure_dir(paths.state_dir())
+        update_json(paths.health_file(), {WORKLOG_COMMIT_MISSES_KEY: 0})
+    except (OSError, ValueError):
+        return
+
+
+def _worklog_miss_count(data: Dict[str, Any]) -> int:
+    value = data.get(WORKLOG_COMMIT_MISSES_KEY, 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _add_worklog_miss(data: Dict[str, Any]) -> Dict[str, Any]:
+    data[WORKLOG_COMMIT_MISSES_KEY] = _worklog_miss_count(data) + 1
+    return data
