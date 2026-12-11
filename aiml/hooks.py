@@ -265,11 +265,11 @@ def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], st
     unapproved = _unapproved_lines(paths, key, committed) if _page_time(deadline, skipped, "unapproved") else ()
     pinned = _pinned_pages(paths, key, now, committed) if _page_time(deadline, skipped, "pinned") else ()
     titles = _recent_titles(paths, key, now, committed) if _page_time(deadline, skipped, "titles") else ()
+    pending_count, unreadable = _pending_counts(paths, key, deadline, skipped)
     _log_skipped(paths, skipped)
-    pending_count = _pending_count(paths, key)
     lines = tuple(health.health_lines(paths, config, _has_remote(config.memory_root),
                                       _has_remote(config.worklog_root)))
-    lines += unapproved + _unreadable_pending_lines(paths, key)
+    lines += unapproved + unreadable
     inputs = BriefInputs(lines, None, pinned, titles, _distill_queue_len(paths), pending_count,
                          _brief_instructions(paths, state))
     first = _with_handoff(inputs, candidates[0], config) if candidates else ""
@@ -383,21 +383,22 @@ def _recent_titles(paths: MemoryPaths, project_key: str, now: datetime,
         return ()
 
 
-def _pending_count(paths: MemoryPaths, project_key: str) -> int:
+def _pending_counts(paths: MemoryPaths, project_key: str, deadline: Optional[float],
+                    skipped: List[str]) -> Tuple[int, Tuple[str, ...]]:
     try:
-        return len(pages.pending_entries(paths, project_key))
+        proposal_ids = pages.pending_ids(paths, project_key)
     except (OSError, ValueError, PageError) as error:
         health.log_error(paths, "hooks.pages", error)
-        return 0
-
-
-def _unreadable_pending_lines(paths: MemoryPaths, project_key: str) -> Tuple[str, ...]:
+        return 0, ()
+    if not _page_time(deadline, skipped, "pending"):
+        return len(proposal_ids), ()
     try:
-        line = health.unreadable_pending_line(pages.count_unreadable_pending(paths, project_key))
+        readable, unreadable = pages.count_pending(paths, project_key, proposal_ids)
     except (OSError, ValueError, PageError) as error:
         health.log_error(paths, "hooks.pages", error)
-        return ()
-    return (line,) if line is not None else ()
+        return 0, ()
+    line = health.unreadable_pending_line(unreadable)
+    return readable, (line,) if line is not None else ()
 
 
 def _distill_queue_len(paths: MemoryPaths) -> int:

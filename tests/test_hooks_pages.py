@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from typing import Iterator, List
 from unittest import mock
 
 from aiml import gitrepo, health, hooks, pages
@@ -192,6 +194,51 @@ class BriefPagesFailureTests(unittest.TestCase):
         self.assertEqual(pages.list_pending(self.fx.paths, self.fx.key), [])
         text = start(self.fx, "startup")
         self.assertIn(self.pending_line(1), text)
+
+    def _add_unreadable_proposal(self) -> None:
+        (self.fx.project_dir() / "_pending" / "notes--broken.md").write_text("---\ntitle: Broken\n---\n\nBody\n",
+                                                                             encoding="utf-8")
+
+    def test_the_brief_lists_the_pending_folder_once(self) -> None:
+        self._add_unreadable_proposal()
+        listed: List[Path] = []
+        real_iterdir = Path.iterdir
+
+        def counting_iterdir(path: Path) -> Iterator[Path]:
+            listed.append(path)
+            return real_iterdir(path)
+
+        with mock.patch.object(Path, "iterdir", autospec=True, side_effect=counting_iterdir):
+            text = start(self.fx, "startup")
+        self.assertEqual([path.name for path in listed].count("_pending"), 1)
+        self.assertIn(self.pending_line(1), text)
+        self.assertIn(health.unreadable_pending_line(1), text)
+
+    def test_readable_and_unreadable_proposals_give_the_same_lines_as_before(self) -> None:
+        self._add_unreadable_proposal()
+        text = start(self.fx, "startup")
+        self.assertIn(self.pending_line(1), text)
+        self.assertIn(health.unreadable_pending_line(1), text)
+        self.assertLess(text.index(health.unreadable_pending_line(1)), text.index(UNTRUSTED_OPEN))
+        self.assertNotIn("page reads skipped", self.errors())
+
+    def test_little_time_left_keeps_the_pending_count_and_opens_no_pending_file(self) -> None:
+        self._add_unreadable_proposal()
+        opened: List[Path] = []
+        real_read_bytes = Path.read_bytes
+
+        def recording_read_bytes(path: Path) -> bytes:
+            opened.append(path)
+            return real_read_bytes(path)
+
+        with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=recording_read_bytes):
+            text = self._start_with_budget(0.0)
+        self.assertEqual([path for path in opened if path.parent.name == "_pending"], [])
+        self.assertIn(self.pending_line(2), text)
+        self.assertNotIn(health.unreadable_pending_line(1), text)
+        skipped = [line for line in self.errors().splitlines() if "page reads skipped" in line]
+        self.assertEqual(len(skipped), 1)
+        self.assertIn("pending", skipped[0].split("page reads skipped near the hook deadline: ")[1].split(", "))
 
 
 class LinkedProjectFolderTests(unittest.TestCase):

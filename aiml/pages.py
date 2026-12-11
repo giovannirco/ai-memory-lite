@@ -714,7 +714,7 @@ class PendingEntry:
     reason: str
 
 
-def _pending_ids(paths: MemoryPaths, project_key: str) -> List[str]:
+def pending_ids(paths: MemoryPaths, project_key: str) -> List[str]:
     project = _readable_project(paths, project_key)
     if project is None:
         return []
@@ -730,7 +730,7 @@ def _pending_ids(paths: MemoryPaths, project_key: str) -> List[str]:
 
 def list_pending(paths: MemoryPaths, project_key: str) -> List[Proposal]:
     found: List[Proposal] = []
-    for proposal_id in _pending_ids(paths, project_key):
+    for proposal_id in pending_ids(paths, project_key):
         try:
             found.append(_load_proposal(paths, project_key, proposal_id))
         except (PageError, OSError):
@@ -740,7 +740,7 @@ def list_pending(paths: MemoryPaths, project_key: str) -> List[Proposal]:
 
 def pending_entries(paths: MemoryPaths, project_key: str) -> List[PendingEntry]:
     found: List[PendingEntry] = []
-    for proposal_id in _pending_ids(paths, project_key):
+    for proposal_id in pending_ids(paths, project_key):
         try:
             pending = _read_pending(paths, project_key, proposal_id)
         except (PageError, OSError):
@@ -755,7 +755,7 @@ def count_unreadable_pending(paths: MemoryPaths, project_key: str) -> int:
         return 0
     directory = project / PENDING_FOLDER
     count = 0
-    for proposal_id in _pending_ids(paths, project_key):
+    for proposal_id in pending_ids(paths, project_key):
         try:
             if not stat.S_ISREG(os.lstat(directory / f"{proposal_id}.md").st_mode):
                 continue
@@ -766,6 +766,27 @@ def count_unreadable_pending(paths: MemoryPaths, project_key: str) -> int:
         except (PageError, OSError):
             count += 1
     return count
+
+
+def count_pending(paths: MemoryPaths, project_key: str, proposal_ids: Sequence[str]) -> Tuple[int, int]:
+    project = _readable_project(paths, project_key)
+    if project is None:
+        return 0, 0
+    directory = project / PENDING_FOLDER
+    readable = 0
+    unreadable = 0
+    for proposal_id in proposal_ids:
+        try:
+            _read_pending(paths, project_key, proposal_id)
+        except (PageError, OSError):
+            try:
+                if stat.S_ISREG(os.lstat(directory / f"{proposal_id}.md").st_mode):
+                    unreadable += 1
+            except OSError:
+                pass
+            continue
+        readable += 1
+    return readable, unreadable
 
 
 def _unique(ids: Sequence[str]) -> List[str]:
