@@ -159,7 +159,7 @@ def find_git_root(path: Path) -> Optional[Path]:
     return None
 
 
-def _git_dir(repo_root: Path) -> Optional[Path]:
+def find_git_dir(repo_root: Path) -> Optional[Path]:
     dot_git = repo_root / ".git"
     if dot_git.is_dir():
         return dot_git
@@ -172,7 +172,7 @@ def _git_dir(repo_root: Path) -> Optional[Path]:
 
 
 def _config_file(repo_root: Path) -> Optional[Path]:
-    git_dir = _git_dir(repo_root)
+    git_dir = find_git_dir(repo_root)
     if git_dir is None:
         return None
     if git_dir == repo_root / ".git":
@@ -435,7 +435,7 @@ def _record_left_running(record_file: Path, head_before: Optional[str], paths: S
 def _recover(root: Path, record_file: Path, deadline: float) -> Tuple[bool, Tuple[str, ...]]:
     if not record_file.exists():
         return False, ()
-    git_dir = _git_dir(root)
+    git_dir = find_git_dir(root)
     if git_dir is None or os.path.lexists(git_dir / "index.lock"):
         return False, ()
     head_before, clean_before = _read_record(record_file)

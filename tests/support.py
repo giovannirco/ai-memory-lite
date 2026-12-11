@@ -109,6 +109,7 @@ def write_config_file(path: Path, config: Config) -> Path:
 
 def make_memory_root(base: Path, git: bool = True) -> MemoryPaths:
     base.mkdir(parents=True, exist_ok=True)
+    base.chmod(0o700)
     root = base.resolve()
     if git:
         make_git_repo(root)

@@ -52,6 +52,7 @@ class MemoryCase(unittest.TestCase):
         self.root = self.tmp / "memory"
         self.work.mkdir()
         self.root.mkdir()
+        self.root.chmod(0o700)
         self.config_file = self.tmp / "config.json"
         self.paths = MemoryPaths(self.root)
         self.config = self.make_config()

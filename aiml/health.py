@@ -24,6 +24,10 @@ _NOT_ALPHANUMERIC = re.compile(r"[^A-Za-z0-9]")
 _REMOTE_WARNING = "Pushing it would send prompt text off this machine."
 _DAMAGED_LINE = "ai-memory-lite: health state is unreadable. Run aiml status."
 _UNPRINTABLE_MESSAGE = "(message could not be read)"
+_OPEN_FOLDER_LINE = "ai-memory-lite: the memory folder can be read by other users. Run chmod 700 on it."
+_OPEN_GIT_FOLDER_LINE = ("ai-memory-lite: the git folder of the memory repository can be read by other users. "
+                         "Run chmod 700 on it.")
+_GROUP_AND_OTHER_BITS = 0o077
 
 
 class HealthStateError(ValueError):
@@ -236,11 +240,34 @@ def _health_counts(paths: MemoryPaths, config: Config) -> Tuple[int, int, bool]:
     return new_errors, uncaptured, damaged
 
 
+def _open_to_others(path: Optional[Path]) -> bool:
+    if path is None:
+        return False
+    try:
+        return os.stat(path).st_mode & _GROUP_AND_OTHER_BITS != 0
+    except OSError:
+        return False
+
+
+def _outer_git_folder(paths: MemoryPaths) -> Optional[Path]:
+    git_root = gitrepo.find_git_root(paths.root)
+    if git_root is None or git_root == paths.root.resolve():
+        return None
+    try:
+        return gitrepo.find_git_dir(git_root)
+    except OSError:
+        return None
+
+
 def health_lines(paths: MemoryPaths, config: Config, memory_has_remote: bool, worklog_has_remote: bool) -> List[str]:
     lines: List[str] = []
     new_errors, uncaptured, damaged = _health_counts(paths, config)
     if damaged:
         lines.append(_DAMAGED_LINE)
+    if _open_to_others(paths.root):
+        lines.append(_OPEN_FOLDER_LINE)
+    if _open_to_others(_outer_git_folder(paths)):
+        lines.append(_OPEN_GIT_FOLDER_LINE)
     if new_errors > 0:
         lines.append("ai-memory-lite: %d hook error(s) since the last brief. Run aiml status." % new_errors)
     if memory_has_remote:
@@ -305,6 +332,10 @@ def status_report(paths: MemoryPaths, config: Config) -> Dict[str, Any]:
         "health_state_damaged": damaged,
         "capture_roots": [str(root) for root in config.capture_roots],
     }
+    git_folder = _outer_git_folder(paths)
+    report["memory_folder_open_to_others"] = _open_to_others(paths.root)
+    report["memory_git_folder"] = None if git_folder is None else str(git_folder)
+    report["memory_git_folder_open_to_others"] = _open_to_others(git_folder)
     errors_log = _errors_log_if_safe(paths)
     report["state_folder_unsafe"] = errors_log is None
     report["errors_log"] = None if errors_log is None else str(errors_log)

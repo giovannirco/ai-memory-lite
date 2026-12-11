@@ -108,6 +108,17 @@ class StatusTests(CommandCase):
                          (0, "{}\n"))
         self.assertEqual(list(outside.iterdir()), [])
 
+    def test_an_open_memory_folder_is_warned_about_with_its_path(self) -> None:
+        self.root.chmod(0o755)
+        code, out, _ = self.run_cli(["status"])
+        self.assertEqual(code, 0)
+        self.assertIn("memory_folder_open_to_others: yes\n", out)
+        self.assertIn("warning: other users can read the memory folder %s; run chmod 700 on it\n" % self.root, out)
+        self.root.chmod(0o700)
+        out = self.run_cli(["status"])[1]
+        self.assertIn("memory_folder_open_to_others: no\n", out)
+        self.assertNotIn("warning:", out)
+
     def test_unreadable_managed_policy_is_listed(self) -> None:
         self.assertIn("claude_code.managed_policy.unreadable: none\n", self.run_cli(["status"])[1])
         policy = self.tmp / "managed-settings.json"

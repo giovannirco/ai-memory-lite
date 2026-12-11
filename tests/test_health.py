@@ -7,6 +7,7 @@ from pathlib import Path
 from aiml import health
 from aiml.event import parse_ts
 from aiml.storage import MemoryPaths, ensure_memory_root, update_json
+from tests import support
 from tests.builders import MemoryCase
 
 NOW = parse_ts("2026-12-10T15:00:00Z")
@@ -224,6 +225,29 @@ class LinesTests(MemoryCase):
                          str(self.paths.root)):
             self.assertNotIn(fragment, joined)
 
+    def test_a_memory_folder_open_to_other_users_is_warned_about_without_its_path(self) -> None:
+        self.root.chmod(0o750)
+        lines = health.health_lines(self.paths, self.config, False, False)
+        self.assertEqual(lines, [OPEN_FOLDER])
+        self.assertTrue(health.status_report(self.paths, self.config)["memory_folder_open_to_others"])
+        self.root.chmod(0o700)
+        self.assertEqual(health.health_lines(self.paths, self.config, False, False), [])
+        self.assertFalse(health.status_report(self.paths, self.config)["memory_folder_open_to_others"])
+
+    def test_the_git_folder_is_checked_only_when_the_repository_is_above_the_memory_root(self) -> None:
+        self.init_memory_git()
+        (self.root / ".git").chmod(0o755)
+        self.assertEqual(health.health_lines(self.paths, self.config, False, False), [])
+        outer = self.tmp / "outer"
+        support.make_git_repo(outer)
+        (outer / ".git").chmod(0o755)
+        nested = MemoryPaths((outer / "memory").resolve())
+        nested.root.mkdir(mode=0o700)
+        self.assertEqual(health.health_lines(nested, self.config, False, False), [OPEN_GIT_FOLDER])
+        self.assertTrue(health.status_report(nested, self.config)["memory_git_folder_open_to_others"])
+        (outer / ".git").chmod(0o700)
+        self.assertEqual(health.health_lines(nested, self.config, False, False), [])
+
     def test_status_report(self) -> None:
         report = health.status_report(self.paths, self.config)
         self.assertEqual(report["memory_root"], str(self.root))
@@ -236,6 +260,9 @@ class LinesTests(MemoryCase):
 
 
 DAMAGED = "ai-memory-lite: health state is unreadable. Run aiml status."
+OPEN_FOLDER = "ai-memory-lite: the memory folder can be read by other users. Run chmod 700 on it."
+OPEN_GIT_FOLDER = ("ai-memory-lite: the git folder of the memory repository can be read by other users. "
+                   "Run chmod 700 on it.")
 MEMORY_REMOTE = ("ai-memory-lite: the memory repository has a git remote. "
                  "Pushing it would send prompt text off this machine.")
 ONE_ERROR = "ai-memory-lite: 1 hook error(s) since the last brief. Run aiml status."

@@ -188,6 +188,11 @@ def _status_lines(report: Dict[str, Any]) -> List[str]:
             lines.append(f"claude_code.managed_policy.{name}: {_status_value(policy[name])}")
         lines.append(f"claude_code.local_settings.memory_hooks: {local['memory_hooks']}")
         lines.append(f"claude_code.local_settings.unreadable: {_status_value(local['unreadable'])}")
+    if report["memory_folder_open_to_others"]:
+        lines.append("warning: other users can read the memory folder %s; run chmod 700 on it" % report["memory_root"])
+    if report["memory_git_folder_open_to_others"]:
+        lines.append("warning: other users can read the git folder %s of the memory repository; run chmod 700 on it"
+                     % report["memory_git_folder"])
     local = report["claude_code"]["local_settings"]
     if local["memory_hooks"] > 0:
         lines.append("warning: %d hook command(s) of a memory system are in %s; install does not manage that file"
