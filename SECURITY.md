@@ -32,7 +32,7 @@ It also covers `aiml statusline`, the command Claude Code runs to draw its statu
 | Source | When | Why |
 |---|---|---|
 | Hook JSON on standard input | Every hook call | The event to record. The whole payload is read; the fields used are `session_id`, `cwd`, `prompt`, `last_assistant_message`, `stop_hook_active`, `tool_name`, `tool_input.file_path`, `tool_input.message`, `tool_input.subagent_type`, `tool_input.skill`, `tool_response`, `error`, `source`, `trigger`, `reason`, `agent_id` and `agent_type`. `transcript_path` is never opened. A `UserPromptSubmit` whose prompt, after leading white space, starts with `<agent-message ` or `<agent-message>` is a background subagent's hand-back (model output, not the user) and is dropped, and so is one that starts with `<task-notification>` (a background task's completion); the same report is recorded as the text of the `SubagentHandback` tool event, taken from its `tool_input.message` (its `tool_response` is only a delivery receipt). |
-| `~/.config/ai-memory-lite/config.json`, or the file named by the `AIML_CONFIG` environment variable | Every hook call and every command | Configuration. Unknown keys and invalid values are refused, including in a `projects` entry, which gives a repository root the same settings a marker can (`tests/test_config.py::LoadConfigTests::test_invalid_projects_raise_naming_the_key`). |
+| `~/.config/ai-memory-lite/config.json`, or the file named by the `AIML_CONFIG` environment variable | Every hook call and every command | Configuration. Unknown keys and invalid values are refused, including in a `projects` entry, which gives a repository root the same settings a marker can (`tests/test_config.py::LoadConfigTests::test_invalid_projects_raise_naming_the_key`). At session start and in `aiml status`, the folder of each `projects` entry and the `.git` entries above it are checked, as files, to warn about an entry that matches no repository root (section 9). |
 | `<repo>/.ai-memory-lite.json` (the marker) and the `.git` entry of the working repository: the `.git` folder or file, the `gitdir:` line of a `.git` file, the `commondir` file of a linked worktree, and the repository's `config` file | First event of a session, and on later events to honour a marker that turns capture off | To find the repository root and the project name (from the marker or the `upstream` or `origin` remote URL, with any credentials in the URL dropped). These are read as files; no git command is run for this. |
 | The marker and `.git` entry of the repository that holds a tool result's `file_path` | Every tool-result event that names a file | A marker with `"capture": false` in that repository makes the event be dropped. The file itself is not opened. |
 | The `.git` entry and `config` file of the repository holding `worklog_root`, if set | Session start, `aiml status`, and before each work log commit | To say in a health line and in the status whether the work log repository has a remote, to find the repository to commit into, and to tell whether it is also the memory root's repository (section 3). Read as files; no git command is run for this. |
@@ -1041,11 +1041,21 @@ in a linked worktree that lives outside the main checkout; only globs that match
 **Markers.** A malformed `.ai-memory-lite.json` in any repository the agent reads files from makes that
 event fail; the error is logged and shown in the next brief. A marker in a folder without its own `.git`
 inside a captured repository is not honoured. A linked worktree uses the main repository's marker. A
-marker can turn capture off, never on. A `projects` entry in the config applies only to the exact
-repository root it names (for a linked worktree, the main repository's root), never to a folder inside
-it; its name wins over the marker's, either one can turn capture off, and the `ignore_paths` of both
-apply (`tests/test_identity.py::ResolveProjectTests::test_config_entry_for_another_root_does_not_apply`,
+marker can turn capture off, never on. A `projects` entry in the config must name a repository root
+(for a linked worktree, the main repository's root) and applies only to that folder, never to a folder
+inside it. It is matched by path, then by file identity (device and inode), so another spelling of the
+same folder, a different letter case on a case-insensitive file system included, matches. An entry for
+a folder outside any repository applies only to a session started in exactly that folder. Its name wins
+over the marker's, either one can turn capture off, and the `ignore_paths` of both apply
+(`tests/test_identity.py::ResolveProjectTests::test_config_entry_for_another_root_does_not_apply`,
+`tests/test_identity.py::ResolveProjectTests::test_config_entry_matches_a_root_spelled_in_another_letter_case`,
 `tests/test_hooks_handle.py::HandleEventTests::test_config_ignore_paths_join_the_marker_ones_for_every_event`).
+An entry with a typo, a missing folder or a folder that is not a repository root matches nothing, so its
+`"capture": false` has no effect; `aiml status` lists every such entry and the session brief adds one
+health line naming the first, with control characters escaped
+(`tests/test_identity.py::ResolveProjectTests::test_entries_that_name_no_repository_root_are_unmatched`,
+`tests/test_health.py::LinesTests::test_a_projects_entry_matching_no_repository_gets_one_line`,
+`tests/test_cli_commands.py::StatusTests::test_status_warns_about_projects_entries_that_match_no_repository`).
 The tool never writes a marker or any other file in a working repository.
 
 **The memory root is the tool's own repository.** Anything you stage there by hand inside the tool's

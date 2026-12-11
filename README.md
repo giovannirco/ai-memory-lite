@@ -77,8 +77,12 @@ Built so far (plans 01 to 05), for Claude Code:
    `distill context` reads that one folder for the queued sessions of every project). `distill context`
    reads built-in memory only when the session's state names the queued project and its recorded
    repository folder still resolves to that project. `projects` maps a repository root (absolute or
-   starting with `~`) to the settings of the per-repository marker described below; for a linked
-   worktree, use the root of the main repository.
+   starting with `~`) to the settings of the per-repository marker described below. Each entry must
+   name a repository root: the folder that holds `.git`, and for a linked worktree the root of the main
+   repository, not a folder inside it. Any spelling of that folder matches, a different letter case
+   included. An entry that names a folder outside any repository applies only to a session started in
+   exactly that folder. `aiml status` lists, and the session brief warns about, every entry that
+   matches no repository root, so a `"capture": false` that does nothing is noticed.
 
 3. Create the memory folder and make it a git repository:
 
