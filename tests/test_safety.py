@@ -19,8 +19,8 @@ FORBIDDEN_IMPORTS = frozenset(
 ALLOWED_IMPORT_ROOTS = frozenset(
     {
         "__future__", "aiml", "argparse", "configparser", "dataclasses", "datetime", "difflib", "enum", "fcntl",
-        "fnmatch", "hashlib", "json", "os", "pathlib", "posixpath", "re", "shlex", "signal", "stat", "subprocess",
-        "sys", "tempfile", "time", "typing", "unicodedata", "urllib", "zoneinfo",
+        "fnmatch", "hashlib", "json", "math", "os", "pathlib", "posixpath", "re", "shlex", "signal", "stat",
+        "subprocess", "sys", "tempfile", "time", "typing", "unicodedata", "urllib", "zoneinfo",
     }
 )
 TEST_IMPORT_ROOTS = ALLOWED_IMPORT_ROOTS | {"ast", "contextlib", "io", "multiprocessing", "tests", "unittest"}
