@@ -449,7 +449,9 @@ class InstallCommandTests(CommandCase):
         self.assertIn(str(self.settings()), out)
         command = "/usr/bin/python3 %s/aiml.py hook --agent claude-code --event stop" % self.tool
         self.assertTrue(any(line.startswith("+") and command in line for line in out.splitlines()))
-        self.assertEqual(out.count("add hooks and permission rules to %s\n" % self.settings()), 1)
+        self.assertEqual(out.count("add hooks, permission rules and an auto mode allow entry to %s\n"
+                                   % self.settings()), 1)
+        self.assertTrue(any(line.startswith("+") and "memory-distill" in line for line in out.splitlines()))
         self.assertNotIn("(%s)" % self.settings(), out)
         self.assertTrue(self.settings().is_file())
 

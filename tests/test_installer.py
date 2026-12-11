@@ -9,7 +9,7 @@ from typing import Any, Dict, List
 from unittest import mock
 
 from aiml.adapters.base import FolderRemoval, ForeignHooksError, InstallError, apply_changes
-from aiml.adapters.claude_code import ClaudeCodeAdapter, read_managed_policy
+from aiml.adapters.claude_code import AUTO_MODE_ALLOW_ENTRY, ClaudeCodeAdapter, read_managed_policy
 from aiml.config import Models
 from tests.builders import MemoryCase
 
@@ -113,6 +113,64 @@ class InstallerTests(MemoryCase):
         expected["model"] = "opus"
         expected["permissions"] = {"allow": ["Bash(ls *)"], "deny": ["Bash(rm -rf *)"]}
         self.assertEqual(self.data(), expected)
+
+    def test_fresh_install_adds_one_auto_mode_allow_entry_after_the_defaults(self) -> None:
+        self.install()
+        self.assertEqual(self.data()["autoMode"], {"allow": ["$defaults", AUTO_MODE_ALLOW_ENTRY]})
+        for word in ("memory-distill", "memory-worklog", "ai-memory-lite", "background"):
+            self.assertIn(word, AUTO_MODE_ALLOW_ENTRY)
+        self.assertNotIn(str(self.tool), AUTO_MODE_ALLOW_ENTRY)
+
+    def test_an_existing_auto_mode_allow_list_gets_the_entry_appended_once(self) -> None:
+        for allow in (["$defaults", "Writing to s3://scratch is allowed"], ["Only my rule"], []):
+            with self.subTest(allow=allow):
+                self.write_settings(json.dumps({"autoMode": {"environment": ["$defaults", "Repo: x"],
+                                                             "allow": allow}}))
+                self.install()
+                self.install()
+                self.assertEqual(self.data()["autoMode"], {"environment": ["$defaults", "Repo: x"],
+                                                           "allow": allow + [AUTO_MODE_ALLOW_ENTRY]})
+                self.uninstall()
+                self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")),
+                                 {"autoMode": {"environment": ["$defaults", "Repo: x"], "allow": allow}})
+
+    def test_uninstall_removes_only_the_auto_mode_entry_after_other_edits(self) -> None:
+        self.write_settings(ORIGINAL)
+        self.install()
+        edited = self.data()
+        edited["autoMode"]["allow"].append("Deploying to staging is allowed")
+        edited["autoMode"]["soft_deny"] = ["$defaults", "Never run terraform apply"]
+        self.settings.write_text(json.dumps(edited), encoding="utf-8")
+        self.uninstall()
+        self.assertEqual(self.data()["autoMode"], {"allow": ["$defaults", "Deploying to staging is allowed"],
+                                                   "soft_deny": ["$defaults", "Never run terraform apply"]})
+
+    def test_uninstall_drops_the_auto_mode_keys_it_created_after_other_edits(self) -> None:
+        self.write_settings(ORIGINAL)
+        self.install()
+        edited = self.data()
+        edited["model"] = "opus"
+        self.settings.write_text(json.dumps(edited), encoding="utf-8")
+        self.uninstall()
+        self.assertNotIn("autoMode", self.data())
+
+    def test_reinstall_over_an_install_without_the_auto_mode_entry_adds_it(self) -> None:
+        self.write_settings(ORIGINAL)
+        self.install()
+        earlier = self.data()
+        del earlier["autoMode"]
+        self.settings.write_text(json.dumps(earlier), encoding="utf-8")
+        self.install()
+        self.assertEqual(self.data()["autoMode"], {"allow": ["$defaults", AUTO_MODE_ALLOW_ENTRY]})
+        self.uninstall()
+        self.assertEqual(self.settings.read_bytes(), ORIGINAL.encode("utf-8"))
+
+    def test_a_malformed_auto_mode_stops_the_install(self) -> None:
+        for settings in ({"autoMode": []}, {"autoMode": {"allow": "x"}}):
+            with self.subTest(settings=settings):
+                self.write_settings(json.dumps(settings))
+                with self.assertRaises(InstallError):
+                    self.adapter.plan_install(self.tool, PYTHON, self.config)
 
     def test_no_settings_before_means_no_settings_after(self) -> None:
         self.install()

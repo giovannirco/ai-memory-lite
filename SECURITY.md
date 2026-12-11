@@ -608,9 +608,24 @@ paths chosen at install time, it adds one hook group per event:
               "Bash(<python> <tool_dir>/aiml.py install*)",
               "Bash(<python> <tool_dir>/aiml.py uninstall*)",
               "Bash(<python> <tool_dir>/aiml.py hook*)"]
+  },
+  "autoMode": {
+    "allow": ["$defaults", "ai-memory-lite background maintenance: when an ai-memory-lite hook or session brief asks for it, launching the memory-distill or memory-worklog subagent in the background, ... only run the ai-memory-lite tool (aiml.py) on the user's own memory store and work log."]
   }
 }
 ```
+
+The `autoMode.allow` entry is one fixed sentence (no path in it). It tells Claude Code's auto mode
+classifier that launching the two background jobs when a hook or the brief asks for it is routine
+maintenance the owner set up; it allows nothing else, and the jobs' own commands are still judged by the
+classifier and limited by the permission rules. Claude Code reads `autoMode` only from user and managed
+settings, which is why it goes into `~/.claude/settings.json`. When `autoMode.allow` does not exist the
+installer creates it as `["$defaults", <entry>]`, so the built-in rules stay; when it exists, the entry
+is appended once and the list is otherwise left as it is. Like every other change it is shown in the
+install diff before anything is applied, and `uninstall` removes it
+(`tests/test_installer.py::InstallerTests::test_fresh_install_adds_one_auto_mode_allow_entry_after_the_defaults`,
+`tests/test_installer.py::InstallerTests::test_an_existing_auto_mode_allow_list_gets_the_entry_appended_once`,
+`tests/test_installer.py::InstallerTests::test_uninstall_removes_only_the_auto_mode_entry_after_other_edits`).
 
 The allow rule exists so that the `memory-worklog` subagent, which runs in the background, can run
 `worklog context` and `worklog write` without a prompt (a prompt from it would interrupt the owner's
@@ -635,7 +650,7 @@ lists `tools: Bash` and the model `models.worklog` (default `haiku`). The `memor
 
 The installer stops, changing nothing, when:
 
-- `settings.json` is not a JSON object, or its `hooks` or `permissions` have the wrong shape;
+- `settings.json` is not a JSON object, or its `hooks`, `permissions` or `autoMode` have the wrong shape;
 - the settings already contain hooks of another memory system (the `ai-memory` hook command or the
   `daily-work` engine hooks);
 - `settings.json`, the backup, the manifest or any file it would write is a symbolic link or lies below
@@ -657,7 +672,11 @@ Where things live:
   changes.
 
 `uninstall` removes its hook entries and the five permission rules for the current and every earlier
-prefix. If what is left equals the backup, it writes the backup back byte for byte (the file mode is
+prefix, and the `autoMode.allow` entry. It also removes `autoMode.allow` when only `"$defaults"` (or
+nothing) is left and the backup had no such list, and `autoMode` when it is then empty and the backup had
+none, so the keys the install created go with it
+(`tests/test_installer.py::InstallerTests::test_uninstall_drops_the_auto_mode_keys_it_created_after_other_edits`).
+If what is left equals the backup, it writes the backup back byte for byte (the file mode is
 then 0600, as for every file the tool writes); if there was no
 `settings.json` before and nothing is left, it deletes the file; otherwise it writes the settings with
 only its own entries removed, keeping changes you made since. It deletes each installed skill or agent
@@ -824,9 +843,12 @@ launch, not this tool's rules. The `memory-distill` job is an `opus` Bash subage
 text from every project, so an off-list command that injected text asked for is limited only by that
 classifier; with permissions bypassed it is limited by nothing but the deny rules. In the acceptance run
 (auto mode on) the classifier denied 1 of 5 distill launches; a denied launch leaves the sessions queued
-and the next session distills them. `aiml install` does not write `autoMode` settings or allow rules for
-the jobs: that is the owner's setting. Do not run Claude Code with permissions bypassed while the distill
-job is on.
+and the next session distills them. To keep the jobs from being denied as unwanted actions, `aiml install`
+adds one narrow `autoMode.allow` entry (section 8): it covers launching the `memory-distill` and
+`memory-worklog` jobs when a hook or the brief asks for it, not the commands the jobs run, which the
+classifier still judges. It is visible in `~/.claude/settings.json` and in the install diff, you can
+delete it by hand at any time, and `uninstall` removes it. Do not run Claude Code with permissions
+bypassed while the distill job is on.
 
 **Cross-project text lands in the host project's history.** The distill job's launch, its relayed final
 report (other projects' keys, proposal counts and the `pending approve` line) and the agent's replies

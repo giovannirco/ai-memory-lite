@@ -303,7 +303,10 @@ Read [SECURITY.md](SECURITY.md) for what the tool reads, writes and runs, the te
 property, and the remaining risks.
 
 The background jobs rely on a permission prompt for any command outside the tool's allow rule. In auto
-mode Claude Code's classifier decides instead, and `aiml install` leaves your `autoMode` settings alone.
+mode Claude Code's classifier decides instead. So that it does not deny the jobs themselves, `install`
+adds one narrow entry to `autoMode.allow` in `~/.claude/settings.json` (after `"$defaults"`, so the
+built-in rules stay): launching the `memory-distill` and `memory-worklog` jobs when an ai-memory-lite hook
+asks for it is routine maintenance. The entry is shown in the install diff and `uninstall` removes it.
 Do not use Claude Code with permissions bypassed while the distill job is on: only the deny rules would
 then stand in the way of a job that follows text injected into a captured session.
 

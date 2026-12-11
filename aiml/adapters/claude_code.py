@@ -47,6 +47,13 @@ DEFAULT_POLICY_FILES = (
     Path("/etc/claude-code/managed-settings.json"),
 )
 SESSION_END_TIMEOUT_SECONDS = 5
+AUTO_MODE_ALLOW_ENTRY = (
+    "ai-memory-lite background maintenance: when an ai-memory-lite hook or session brief asks for it, launching "
+    "the memory-distill or memory-worklog subagent in the background, directly or through the memory-distill or "
+    "memory-worklog skill, is expected routine maintenance the user set up. These jobs only run the "
+    "ai-memory-lite tool (aiml.py) on the user's own memory store and work log."
+)
+_AUTO_MODE_DEFAULTS = "$defaults"
 _DENIED_SUBCOMMANDS = ("pending approve", "pending reject", "install", "uninstall", "hook")
 _FOREIGN_MARKERS = ("DAILY_WORK_DIR", "/engine/hooks/")
 _SHELL_SEPARATORS = r"[;&|()]+"
@@ -246,6 +253,32 @@ def _remove_own_permissions(data: Dict[str, Any], prefix: str) -> None:
             del permissions[key]
     if removed_any and not permissions:
         del data["permissions"]
+
+
+def _add_auto_mode_entry(data: Dict[str, Any], path: Path) -> None:
+    auto_mode = _object_member(data, "autoMode", path)
+    if "allow" not in auto_mode:
+        auto_mode["allow"] = [_AUTO_MODE_DEFAULTS, AUTO_MODE_ALLOW_ENTRY]
+        return
+    allow = _list_member(auto_mode, "allow", path)
+    if AUTO_MODE_ALLOW_ENTRY not in allow:
+        allow.append(AUTO_MODE_ALLOW_ENTRY)
+
+
+def _remove_auto_mode_entry(data: Dict[str, Any], before: Dict[str, Any]) -> None:
+    auto_mode = data.get("autoMode")
+    if not isinstance(auto_mode, dict):
+        return
+    allow = auto_mode.get("allow")
+    if not isinstance(allow, list) or AUTO_MODE_ALLOW_ENTRY not in allow:
+        return
+    allow[:] = [rule for rule in allow if rule != AUTO_MODE_ALLOW_ENTRY]
+    before_auto_mode = before.get("autoMode")
+    had_allow = isinstance(before_auto_mode, dict) and "allow" in before_auto_mode
+    if allow in ([], [_AUTO_MODE_DEFAULTS]) and not had_allow:
+        del auto_mode["allow"]
+    if not auto_mode and "autoMode" not in before:
+        del data["autoMode"]
 
 
 def _prefix_in_settings(data: Dict[str, Any], prefix: str) -> bool:
@@ -608,6 +641,7 @@ class ClaudeCodeAdapter:
         for key, rules in (("allow", allow), ("deny", deny)):
             current = _list_member(permissions, key, self.settings_path)
             current.extend(rule for rule in rules if rule not in current)
+        _add_auto_mode_entry(data, self.settings_path)
         installed: Dict[str, List[str]] = {} if manifest is None else {
             entry["path"]: entry["sha256"] for entry in manifest["files"]}
         templates = self._template_changes(tool_dir, prefix, config, installed)
@@ -626,7 +660,7 @@ class ClaudeCodeAdapter:
         changes.append(InstallChange(self.manifest_path, f"write install manifest {self.manifest_path}",
                                      _json_text(new_manifest), read_current_text(self.manifest_path)))
         changes.extend(templates)
-        changes.append(InstallChange(self.settings_path, f"add hooks and permission rules to {self.settings_path}",
+        changes.append(InstallChange(self.settings_path, f"add hooks, permission rules and an auto mode allow entry to {self.settings_path}",
                                      _json_text(data), settings_text))
         return changes
 
@@ -660,13 +694,14 @@ class ClaudeCodeAdapter:
         for prefix in prefixes:
             _remove_own_permissions(data, prefix)
         backup_text = _read_json_text(self.backup_path)
-        if backup_text is not None and _without_empty_containers(data) == _without_empty_containers(
-                _parse_object(self.backup_path, backup_text)):
+        backup = {} if backup_text is None else _parse_object(self.backup_path, backup_text)
+        _remove_auto_mode_entry(data, backup)
+        if backup_text is not None and _without_empty_containers(data) == _without_empty_containers(backup):
             return InstallChange(self.settings_path, f"restore {self.settings_path} from the backup", backup_text,
                                  settings_text)
         if not manifest["settings_existed"] and data == {}:
             return InstallChange(self.settings_path, f"delete {self.settings_path}", None, settings_text)
-        return InstallChange(self.settings_path, f"remove hooks and permission rules from {self.settings_path}",
+        return InstallChange(self.settings_path, f"remove hooks, permission rules and the auto mode allow entry from {self.settings_path}",
                              _json_text(data), settings_text)
 
     def status(self) -> Dict[str, Any]:
