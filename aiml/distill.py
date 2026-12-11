@@ -4,11 +4,13 @@ import fcntl
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Type
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Type
 
+from aiml import capture, health
 from aiml.config import Config
 from aiml.event import SESSION_ID_PATTERN, Event, parse_ts, utc_now
 from aiml.identity import slugify_key
@@ -16,6 +18,7 @@ from aiml.storage import FILE_MODE, MemoryPaths, append_line, confine, ensure_di
 
 IDLE_MINUTES_BEFORE_ENQUEUE = 30
 LEASE_MINUTES = 30
+SWEEP_WINDOW_DAYS = 7
 STOP_INSTRUCTION = ("ai-memory-lite: {n} finished sessions are waiting to be distilled. Run the memory-distill "
                     "skill now in the background, then continue or finish as you were.")
 BRIEF_INSTRUCTION = ("ai-memory-lite: {n} finished sessions are waiting to be distilled. Run the memory-distill "
@@ -231,6 +234,64 @@ def mark_done(paths: MemoryPaths, session_id: str, events_seen: int) -> bool:
 def events_seen(paths: MemoryPaths, session_id: str) -> int:
     matching = [line.events_seen for line in _processed_lines(paths) if line.session_id == session_id]
     return matching[-1] if matching else 0
+
+
+def _seen_counts(processed: Sequence[_Processed]) -> Dict[str, int]:
+    return {line.session_id: line.events_seen for line in processed}
+
+
+def _recent_sessions(paths: MemoryPaths, waiting: Set[str], now: datetime) -> List[Tuple[str, str]]:
+    cutoff = (now - timedelta(days=SWEEP_WINDOW_DAYS)).timestamp()
+    found: List[Tuple[float, str, str]] = []
+    for project_key in capture.list_project_keys(paths):
+        for session_id in capture.list_session_ids(paths, project_key):
+            if session_id in waiting:
+                continue
+            try:
+                modified = paths.raw_file(project_key, session_id).stat().st_mtime
+            except (OSError, ValueError):
+                continue
+            if modified < cutoff:
+                continue
+            found.append((modified, project_key, session_id))
+    found.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))
+    return [(project_key, session_id) for _, project_key, session_id in found]
+
+
+def _idle_events(paths: MemoryPaths, config: Config, project_key: str, session_id: str, seen: int,
+                 now: datetime) -> List[Event]:
+    try:
+        lines = paths.raw_file(project_key, session_id).read_bytes().count(b"\n")
+        if lines - seen < config.distill_min_events:
+            return []
+        events = capture.read_events(paths, project_key, session_id)
+        if not events:
+            return []
+        idle = now - parse_ts(events[-1].ts)
+    except (OSError, ValueError):
+        return []
+    if idle < timedelta(minutes=IDLE_MINUTES_BEFORE_ENQUEUE):
+        return []
+    return events
+
+
+def sweep_idle_sessions(paths: MemoryPaths, config: Config, now: datetime, *,
+                        stop_at: Optional[float] = None) -> int:
+    processed = _processed_lines(paths)
+    waiting = {item.session_id for item in _waiting(_queue_entries(paths), processed)}
+    seen_counts = _seen_counts(processed)
+    queued = 0
+    for project_key, session_id in _recent_sessions(paths, waiting, now):
+        if stop_at is not None and time.monotonic() >= stop_at:
+            health.log_error(paths, "distill.sweep", RuntimeError("sweep stopped at its time limit"))
+            break
+        seen = seen_counts.get(session_id, 0)
+        events = _idle_events(paths, config, project_key, session_id, seen, now)
+        if not events or not should_enqueue(events, config, seen):
+            continue
+        if enqueue(paths, project_key, session_id, _format_ts(now)):
+            queued += 1
+    return queued
 
 
 def _read_claims(paths: MemoryPaths) -> Dict[str, Any]:

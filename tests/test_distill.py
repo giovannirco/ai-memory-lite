@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, List, Optional
+from unittest import mock
 
 from aiml import distill
+from aiml.capture import append_event
 from aiml.distill import QueueItem
-from aiml.event import Event, EventKind
+from aiml.event import Event, EventKind, parse_ts
 from aiml.storage import ConfinementError, MemoryPaths, append_line
 from tests.support import isolate_environment, make_config, make_memory_root
 
@@ -314,3 +318,133 @@ class InstructionTest(unittest.TestCase):
             "ai-memory-lite: 3 finished sessions are waiting to be distilled. Run the memory-distill skill now "
             "in the background, then carry on with the user's request.",
         )
+
+
+def store_session(paths: MemoryPaths, project_key: str, events: List[Event]) -> None:
+    for event in events:
+        append_event(paths, project_key, event)
+    last = parse_ts(events[-1].ts).timestamp()
+    os.utime(str(paths.raw_file(project_key, events[0].session_id)), (last, last))
+
+
+class SweepTest(DistillTestCase):
+    def test_idle_session_without_end_is_queued(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        now = BASE + timedelta(seconds=140, minutes=30)
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, now), 1)
+        self.assertEqual(
+            distill.read_queue(self.paths),
+            [QueueItem(project_key=KEY, session_id="s1", enqueued="2026-12-10T14:32:20Z")],
+        )
+
+    def test_active_session_is_left_alone(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        now = BASE + timedelta(seconds=140 + 1799)
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, now), 0)
+        self.assertEqual(self.queued_ids(), [])
+
+    def test_second_sweep_does_not_queue_again(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        now = BASE + timedelta(hours=1)
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, now), 1)
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, now + timedelta(hours=1)), 0)
+        self.assertEqual(self.queued_ids(), ["s1"])
+
+    def test_session_queued_at_end_is_not_queued_again(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        distill.enqueue(self.paths, KEY, "s1", stamp(160))
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 0)
+        self.assertEqual(self.queued_ids(), ["s1"])
+
+    def test_leased_session_is_not_queued_again(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        distill.enqueue(self.paths, KEY, "s1", stamp(160))
+        distill.claim_batch(self.paths, self.config, BASE + timedelta(seconds=3000))
+        store_session(self.paths, KEY, make_events(20, 1, start=3100))
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=2)), 0)
+        self.assertEqual(len(distill.read_queue(self.paths)), 1)
+
+    def test_processed_session_without_new_events_is_not_queued_again(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        distill.enqueue(self.paths, KEY, "s1", stamp(160))
+        distill.mark_done(self.paths, "s1", 8)
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 0)
+        self.assertEqual(self.queued_ids(), [])
+
+    def test_processed_session_with_few_new_events_is_not_queued_again(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        distill.enqueue(self.paths, KEY, "s1", stamp(160))
+        distill.mark_done(self.paths, "s1", 8)
+        store_session(self.paths, KEY, make_events(7, 60, start=4000))
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=3)), 0)
+        self.assertEqual(self.queued_ids(), [])
+
+    def test_processed_session_with_enough_new_events_is_queued_again(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        distill.enqueue(self.paths, KEY, "s1", stamp(160))
+        distill.mark_done(self.paths, "s1", 8)
+        store_session(self.paths, KEY, make_events(8, 1, start=4000))
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=3)), 1)
+        self.assertEqual(self.queued_ids(), ["s1"])
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=4)), 0)
+
+    def test_short_idle_session_is_not_queued(self) -> None:
+        store_session(self.paths, KEY, make_events(3, 20))
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 0)
+
+    def test_subagent_only_session_is_not_queued(self) -> None:
+        store_session(self.paths, KEY, make_events(12, 20, subagent_id="a1"))
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 0)
+
+    def test_sessions_outside_the_window_are_not_read(self) -> None:
+        self.assertEqual(distill.SWEEP_WINDOW_DAYS, 7)
+        store_session(self.paths, KEY, make_events(8, 20))
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(days=8)), 0)
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(days=6)), 1)
+
+    def test_every_project_is_swept(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s1"))
+        store_session(self.paths, "web", make_events(8, 20, session_id="s2"))
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 2)
+        self.assertEqual(
+            sorted((item.project_key, item.session_id) for item in distill.read_queue(self.paths)),
+            [("acme-api", "s1"), ("web", "s2")],
+        )
+
+    def test_damaged_raw_file_does_not_raise(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        append_line(self.paths.raw_file(KEY, "s1"), "{broken")
+        last = BASE.timestamp() + 140
+        os.utime(str(self.paths.raw_file(KEY, "s1")), (last, last))
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 1)
+
+    def test_stop_at_already_past_queues_nothing_and_logs_once(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s1"))
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s2"))
+        swept = distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1),
+                                            stop_at=time.monotonic() - 1)
+        self.assertEqual(swept, 0)
+        self.assertEqual(self.queued_ids(), [])
+        lines = self.paths.errors_log().read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("distill.sweep", lines[0])
+
+    def test_processed_session_with_few_new_lines_is_not_parsed(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20))
+        distill.enqueue(self.paths, KEY, "s1", stamp(160))
+        distill.mark_done(self.paths, "s1", 8)
+        store_session(self.paths, KEY, make_events(7, 60, start=4000))
+        with mock.patch("aiml.capture.read_events") as read_events:
+            swept = distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=3))
+        self.assertEqual(swept, 0)
+        read_events.assert_not_called()
+
+    def test_raw_file_linked_outside_the_root_is_skipped(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s1"))
+        outside = self.base / "outside.jsonl"
+        outside.write_bytes(self.paths.raw_file(KEY, "s1").read_bytes())
+        last = BASE.timestamp() + 140
+        os.utime(str(outside), (last, last))
+        (self.paths.raw_dir(KEY) / "s2.jsonl").symlink_to(outside)
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 1)
+        self.assertEqual(self.queued_ids(), ["s1"])
