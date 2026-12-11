@@ -161,6 +161,7 @@ class Proposal:
     page: Optional[Page]
     digest: str = field(default="", compare=False)
     target_snapshot: Optional[bytes] = field(default=None, compare=False)
+    text: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -501,7 +502,7 @@ def write_page(paths: MemoryPaths, project_key: str, page: Page, redactor: Redac
     text, written = _render_checked(path, scrubbed.meta, scrubbed.body)
     if is_protected(path, written.meta) or (on_disk is not None and on_disk.pinned()):
         proposal = propose(paths, project_key, path, "write", page, _PROTECTED_WRITE_REASON, None, redactor, now)
-        return WriteOutcome("proposed", f"{_PENDING_FOLDER}/{proposal.id}.md")
+        return WriteOutcome("proposed", f"{_PENDING_FOLDER}/{proposal.id}.md", proposal.text)
     _log_file(paths, project_key, now)
     action = "update" if on_disk is not None else "create"
     write_atomic(target, text)
@@ -517,7 +518,7 @@ def delete_page(paths: MemoryPaths, project_key: str, path: str, redactor: Redac
         raise PageError(f"page not found: {path}")
     if is_protected(path, on_disk.meta):
         proposal = propose(paths, project_key, path, "delete", None, _PROTECTED_DELETE_REASON, None, redactor, now)
-        return WriteOutcome("proposed", f"{_PENDING_FOLDER}/{proposal.id}.md")
+        return WriteOutcome("proposed", f"{_PENDING_FOLDER}/{proposal.id}.md", proposal.text)
     _log_file(paths, project_key, now)
     target.unlink()
     append_log(paths, project_key, now, "delete", on_disk.title(), redactor)
@@ -557,7 +558,7 @@ def propose(paths: MemoryPaths, project_key: str, target: str, action: str, page
     current = _target_bytes(target, _page_file(paths, project_key, target))
     write_atomic(pending_file, text)
     return Proposal(proposal_id, target, action, clean_reason, session_id, now, written, _digest(text, current),
-                    current)
+                    current, text)
 
 
 def _replace_line_breaks(text: str, replacement: str) -> str:
@@ -680,7 +681,7 @@ def _load_proposal(paths: MemoryPaths, project_key: str, proposal_id: str) -> Pr
     page = _page_as_written(pending.target, page_meta, pending.body)[1] if pending.action == "write" else None
     current = _target_bytes(pending.target, _page_file(paths, project_key, pending.target))
     return Proposal(proposal_id, pending.target, pending.action, meta["pending_reason"], meta.get("pending_session"),
-                    meta["pending_created"], page, _digest(pending.text, current), current)
+                    meta["pending_created"], page, _digest(pending.text, current), current, pending.text)
 
 
 def list_pending(paths: MemoryPaths, project_key: str) -> List[Proposal]:

@@ -144,7 +144,17 @@ class PageStoreTests(unittest.TestCase):
         target = self.fx.project_dir() / "notes" / "deploy.md"
         self.assertEqual(outcome.text, target.read_text(encoding="utf-8"))
         self.assertEqual(outcome.text, "---\ntitle: Deploy\n---\n\nUse " + TEST_MARKER + ".\n")
-        self.assertEqual(self._write("_rules/x.md", {"title": "X"}, "x\n").text, "")
+        pending = self.fx.project_dir() / "_pending" / "_rules--x.md"
+        self.assertEqual(self._write("_rules/x.md", {"title": "X"}, "x\n").text, pending.read_text(encoding="utf-8"))
+        proposal = pages.propose(self.fx.paths, self.fx.key, "notes/y.md", "write", Page("notes/y.md", {}, "y\n"),
+                                 "r", None, self.fx.redactor, NOW)
+        self.assertEqual(proposal.text,
+                         (self.fx.project_dir() / "_pending" / "notes--y.md").read_text(encoding="utf-8"))
+        self.assertEqual(pages.list_pending(self.fx.paths, self.fx.key)[1].text, proposal.text)
+        self.fx.put("decisions/core.md", "---\npinned: true\n---\n\nKeep.\n")
+        proposed = pages.delete_page(self.fx.paths, self.fx.key, "decisions/core.md", self.fx.redactor, NOW)
+        self.assertEqual(proposed.text,
+                         (self.fx.project_dir() / "_pending" / "decisions--core.md").read_text(encoding="utf-8"))
         deleted = pages.delete_page(self.fx.paths, self.fx.key, "notes/deploy.md", self.fx.redactor, NOW)
         self.assertEqual(deleted, WriteOutcome("written", "notes/deploy.md"))
         self.assertEqual(deleted.text, "")
