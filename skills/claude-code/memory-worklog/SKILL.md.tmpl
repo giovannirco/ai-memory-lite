@@ -1,0 +1,13 @@
+---
+name: memory-worklog
+description: Update this session's ai-memory-lite work log task file from the events captured since it was last written. Use when an ai-memory-lite message asks for it, or when the user asks to update the work log. It takes the arguments --project <key> --session <session-id>.
+context: fork
+agent: memory-worklog
+---
+
+Update the work log task file for: $ARGUMENTS
+
+Follow your instructions step by step: read the context with `{{AIML}} worklog context`,
+write the whole task file, and save it with `{{AIML}} worklog write`. Run only those two
+commands. If the arguments above are empty, reply `memory-worklog: missing arguments`
+and stop.
