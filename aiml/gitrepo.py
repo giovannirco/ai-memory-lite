@@ -26,6 +26,7 @@ CLEANUP_SLACK_SECONDS = 0.05
 SCAN_MIN_COST_BYTES = 4096
 PENDING_RECORD_NAME = "commit-pending.json"
 CONTENTS_RECORD_NAME = "commit-contents-pending.json"
+BATCH_RECORD_NAME = "commit-batch.json"
 TEMP_INDEX_MAX_AGE_SECONDS = 600.0
 _SHOW_REF_MISSING = 2
 COMMIT_USER_NAME = "ai-memory-lite"
@@ -674,6 +675,7 @@ def commit_paths(
             raise GitError("cannot take commit lock " + str(lock_file) + ": " + str(err)) from err
         record_file = _record_file(lock_file, PENDING_RECORD_NAME)
         contents_record = _record_file(lock_file, CONTENTS_RECORD_NAME)
+        batch_file = _record_file(lock_file, BATCH_RECORD_NAME)
         try:
             landed, unstaged = _recover(root, record_file, deadline)
             git_dir = find_git_dir(root)
@@ -682,32 +684,74 @@ def commit_paths(
         except _GitTimeout:
             return CommitResult(False, "timeout")
         try:
-            result = _commit_locked(root, pathspecs, message, redactor, sign, timeout, deadline, record_file)
+            max_files = _read_batch(batch_file)
+            result, selected, backlog = _commit_locked(root, pathspecs, message, redactor, sign, timeout, deadline,
+                                                       record_file, max_files)
         except GitError as err:
             if not unstaged:
                 raise
             raise GitError(str(err) + "; also unstaged after a git write left running: " + ", ".join(unstaged)) from err
-        if landed and result.reason == "timeout":
+        timed_out = result.reason == "timeout"
+        if landed and timed_out:
             result = CommitResult(True, "partial", result.skipped_files)
+        if timed_out and selected:
+            _write_batch(batch_file, max(1, selected // 2))
+        elif result.committed and not timed_out and max_files is not None and max_files * 2 < backlog:
+            _write_batch(batch_file, max_files * 2)
+        elif result.committed and not timed_out:
+            _remove_batch(batch_file)
         return dataclasses.replace(result, unstaged_files=unstaged)
     finally:
         os.close(fd)
 
 
+def _read_batch(batch_file: Path) -> Optional[int]:
+    try:
+        record = read_json(batch_file, {})
+    except (OSError, ValueError):
+        return None
+    max_files = record.get("max_files")
+    if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 1:
+        return None
+    return max_files
+
+
+def _write_batch(batch_file: Path, max_files: int) -> None:
+    try:
+        write_json_atomic(batch_file, {"max_files": max_files})
+    except OSError as err:
+        raise GitError("cannot record the next commit batch size: " + str(err)) from err
+
+
+def _remove_batch(batch_file: Path) -> None:
+    try:
+        batch_file.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as err:
+        raise GitError("cannot remove the commit batch size: " + str(err)) from err
+
+
 def _commit_locked(root: Path, pathspecs: Sequence[Path], message: str, redactor: Redactor, sign: bool,
-                   timeout: float, deadline: float, record_file: Path) -> CommitResult:
+                   timeout: float, deadline: float, record_file: Path,
+                   max_files: Optional[int]) -> Tuple[CommitResult, int, int]:
     start = time.monotonic()
     work_deadline = deadline - max(timeout * CLEANUP_SHARE, WRITE_MIN_SECONDS + CLEANUP_SLACK_SECONDS)
     scan_deadline = min(start + timeout * SCAN_SHARE, work_deadline - 2 * WRITE_MIN_SECONDS)
     try:
         codes = _status_codes(root, _relative_specs(root, pathspecs), work_deadline - time.monotonic())
     except _GitTimeout:
-        return CommitResult(False, "timeout")
+        return CommitResult(False, "timeout"), 0, 0
     files: List[str] = []
     skipped_list: List[str] = []
     complete = True
+    limited = False
     seconds_per_byte = 0.0
     for rel in sorted(codes):
+        if max_files is not None and len(files) >= max_files:
+            complete = False
+            limited = True
+            break
         now = time.monotonic()
         size = _scan_size(root / rel)
         if now >= scan_deadline or (files and now + size * seconds_per_byte > scan_deadline):
@@ -721,7 +765,14 @@ def _commit_locked(root: Path, pathspecs: Sequence[Path], message: str, redactor
             skipped_list.append(rel)
     skipped = tuple(sorted(skipped_list))
     if not files:
-        return CommitResult(False, "nothing" if complete else "timeout", skipped)
+        return CommitResult(False, "nothing" if complete else "timeout", skipped), 0, 0
+    return _commit_files(root, codes, files, skipped, complete, message, sign, deadline, work_deadline,
+                         record_file), len(files), len(codes) if limited else 0
+
+
+def _commit_files(root: Path, codes: Mapping[str, str], files: Sequence[str], skipped: Tuple[str, ...],
+                  complete: bool, message: str, sign: bool, deadline: float, work_deadline: float,
+                  record_file: Path) -> CommitResult:
     if work_deadline - time.monotonic() <= 0:
         return CommitResult(False, "timeout", skipped)
     staged = [rel for rel in files if os.path.lexists(root / rel) or codes[rel][1:] == "D"]

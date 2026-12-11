@@ -209,7 +209,11 @@ class FinishEventTests(MemoryCase):
         self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:03:00Z", text="again")
         self.assertEqual(git_commit_count(self.root), 1)
         self.assertEqual(git_staged(self.root), [])
-        self.assertEqual(self.state()["last_commit_ts"], "2026-12-10T14:03:00Z")
+        self.assertNotIn("last_commit_ts", self.state())
+        self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:04:00Z", text="more")
+        self.assertEqual(git_commit_count(self.root), 2)
+        self.assertEqual(git_staged(self.root), [])
+        self.assertEqual(self.state()["last_commit_ts"], "2026-12-10T14:04:00Z")
 
     def misses(self) -> Any:
         return json.loads(self.paths.health_file().read_text(encoding="utf-8")).get("commit_misses")

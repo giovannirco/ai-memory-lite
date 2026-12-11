@@ -1224,6 +1224,105 @@ class CommitPathsTests(unittest.TestCase):
         self.assertEqual(self.staged(self.repo), [])
         self.assertFalse(self.pending_record().exists())
 
+    def batch_record(self) -> Path:
+        return self.paths.commit_lock().parent / "commit-batch.json"
+
+    def write_pages(self, prefix: str, count: int) -> List[str]:
+        for index in range(count):
+            write_atomic(self.sessions / ("%s-%02d.md" % (prefix, index)), "page %d" % index)
+        return ["projects/acme-api/sessions/%s-%02d.md" % (prefix, index) for index in range(count)]
+
+    def git_with_a_slow_add(self, clock: List[float]) -> "mock._patch[object]":
+        real_run_git = gitrepo._run_git
+
+        def slow_add(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            allowance = timeout if timeout < gitrepo.WRITE_MIN_SECONDS else 60.0
+            output = real_run_git(repo_root, args, allowance, sign)
+            if args[0] == "add":
+                clock[0] += 0.7
+            return output
+
+        return mock.patch("aiml.gitrepo._run_git", slow_add)
+
+    def test_a_timeout_halves_the_next_batch(self) -> None:
+        pages = self.write_pages("page", 8)
+        clock = [1000.0]
+        with mock.patch.object(time, "monotonic", lambda: clock[0]):
+            with self.git_with_a_slow_add(clock):
+                self.assertEqual(self.commit(timeout=1.0), CommitResult(committed=False, reason="timeout"))
+            self.assertEqual(json.loads(self.batch_record().read_text(encoding="utf-8")), {"max_files": 4})
+            self.assertEqual(self.staged(self.repo), [])
+            with self.git_with_a_slow_add(clock):
+                self.assertEqual(self.commit(timeout=1.0).reason, "timeout")
+            self.assertEqual(json.loads(self.batch_record().read_text(encoding="utf-8")), {"max_files": 2})
+            self.assertEqual(self.commit(timeout=1.0), CommitResult(committed=True, reason="partial"))
+        self.assertEqual(committed_files(self.repo), pages[:2])
+        self.assertEqual(json.loads(self.batch_record().read_text(encoding="utf-8")), {"max_files": 4})
+
+    def test_a_timed_out_single_file_keeps_a_batch_of_one(self) -> None:
+        self.write_pages("page", 1)
+        clock = [1000.0]
+        with mock.patch.object(time, "monotonic", lambda: clock[0]), self.git_with_a_slow_add(clock):
+            self.assertEqual(self.commit(timeout=1.0).reason, "timeout")
+        self.assertEqual(json.loads(self.batch_record().read_text(encoding="utf-8")), {"max_files": 1})
+
+    def test_a_limited_commit_doubles_the_batch_size(self) -> None:
+        pages = self.write_pages("page", 7)
+        write_atomic(self.batch_record(), '{"max_files": 1}')
+        self.assertEqual(self.commit(), CommitResult(committed=True, reason="partial"))
+        self.assertEqual(committed_files(self.repo), pages[:1])
+        self.assertEqual(json.loads(self.batch_record().read_text(encoding="utf-8")), {"max_files": 2})
+        self.assertEqual(self.commit(), CommitResult(committed=True, reason="partial"))
+        self.assertEqual(committed_files(self.repo), pages[1:3])
+        self.assertEqual(json.loads(self.batch_record().read_text(encoding="utf-8")), {"max_files": 4})
+
+    def test_a_committed_result_clears_the_batch_size(self) -> None:
+        pages = self.write_pages("page", 3)
+        write_atomic(self.batch_record(), '{"max_files": 8}')
+        self.assertEqual(self.commit(), CommitResult(committed=True, reason="committed"))
+        self.assertEqual(committed_files(self.repo), pages)
+        self.assertFalse(self.batch_record().exists())
+
+    def test_a_doubled_batch_size_that_covers_the_backlog_is_cleared(self) -> None:
+        pages = self.write_pages("page", 3)
+        write_atomic(self.batch_record(), '{"max_files": 2}')
+        self.assertEqual(self.commit(), CommitResult(committed=True, reason="partial"))
+        self.assertEqual(committed_files(self.repo), pages[:2])
+        self.assertFalse(self.batch_record().exists())
+        self.assertEqual(self.commit(), CommitResult(committed=True, reason="committed"))
+        self.assertEqual(committed_files(self.repo), pages[2:])
+
+    def test_an_active_session_drains_a_limited_backlog(self) -> None:
+        self.write_pages("backlog", 10)
+        write_atomic(self.batch_record(), '{"max_files": 1}')
+        results: List[CommitResult] = []
+        while len(results) < 6 and (not results or results[-1].reason != "committed"):
+            write_atomic(self.sessions / "z-session.md", "turn %d" % len(results))
+            write_atomic(self.handoffs / "z-handoff.md", "turn %d" % len(results))
+            results.append(self.commit())
+        self.assertTrue(all(result.committed for result in results))
+        self.assertEqual(results[-1].reason, "committed")
+        self.assertLessEqual(len(results), 5)
+        self.assertFalse(self.batch_record().exists())
+        self.assertEqual(git(self.repo, "status", "--porcelain", "--untracked-files=all").strip(), "")
+
+    def test_a_malformed_or_unreadable_batch_size_is_ignored(self) -> None:
+        contents = ["not json", "[2]", '{"max_files": 0}', '{"max_files": true}', '{"max_files": "1"}',
+                    '{"max_files": 1.5}', '{"other": 1}']
+        for number, content in enumerate(contents):
+            with self.subTest(content=content):
+                pages = self.write_pages("page%d" % number, 3)
+                write_atomic(self.batch_record(), content)
+                self.assertEqual(self.commit(), CommitResult(committed=True, reason="committed"))
+                self.assertEqual(committed_files(self.repo), pages)
+                self.assertFalse(self.batch_record().exists())
+        pages = self.write_pages("unreadable", 3)
+        write_atomic(self.batch_record(), '{"max_files": 1}')
+        self.batch_record().chmod(0o000)
+        self.assertEqual(self.commit(), CommitResult(committed=True, reason="committed"))
+        self.assertEqual(committed_files(self.repo), pages)
+        self.assertFalse(self.batch_record().exists())
+
 
 class CommittedBlobsTests(unittest.TestCase):
     def setUp(self) -> None:
