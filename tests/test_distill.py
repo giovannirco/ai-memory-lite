@@ -204,3 +204,113 @@ class ConcurrentEnqueueTest(DistillTestCase):
         outcomes = self.run_workers(["s1"] * 8)
         self.assertEqual(sorted(outcomes), [False] * 7 + [True])
         self.assertEqual(self.queued_ids(), ["s1"])
+
+
+def claim_worker(root: str, results: Any) -> None:
+    paths = MemoryPaths(root=Path(root))
+    items = distill.claim_batch(paths, make_config(paths.root), BASE)
+    results.put([item.session_id for item in items])
+
+
+class ClaimTest(DistillTestCase):
+    def fill(self, count: int) -> None:
+        for index in range(1, count + 1):
+            distill.enqueue(self.paths, KEY, "s%d" % index, stamp(index))
+
+    def test_claim_hands_out_each_session_once(self) -> None:
+        self.fill(5)
+        first = distill.claim_batch(self.paths, self.config, BASE)
+        second = distill.claim_batch(self.paths, self.config, BASE)
+        third = distill.claim_batch(self.paths, self.config, BASE)
+        self.assertEqual([item.session_id for item in first], ["s1", "s2", "s3"])
+        self.assertEqual([item.session_id for item in second], ["s4", "s5"])
+        self.assertEqual(third, [])
+
+    def test_waiting_count_leaves_leased_out(self) -> None:
+        self.fill(5)
+        self.assertEqual(distill.waiting_count(self.paths, BASE), 5)
+        distill.claim_batch(self.paths, self.config, BASE)
+        self.assertEqual(distill.waiting_count(self.paths, BASE), 2)
+        self.assertEqual(len(distill.read_queue(self.paths)), 5)
+
+    def test_claim_expires_after_lease(self) -> None:
+        self.fill(3)
+        distill.claim_batch(self.paths, self.config, BASE)
+        self.assertEqual(distill.waiting_count(self.paths, BASE + timedelta(minutes=29, seconds=59)), 0)
+        self.assertEqual(distill.waiting_count(self.paths, BASE + timedelta(minutes=30)), 3)
+        again = distill.claim_batch(self.paths, self.config, BASE + timedelta(minutes=30))
+        self.assertEqual([item.session_id for item in again], ["s1", "s2", "s3"])
+
+    def test_done_sessions_are_not_waiting(self) -> None:
+        self.fill(2)
+        distill.claim_batch(self.paths, self.config, BASE)
+        distill.mark_done(self.paths, "s1", 9)
+        self.assertEqual(distill.waiting_count(self.paths, BASE + timedelta(hours=2)), 1)
+
+    def test_enqueue_is_refused_while_waiting_or_leased(self) -> None:
+        self.fill(1)
+        distill.claim_batch(self.paths, self.config, BASE)
+        self.assertFalse(distill.enqueue(self.paths, KEY, "s1", stamp(600)))
+        self.assertFalse(distill.enqueue(self.paths, KEY, "s1", stamp(3 * 3600)))
+        self.assertEqual(self.queued_ids(), ["s1"])
+        distill.mark_done(self.paths, "s1", 9)
+        self.assertTrue(distill.enqueue(self.paths, KEY, "s1", stamp(4 * 3600)))
+
+    def test_requeued_session_is_handed_out_again_at_once(self) -> None:
+        self.fill(1)
+        distill.claim_batch(self.paths, self.config, BASE)
+        distill.mark_done(self.paths, "s1", 9)
+        distill.enqueue(self.paths, KEY, "s1", stamp(60))
+        self.assertEqual(distill.waiting_count(self.paths, BASE + timedelta(minutes=2)), 1)
+        again = distill.claim_batch(self.paths, self.config, BASE + timedelta(minutes=2))
+        self.assertEqual([item.session_id for item in again], ["s1"])
+
+    def test_damaged_claims_file_counts_as_no_leases(self) -> None:
+        self.fill(3)
+        (self.paths.state_dir() / "distill-claims.json").write_text(
+            '{"s1": {"claimed": "not a time"}, "s2": 7, "s3": {"context_events": 4}}')
+        self.assertEqual(distill.waiting_count(self.paths, BASE), 3)
+        self.assertEqual(len(distill.claim_batch(self.paths, self.config, BASE)), 3)
+
+    def test_unreadable_claims_file_counts_as_no_leases(self) -> None:
+        self.fill(3)
+        (self.paths.state_dir() / "distill-claims.json").write_text("{broken")
+        self.assertEqual(distill.waiting_count(self.paths, BASE), 3)
+        self.assertEqual(len(distill.claim_batch(self.paths, self.config, BASE)), 3)
+
+    def test_parallel_claims_do_not_overlap(self) -> None:
+        self.fill(3)
+        context = multiprocessing.get_context("spawn")
+        results = context.Queue()
+        workers = [context.Process(target=claim_worker, args=(str(self.paths.root), results)) for _ in range(4)]
+        for worker in workers:
+            worker.start()
+        batches = [results.get(timeout=60) for _ in workers]
+        for worker in workers:
+            worker.join(60)
+        handed_out = sorted(session_id for batch in batches for session_id in batch)
+        self.assertEqual(handed_out, ["s1", "s2", "s3"])
+
+
+class InstructionTest(unittest.TestCase):
+    def test_stop_check_text(self) -> None:
+        state = {}
+        self.assertEqual(
+            distill.stop_check(state, 2),
+            "ai-memory-lite: 2 finished sessions are waiting to be distilled. Run the memory-distill skill now "
+            "in the background, then continue or finish as you were.",
+        )
+        self.assertEqual(state, {})
+
+    def test_stop_check_silent_when_empty_or_already_requested(self) -> None:
+        self.assertIsNone(distill.stop_check({}, 0))
+        self.assertIsNone(distill.stop_check({"distill_requested": True}, 2))
+        self.assertIsNotNone(distill.stop_check({"distill_requested": False}, 2))
+
+    def test_brief_instruction_text(self) -> None:
+        self.assertIsNone(distill.brief_instruction(0))
+        self.assertEqual(
+            distill.brief_instruction(3),
+            "ai-memory-lite: 3 finished sessions are waiting to be distilled. Run the memory-distill skill now "
+            "in the background, then carry on with the user's request.",
+        )

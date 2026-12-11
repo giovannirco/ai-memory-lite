@@ -12,9 +12,14 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Type
 from aiml.config import Config
 from aiml.event import SESSION_ID_PATTERN, Event, parse_ts, utc_now
 from aiml.identity import slugify_key
-from aiml.storage import FILE_MODE, MemoryPaths, append_line, confine, ensure_dir
+from aiml.storage import FILE_MODE, MemoryPaths, append_line, confine, ensure_dir, read_json, write_json_atomic
 
 IDLE_MINUTES_BEFORE_ENQUEUE = 30
+LEASE_MINUTES = 30
+STOP_INSTRUCTION = ("ai-memory-lite: {n} finished sessions are waiting to be distilled. Run the memory-distill "
+                    "skill now in the background, then continue or finish as you were.")
+BRIEF_INSTRUCTION = ("ai-memory-lite: {n} finished sessions are waiting to be distilled. Run the memory-distill "
+                     "skill now in the background, then carry on with the user's request.")
 
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -216,9 +221,66 @@ def mark_done(paths: MemoryPaths, session_id: str, events_seen: int) -> bool:
         done = max(parse_ts(utc_now()), parse_ts(waiting[0].enqueued))
         line = {"done": _format_ts(done), "events_seen": events_seen, "session_id": session_id}
         append_line(_done_file(paths), json.dumps(line, sort_keys=True))
+        claims = _read_claims(paths)
+        if session_id in claims:
+            del claims[session_id]
+            write_json_atomic(_claims_file(paths), claims)
         return True
 
 
 def events_seen(paths: MemoryPaths, session_id: str) -> int:
     matching = [line.events_seen for line in _processed_lines(paths) if line.session_id == session_id]
     return matching[-1] if matching else 0
+
+
+def _read_claims(paths: MemoryPaths) -> Dict[str, Any]:
+    path = _claims_file(paths)
+    try:
+        return read_json(path, {})
+    except ValueError:
+        return {}
+
+
+def _is_leased(entry: Any, now: datetime) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    claimed = _valid_ts(entry.get("claimed"))
+    if claimed is None:
+        return False
+    return now - claimed < timedelta(minutes=LEASE_MINUTES)
+
+
+def _unleased(queue: Sequence[QueueItem], claims: Dict[str, Any], now: datetime) -> List[QueueItem]:
+    return [item for item in queue if not _is_leased(claims.get(item.session_id), now)]
+
+
+def claim_batch(paths: MemoryPaths, config: Config, now: datetime) -> List[QueueItem]:
+    with _locked(paths):
+        queue = read_queue(paths)
+        claims = _read_claims(paths)
+        batch = _unleased(queue, claims, now)[:config.distill_max_sessions_per_run]
+        queued = {item.session_id for item in queue}
+        kept = {session_id: entry for session_id, entry in claims.items() if session_id in queued}
+        for item in batch:
+            previous = kept.get(item.session_id)
+            entry = dict(previous) if isinstance(previous, dict) else {}
+            entry["claimed"] = _format_ts(now)
+            kept[item.session_id] = entry
+        write_json_atomic(_claims_file(paths), kept)
+        return batch
+
+
+def waiting_count(paths: MemoryPaths, now: datetime) -> int:
+    return len(_unleased(read_queue(paths), _read_claims(paths), now))
+
+
+def stop_check(state: Dict[str, Any], queue_len: int) -> Optional[str]:
+    if queue_len <= 0 or state.get("distill_requested") is True:
+        return None
+    return STOP_INSTRUCTION.format(n=queue_len)
+
+
+def brief_instruction(queue_len: int) -> Optional[str]:
+    if queue_len <= 0:
+        return None
+    return BRIEF_INSTRUCTION.format(n=queue_len)
