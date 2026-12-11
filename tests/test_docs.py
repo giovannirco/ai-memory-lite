@@ -47,6 +47,7 @@ class NoticeAndReadmeTests(unittest.TestCase):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         for part in ("install --agent claude-code", "uninstall --agent claude-code", "config.json", "SECURITY.md",
                      "never add a remote", "reload context", "worklog context", "worklog write", "memory-worklog",
-                     "work log commit has not run 3 times in a row"):
+                     "work log commit has not run 3 times in a row",
+                     "your edits to `_day.md` and to the tool's task files are, staged or not"):
             self.assertIn(part, readme)
         self.assertNotIn("user.email", readme)

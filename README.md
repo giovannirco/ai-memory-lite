@@ -88,9 +88,10 @@ A later plan adds distillation of finished sessions into proposed pages that you
 
    The tool commits there with exact paths, never a folder: the hooks name the `_day.md` and the task
    files the tool wrote in the day folders `YYYY/MM/DD` of today and yesterday, and the `worklog`
-   commands name the one file they wrote. Your own files in a day folder, and what you have staged, are
-   never committed; commit them yourself. A task file is recognised by its frontmatter (`project`,
-   `sessions`, `created`, `updated`), so do not give your own files those four keys. If `worklog_root`
+   commands name the one file they wrote. Your own files in a day folder are never committed;
+   your edits to `_day.md` and to the tool's task files are, staged or not. Commit your own files
+   yourself. A task file is recognised by its frontmatter (`project`, `sessions`, `created`,
+   `updated`), so do not give your own files those four keys. If `worklog_root`
    is not inside any git repository (parent folders count), the files are written and nothing is
    committed; if a parent folder is a repository, for example a dotfiles repository in your home
    folder, the tool commits into that one. `worklog_root` may also lie inside the memory root's
