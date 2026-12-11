@@ -6,8 +6,9 @@ import os
 import stat
 from pathlib import Path
 from typing import Any, Dict, List
+from unittest import mock
 
-from aiml.adapters.base import ForeignHooksError, InstallError, apply_changes
+from aiml.adapters.base import FolderRemoval, ForeignHooksError, InstallError, apply_changes
 from aiml.adapters.claude_code import ClaudeCodeAdapter, read_managed_policy
 from tests.builders import MemoryCase
 
@@ -190,6 +191,14 @@ class InstallerTests(MemoryCase):
         self.assertTrue((self.claude / "agents" / "theirs").is_dir())
         self.assertFalse((self.claude / "skills" / "memory-demo").exists())
         self.assertFalse((self.claude / "agents" / "memory-worklog.md").exists())
+
+    def test_a_folder_that_fills_before_removal_is_an_install_error(self) -> None:
+        folder = self.claude / "skills"
+        folder.mkdir(parents=True)
+        with mock.patch.object(Path, "rmdir", side_effect=OSError(66, "Directory not empty")):
+            with self.assertRaisesRegex(InstallError, "cannot remove .*skills: Directory not empty"):
+                apply_changes([FolderRemoval(folder, "remove the empty folder", None, None)])
+        self.assertTrue(folder.is_dir())
 
     def test_someone_elses_skill_is_not_overwritten(self) -> None:
         template = self.tool / "skills" / "claude-code" / "memory-demo" / "SKILL.md.tmpl"

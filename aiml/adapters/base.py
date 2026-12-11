@@ -95,7 +95,10 @@ def apply_changes(changes: Sequence[InstallChange]) -> None:
 def _remove_empty_folder(path: Path) -> None:
     if path.is_symlink() or not path.is_dir() or any(path.iterdir()):
         return
-    path.rmdir()
+    try:
+        path.rmdir()
+    except OSError as error:
+        raise InstallError(f"cannot remove {path}: {error.strerror}") from error
 
 
 def get_adapter(name: str) -> Adapter:
