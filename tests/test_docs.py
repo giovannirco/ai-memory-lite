@@ -48,6 +48,7 @@ class NoticeAndReadmeTests(unittest.TestCase):
         for part in ("install --agent claude-code", "uninstall --agent claude-code", "config.json", "SECURITY.md",
                      "never add a remote", "reload context", "worklog context", "worklog write", "memory-worklog",
                      "work log commit has not run 3 times in a row",
-                     "your edits to `_day.md` and to the tool's task files are, staged or not"):
+                     "your edits to `_day.md` and to the tool's task files are, staged or not", "memory-distill",
+                     "pending_by_project"):
             self.assertIn(part, readme)
         self.assertNotIn("user.email", readme)

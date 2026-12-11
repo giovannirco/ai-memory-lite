@@ -237,7 +237,7 @@ class WriteDayFileTests(WorklogCase):
         self.assertEqual(month.read_text(encoding="utf-8"), "mine\n")
 
 
-BODY ="# Fix login timeout\nStatus: in-progress\n\n## Summary\nRaise the timeout.\n"
+BODY = "# Fix login timeout\nStatus: in-progress\n\n## Summary\nRaise the timeout.\n"
 NOW = "2026-03-10T15:00:00Z"
 
 

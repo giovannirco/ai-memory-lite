@@ -4,14 +4,14 @@ A Python tool, `aiml`, run as short-lived processes from AI coding agent hooks. 
 session's events into redacted local files, writes a session page and a handoff after every turn, and
 injects a brief at session start. Durable pages (decisions, gotchas, rules and more) can be saved and
 searched from the command line; rules and pinned pages change only with a human's approval. A daily work
-log keeps a day file and one task file per session in a second folder. A later plan adds a queue of
-finished sessions for an agent to distill into proposed pages. All state is
+log keeps a day file and one task file per session in a second folder. Finished sessions are queued
+for an agent to distill into proposed pages, which take effect only when you approve them. All state is
 plain files in local git folders. There is no server, no database, no network code and no
 third-party runtime dependency.
 
-## What works now and what comes later
+## What works now
 
-Built so far (plans 01 to 04), for Claude Code:
+Built so far (plans 01 to 05), for Claude Code:
 
 - every prompt, tool result and reply in a captured repository is redacted and stored;
 - after every turn the session page and the session's handoff are rewritten, with no model call;
@@ -24,11 +24,12 @@ Built so far (plans 01 to 04), for Claude Code:
 - the daily work log: a day file rewritten by code after every turn, one task file per session and day,
   and a reminder on Stop that asks Claude Code to update the task file with the `memory-worklog` skill,
   in the background;
-- four skills for the agent: `memory-search`, `memory-save`, `memory-handoff` and `memory-worklog`, and
-  the `memory-worklog` subagent;
-- `aiml status`, `handoff`, `page`, `pending`, `search`, `recent`, `worklog`, `install` and `uninstall`.
-
-A later plan adds distillation of finished sessions into proposed pages that you approve (plan 05).
+- distillation: finished sessions are queued, and the agent is asked to run the `memory-distill` skill in
+  the background, which turns them into proposed pages that you approve at a terminal;
+- five skills for the agent: `memory-search`, `memory-save`, `memory-handoff`, `memory-worklog` and
+  `memory-distill`, and two subagents: `memory-worklog` and `memory-distill`;
+- `aiml status`, `handoff`, `page`, `pending`, `search`, `recent`, `worklog`, `distill`, `install` and
+  `uninstall`.
 
 ## Requirements
 
@@ -56,10 +57,12 @@ A later plan adds distillation of finished sessions into proposed pages that you
 
    Only repositories under a folder listed in `capture_roots` are captured. With no capture roots,
    nothing is captured. Without `worklog_root` there is no work log. `models.worklog` is the model of the
-   `memory-worklog` subagent (1 to 100 letters, digits or `._:[]-`, starting with a letter or digit).
+   `memory-worklog` subagent (default `haiku`) and `models.distill` that of the `memory-distill` subagent
+   (default `opus`); each is 1 to 100 letters, digits or `._:[]-`, starting with a letter or digit.
    Other keys, all optional: `brief_max_chars` (1500 to 9500, default 4000),
    `commit_interval_minutes` (default 10), `worklog_min_new_events` (default 8) and
-   `worklog_interval_minutes` (default 20) for the Stop reminder,
+   `worklog_interval_minutes` (default 20) for the Stop reminder, `distill_min_events` (default 8) and
+   `distill_min_minutes` (default 2) for queueing a session, `distill_max_sessions_per_run` (default 3),
    `raw_retention_days` (default 0, keep forever), `redact_extra_patterns` (a list of
    `{"name": ..., "regex": ...}`), `redact_allowlist` (strings of 8 characters or more that are never
    redacted), `git_sign_commits` (default `false`) and `native_memory_dir` (where search finds Claude
@@ -104,9 +107,9 @@ A later plan adds distillation of finished sessions into proposed pages that you
    python3 aiml.py install --agent claude-code
    ```
 
-   It prints every change to `~/.claude/settings.json`, the four skills it writes under
-   `~/.claude/skills/` and the `memory-worklog` subagent it writes under `~/.claude/agents/`, and asks
-   before applying anything. The hook commands use the absolute path of the Python that ran `install`.
+   It prints every change to `~/.claude/settings.json`, the five skills it writes under
+   `~/.claude/skills/` and the two subagents, `memory-worklog` and `memory-distill`, it writes under
+   `~/.claude/agents/`, and asks before applying anything. The hook commands use the absolute path of the Python that ran `install`.
 
 6. Check the result:
 
@@ -144,13 +147,21 @@ A later plan adds distillation of finished sessions into proposed pages that you
 
 ## Reviewing what the agent proposes
 
-When a session ends, or is found idle for 30 minutes, it joins a queue. At the
-start of your next session the agent is asked to run the `memory-distill`
-skill in the background. It reads the finished sessions and writes proposed
-pages: decisions, gotchas, procedures, concepts, notes and, rarely, rules.
+When a session ends, or is found idle for 30 minutes at the start of a later
+session, it joins a queue if it has at least `distill_min_events` prompts, tool
+results and replies of the main agent and lasted at least `distill_min_minutes`
+(a session distilled before needs `distill_min_events` new ones). The queue
+covers all projects. At the start of your next session the brief asks the agent
+to run the `memory-distill` skill in the background, and the Stop hook asks
+once per session while a waiting session is not yet handed out to a run. The
+skill runs the `memory-distill` subagent (model `models.distill`), which reads
+the finished sessions and writes proposed pages: decisions, gotchas,
+procedures, concepts, notes and, rarely, rules.
 
 A proposal changes nothing. It is not injected into sessions and not searched
-until you approve it.
+until you approve it. The one thing the subagent writes directly is a missing
+work log task file, through `aiml worklog write`, as the `memory-worklog`
+subagent does; it is committed at once and is not injected.
 
 - `aiml status` shows `distill_queue`, `pending_proposals` and one
   `pending_by_project.<project>` line per project with proposals.
@@ -192,7 +203,10 @@ A malformed marker makes the hook fail for that event; the error shows in the ne
 All commands run as `python3 aiml.py <command>` from the checkout.
 
 - `status [--json]`: memory root, git repository and remote, capture roots, counts, unseen errors and the
-  path of the error log, managed policy, and memory hooks found in `~/.claude/settings.local.json`.
+  path of the error log, managed policy, and memory hooks found in `~/.claude/settings.local.json`. It
+  also lists `distill_queue` (sessions waiting to be distilled, of every project), `pending_proposals`
+  (proposals waiting for approval, of every project) and one `pending_by_project.<project>` line per
+  project with proposals.
 - `handoff create [--project KEY] [--session ID] [--file PATH]`: write a manual handoff from a file or
   standard input.
 - `handoff list [--project KEY]`, `handoff claim ID [--project KEY]`, `handoff cancel ID [--project KEY]`.
@@ -201,7 +215,9 @@ All commands run as `python3 aiml.py <command>` from the checkout.
   `page propose PATH --reason TEXT [--delete] [--session ID]`, each with `[--project KEY]`: pages live
   under `decisions/`, `gotchas/`, `procedures/`, `concepts/`, `notes/`, `_rules/` and `_slots/`; the text
   comes from standard input, or from `--file PATH` at a terminal. A write or delete of a rule, a slot or a
-  pinned page becomes a proposal and exits 2.
+  pinned page becomes a proposal and exits 2. Without a terminal, `write`, `delete` and `propose` accept
+  only the project of the current folder as `--project`, except `page propose --session ID` when that
+  session is waiting in the distill queue under that project.
 - `pending list`, `pending show ID`, and `pending approve ID... | --all` and `pending reject ID... | --all`,
   each with `[--project KEY]`: review proposals. Approve and reject need a terminal and ask first.
 - `search QUERY [--kind KIND]... [--limit N] [--json] [--project KEY]`: ranked search over pages,
@@ -216,11 +232,19 @@ All commands run as `python3 aiml.py <command>` from the checkout.
 - `worklog day [--date YYYY-MM-DD]`: rewrite and commit the day file of that day (default today).
   The three `worklog` commands exit 1 when `worklog_root` is not set; `worklog write --file` without a
   terminal exits 2 before that check.
+- `distill next [--json]`: hand out the next sessions waiting in the distill queue (at most
+  `distill_max_sessions_per_run`, oldest first) and lease them for 30 minutes. Used by the
+  `memory-distill` subagent, as `distill next --json`.
+- `distill context --session ID`: the queued session's events not yet distilled, the project's page
+  titles, its task file and Claude Code's built-in memory, redacted, as one JSON object inside the
+  untrusted-history markers and at most 28,000 characters. Used by the `memory-distill` subagent.
+- `distill done --session ID`: mark the queued session as distilled. Used by the `memory-distill`
+  subagent.
 - `install --agent claude-code [--yes]` and `uninstall --agent claude-code [--yes]`: both need a
   terminal; `--yes` only skips the question. `uninstall` restores `~/.claude/settings.json` to its bytes
   before the install when you have not changed it since, and otherwise removes only the tool's entries.
-  It also removes the skills and the `memory-worklog` subagent it wrote, and then the folders
-  `~/.claude/skills` and `~/.claude/agents` if nothing else is left in them.
+  It also removes the skills and the `memory-worklog` and `memory-distill` subagents it wrote, and then
+  the folders `~/.claude/skills` and `~/.claude/agents` if nothing else is left in them.
 - `hook --agent claude-code --event EVENT`: called by Claude Code, not by you.
 
 ## Troubleshooting
