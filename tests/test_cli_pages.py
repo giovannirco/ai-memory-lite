@@ -1013,7 +1013,8 @@ class NativeScopeTests(unittest.TestCase):
     def test_snippet_window_starting_at_a_secret_value_is_redacted(self) -> None:
         (self.fx.home / "native" / "MEMORY.md").write_text(
             "# Project memory\n\n" + " ".join("w%d" % index for index in range(30))
-            + " password: Hunter2Hunter2xyz a b c d e pnpm " + " ".join("v%d" % index for index in range(30)) + "\n", encoding="utf-8")
+            + " password: Hunter2Hunter2xyz a b c d e pnpm " + " ".join("v%d" % index for index in range(30)) + "\n",
+            encoding="utf-8")
         for extra in ((), ("--json",)):
             code, out, _ = run_main("search", "pnpm", *extra)
             self.assertEqual(code, 0)
