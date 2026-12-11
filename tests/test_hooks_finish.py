@@ -283,7 +283,7 @@ class FinishEventTests(MemoryCase):
             self.run_event(EventKind.SESSION_END, "2026-12-10T14:02:00Z", source="logout")
         self.assertEqual(health.read_new_errors(self.paths), 1)
         logged = self.paths.errors_log().read_text(encoding="utf-8")
-        self.assertIn("unstaged after a git write left running failed", logged)
+        self.assertIn("recovered after a git write left running: projects/api/sessions/x.md", logged)
         self.assertIn("projects/api/sessions/x.md", logged)
 
     def test_a_commit_budget_below_the_floor_is_skipped_silently(self) -> None:
@@ -299,8 +299,21 @@ class FinishEventTests(MemoryCase):
         text = " ".join(words[index % len(words)] + str(index % 97) for index in range(40000))
         page = self.paths.sessions_dir("api") / "2026-12-10-near-cap.md"
         write_atomic(page, text[:SCAN_MAX_BYTES - 100])
-        result = gitrepo.commit_paths(repo_root=self.root, pathspecs=[self.paths.sessions_dir("api")],
-                                      message="capture(api): session near-cap", lock_file=self.paths.commit_lock(),
-                                      redactor=Redactor(), timeout=hooks.COMMIT_MIN_SECONDS)
+        real_monotonic = time.monotonic
+        skew = [0.0]
+        charged: List[int] = []
+
+        class SizeChargingRedactor(Redactor):
+            def find(self, text: str) -> list:
+                charged.append(len(text))
+                skew[0] += len(text) * 0.2 / SCAN_MAX_BYTES
+                return []
+
+        with mock.patch.object(time, "monotonic", lambda: real_monotonic() + skew[0]):
+            result = gitrepo.commit_paths(repo_root=self.root, pathspecs=[self.paths.sessions_dir("api")],
+                                          message="capture(api): session near-cap",
+                                          lock_file=self.paths.commit_lock(), redactor=SizeChargingRedactor(),
+                                          timeout=hooks.COMMIT_MIN_SECONDS)
+        self.assertEqual(charged, [SCAN_MAX_BYTES - 100])
         self.assertEqual(result.reason, "committed")
         self.assertIn("projects/api/sessions/2026-12-10-near-cap.md", git_tracked(self.root))
