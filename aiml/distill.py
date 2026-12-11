@@ -19,11 +19,13 @@ from aiml.frontmatter import FrontmatterError
 from aiml.identity import find_repo_root, slugify_key
 from aiml.native_memory import find_native_memory_dir, read_native_entries
 from aiml.redact import Redactor
-from aiml.storage import FILE_MODE, MemoryPaths, append_line, confine, ensure_dir, read_json, write_json_atomic
+from aiml.storage import (FILE_MODE, MemoryPaths, append_line, confine, ensure_dir, read_json, write_atomic,
+                          write_json_atomic)
 
 IDLE_MINUTES_BEFORE_ENQUEUE = 30
 LEASE_MINUTES = 30
 POISON_ATTEMPTS = 3
+COMPACT_MIN_LINES = 1000
 SWEEP_WINDOW_DAYS = 7
 STOP_INSTRUCTION = ("ai-memory-lite: {n} finished sessions are waiting to be distilled. Run the memory-distill "
                     "skill now in the background, then continue or finish as you were.")
@@ -44,6 +46,7 @@ CONTEXT_EVENTS_MIN_CHARS = 12000
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _SCAN_CHECK_EVERY = 256
 _LEASE_TOKEN_BYTES = 12
+_STAMP = re.compile(r"\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\dZ")
 _COUNT_CHUNK_BYTES = 1024 * 1024
 _HEREDOC_DELIMITERS = ("AIML_PAGE", "AIML_TASK")
 _PENDING_PREFIX = "_pending/"
@@ -146,7 +149,7 @@ def should_enqueue(events: Sequence[Event], config: Config, already_seen: int = 
 
 def _read_objects(path: Path) -> List[Dict[str, Any]]:
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_bytes().decode("utf-8", errors="replace")
     except FileNotFoundError:
         return []
     objects = []
@@ -167,6 +170,10 @@ def _valid_ts(value: Any) -> Optional[datetime]:
         return None
 
 
+def _is_stamp(value: Any) -> bool:
+    return isinstance(value, str) and _STAMP.fullmatch(value) is not None
+
+
 def _valid_session_id(value: Any) -> bool:
     return isinstance(value, str) and re.fullmatch(SESSION_ID_PATTERN, value) is not None
 
@@ -181,7 +188,7 @@ def _queue_entries(paths: MemoryPaths) -> List[QueueItem]:
             continue
         if not isinstance(project_key, str) or slugify_key(project_key) != project_key:
             continue
-        if _valid_ts(enqueued) is None:
+        if not _is_stamp(enqueued):
             continue
         entries.append(QueueItem(project_key=project_key, session_id=session_id, enqueued=enqueued))
     return entries
@@ -197,18 +204,17 @@ def _processed_lines(paths: MemoryPaths) -> List[_Processed]:
             continue
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             continue
-        if _valid_ts(done) is None:
+        if not _is_stamp(done):
             continue
         lines.append(_Processed(session_id=session_id, done=done, events_seen=count))
     return lines
 
 
-def _latest_done(processed: Sequence[_Processed]) -> Dict[str, datetime]:
-    latest: Dict[str, datetime] = {}
+def _latest_done(processed: Sequence[_Processed]) -> Dict[str, str]:
+    latest: Dict[str, str] = {}
     for line in processed:
-        done = parse_ts(line.done)
-        if line.session_id not in latest or done > latest[line.session_id]:
-            latest[line.session_id] = done
+        if line.session_id not in latest or line.done > latest[line.session_id]:
+            latest[line.session_id] = line.done
     return latest
 
 
@@ -220,11 +226,11 @@ def _waiting(entries: Sequence[QueueItem], processed: Sequence[_Processed]) -> L
         if entry.session_id in listed:
             continue
         done = latest.get(entry.session_id)
-        if done is not None and done >= parse_ts(entry.enqueued):
+        if done is not None and done >= entry.enqueued:
             continue
         listed.add(entry.session_id)
         waiting.append(entry)
-    return sorted(waiting, key=lambda item: parse_ts(item.enqueued))
+    return sorted(waiting, key=lambda item: item.enqueued)
 
 
 def read_queue(paths: MemoryPaths) -> List[QueueItem]:
@@ -239,18 +245,31 @@ def _format_ts(value: datetime) -> str:
     return value.strftime(_TS_FORMAT)
 
 
+def _enqueue_unlocked(paths: MemoryPaths, project_key: str, session_id: str, now: str,
+                      processed: Sequence[_Processed]) -> bool:
+    if any(item.session_id == session_id for item in _waiting(_queue_entries(paths), processed)):
+        return False
+    enqueued = _format_ts(parse_ts(now))
+    done = _latest_done(processed).get(session_id)
+    if done is not None and done >= enqueued:
+        enqueued = _format_ts(parse_ts(done) + timedelta(seconds=1))
+    line = {"enqueued": enqueued, "project_key": project_key, "session_id": session_id}
+    append_line(_queue_file(paths), json.dumps(line, sort_keys=True))
+    return True
+
+
 def enqueue(paths: MemoryPaths, project_key: str, session_id: str, now: str) -> bool:
     with _locked(paths):
+        return _enqueue_unlocked(paths, project_key, session_id, now, _processed_lines(paths))
+
+
+def enqueue_if_due(paths: MemoryPaths, config: Config, project_key: str, session_id: str, events: Sequence[Event],
+                   now: str) -> bool:
+    with _locked(paths):
         processed = _processed_lines(paths)
-        if any(item.session_id == session_id for item in _waiting(_queue_entries(paths), processed)):
+        if not should_enqueue(events, config, _seen_counts(processed).get(session_id, 0)):
             return False
-        enqueued = parse_ts(now)
-        done = _latest_done(processed).get(session_id)
-        if done is not None and done >= enqueued:
-            enqueued = done + timedelta(seconds=1)
-        line = {"enqueued": _format_ts(enqueued), "project_key": project_key, "session_id": session_id}
-        append_line(_queue_file(paths), json.dumps(line, sort_keys=True))
-        return True
+        return _enqueue_unlocked(paths, project_key, session_id, now, processed)
 
 
 def _waiting_item(paths: MemoryPaths, session_id: str) -> Optional[QueueItem]:
@@ -258,9 +277,42 @@ def _waiting_item(paths: MemoryPaths, session_id: str) -> Optional[QueueItem]:
 
 
 def _append_done(paths: MemoryPaths, item: QueueItem, events_seen: int) -> None:
-    done = max(parse_ts(utc_now()), parse_ts(item.enqueued))
-    line = {"done": _format_ts(done), "events_seen": events_seen, "session_id": item.session_id}
+    line = {"done": max(utc_now(), item.enqueued), "events_seen": events_seen, "session_id": item.session_id}
     append_line(_done_file(paths), json.dumps(line, sort_keys=True))
+    _compact(paths)
+
+
+def _raw_session_ids(paths: MemoryPaths) -> Set[str]:
+    found: Set[str] = set()
+    for project_key in _raw_project_keys(paths):
+        try:
+            with os.scandir(paths.raw_dir(project_key)) as entries:
+                found.update(session_id for session_id in map(_session_id_of, entries) if session_id is not None)
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def _rewrite_lines(path: Path, lines: Sequence[Dict[str, Any]]) -> None:
+    write_atomic(path, "".join(json.dumps(line, sort_keys=True) + "\n" for line in lines))
+
+
+def _compact(paths: MemoryPaths) -> None:
+    entries = _queue_entries(paths)
+    processed = _processed_lines(paths)
+    if len(entries) + len(processed) < COMPACT_MIN_LINES:
+        return
+    waiting = _waiting(entries, processed)
+    keep = _raw_session_ids(paths) | {item.session_id for item in waiting}
+    latest: Dict[str, _Processed] = {}
+    for line in processed:
+        if line.session_id in keep and (line.session_id not in latest or line.done >= latest[line.session_id].done):
+            latest[line.session_id] = line
+    _rewrite_lines(_queue_file(paths), [{"enqueued": item.enqueued, "project_key": item.project_key,
+                                         "session_id": item.session_id} for item in waiting])
+    _rewrite_lines(_done_file(paths), [{"done": line.done, "events_seen": line.events_seen,
+                                        "session_id": line.session_id}
+                                       for line in sorted(latest.values(), key=lambda line: line.done)])
 
 
 def _drop_claim(paths: MemoryPaths, session_id: str) -> None:
@@ -392,25 +444,27 @@ def _idle_events(paths: MemoryPaths, config: Config, project_key: str, session_i
 
 
 def _sweep(paths: MemoryPaths, config: Config, now: datetime, stop_at: Optional[float],
-           queued: List[str]) -> None:
+           budget_seconds: Optional[float], queued: List[str]) -> None:
     processed = _processed_lines(paths)
     waiting = {item.session_id for item in _waiting(_queue_entries(paths), processed)}
     seen_counts = _seen_counts(processed)
+    if budget_seconds is not None:
+        stop_at = time.monotonic() + budget_seconds
     for project_key, session_id in _recent_sessions(paths, waiting, now, stop_at):
         _check_stop(stop_at)
         seen = seen_counts.get(session_id, 0)
         events = _idle_events(paths, config, project_key, session_id, seen, now, stop_at)
         if not events or not should_enqueue(events, config, seen):
             continue
-        if enqueue(paths, project_key, session_id, _format_ts(now)):
+        if enqueue_if_due(paths, config, project_key, session_id, events, _format_ts(now)):
             queued.append(session_id)
 
 
-def sweep_idle_sessions(paths: MemoryPaths, config: Config, now: datetime, *,
-                        stop_at: Optional[float] = None) -> int:
+def sweep_idle_sessions(paths: MemoryPaths, config: Config, now: datetime, *, stop_at: Optional[float] = None,
+                        budget_seconds: Optional[float] = None) -> int:
     queued: List[str] = []
     try:
-        _sweep(paths, config, now, stop_at, queued)
+        _sweep(paths, config, now, stop_at, budget_seconds, queued)
     except _SweepStopped:
         health.log_error(paths, "distill.sweep", RuntimeError("sweep stopped at its time limit"))
     return len(queued)

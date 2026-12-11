@@ -182,6 +182,43 @@ class QueueTest(DistillTestCase):
         self.assertEqual(self.queued_ids(), ["s2"])
         self.assertEqual(distill.events_seen(self.paths, "s1"), 4)
 
+    def test_a_bad_byte_in_the_queue_files_skips_only_its_line(self) -> None:
+        distill.enqueue(self.paths, KEY, "s1", stamp(0))
+        with self.queue_file.open("ab") as handle:
+            handle.write(b'{"enqueued": "2026-12-10T14:00:00Z", "project_key": "acme-\xff", "session_id": "s9"}\n')
+        with self.done_file.open("ab") as handle:
+            handle.write(b"\xfe\xff not json\n")
+        distill.enqueue(self.paths, KEY, "s2", stamp(60))
+        self.assertEqual(self.queued_ids(), ["s1", "s2"])
+
+    def test_enqueue_if_due_counts_against_the_seen_count_on_disk(self) -> None:
+        distill.enqueue(self.paths, KEY, "s1", stamp(0))
+        self.assertTrue(distill.mark_done(self.paths, "s1", 8))
+        self.assertFalse(distill.enqueue_if_due(self.paths, self.config, KEY, "s1", make_events(15, 20), stamp(900)))
+        self.assertEqual(self.queued_ids(), [])
+        self.assertTrue(distill.enqueue_if_due(self.paths, self.config, KEY, "s1", make_events(16, 20), stamp(900)))
+        self.assertEqual(self.queued_ids(), ["s1"])
+
+    def test_marking_done_compacts_the_queue_files_above_the_threshold(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s1"))
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s2"))
+        with mock.patch.object(distill, "COMPACT_MIN_LINES", 4):
+            for session_id, offset in (("s1", 0), ("s2", 10), ("gone", 20)):
+                distill.enqueue(self.paths, KEY, session_id, stamp(offset))
+            self.assertTrue(distill.mark_done(self.paths, "s1", 8))
+            distill.enqueue(self.paths, KEY, "s1", stamp(600))
+            self.assertTrue(distill.mark_done(self.paths, "s1", 16))
+            self.assertEqual([json.loads(line)["session_id"] for line in self.queue_file.read_text().splitlines()],
+                             ["s2", "gone"])
+            self.assertTrue(distill.mark_done(self.paths, "gone", 3))
+        self.assertEqual([json.loads(line)["session_id"] for line in self.queue_file.read_text().splitlines()], ["s2"])
+        done = [json.loads(line) for line in self.done_file.read_text().splitlines()]
+        self.assertEqual([(line["session_id"], line["events_seen"]) for line in done], [("s1", 16)])
+        self.assertEqual(self.queued_ids(), ["s2"])
+        self.assertEqual(distill.events_seen(self.paths, "s1"), 16)
+        self.assertTrue(distill.enqueue(self.paths, KEY, "s1", stamp(1200)))
+        self.assertEqual(self.queued_ids(), ["s2", "s1"])
+
     def test_queue_file_linked_outside_the_root_is_refused(self) -> None:
         outside = self.base / "outside.jsonl"
         self.queue_file.symlink_to(outside)

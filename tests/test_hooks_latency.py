@@ -144,5 +144,49 @@ class SweepLatencyTests(unittest.TestCase):
         self.assertIn("sweep stopped at its time limit", self.paths.errors_log().read_text())
 
 
+QUEUE_FILE_LINES = 10000
+QUEUE_STOP_BOUND_SECONDS = 0.15
+QUEUE_START_BOUND_SECONDS = 0.4
+
+
+class QueueFileLatencyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        base = support.isolate_environment(self)
+        self.paths = support.make_memory_root(base / "memory")
+        self.config = support.make_config(self.paths.root, capture_roots=(base / "work",))
+        work = base / "work" / "api"
+        (work / ".git").mkdir(parents=True)
+        (work / MARKER_FILENAME).write_text(json.dumps({"project": "api", "capture": True}), encoding="utf-8")
+        self.cwd = str(work)
+        queued = []
+        done = []
+        for number in range(QUEUE_FILE_LINES):
+            moment = NOW - timedelta(days=400) + timedelta(minutes=number)
+            session_id = "old%05d" % number
+            queued.append(json.dumps({"enqueued": stamp(moment), "project_key": "api", "session_id": session_id}))
+            done.append(json.dumps({"done": stamp(moment + timedelta(seconds=30)), "events_seen": 12,
+                                    "session_id": session_id}))
+        state = self.paths.state_dir()
+        ensure_dir(state)
+        (state / "distill-queue.jsonl").write_text("\n".join(queued) + "\n", encoding="utf-8")
+        (state / "distilled.jsonl").write_text("\n".join(done) + "\n", encoding="utf-8")
+        hooks.handle_event(make_event(EventKind.SESSION_START, stamp(NOW), session_id="live", cwd=self.cwd,
+                                      source="startup"), self.config)
+
+    def _timed(self, event: Event) -> float:
+        begin = time.monotonic()
+        hooks.handle_event(event, self.config, 2.0)
+        return time.monotonic() - begin
+
+    def test_stop_and_session_start_stay_fast_with_ten_thousand_queue_lines(self) -> None:
+        stops = [self._timed(make_event(EventKind.ASSISTANT_TEXT, stamp(NOW + timedelta(seconds=number)),
+                                        session_id="live", cwd=self.cwd, text="done")) for number in range(3)]
+        starts = [self._timed(make_event(EventKind.SESSION_START, stamp(NOW), session_id="n%02d" % number,
+                                         cwd=self.cwd, source="startup")) for number in range(3)]
+        self.assertEqual(distill.read_queue(self.paths), [])
+        self.assertLess(sorted(stops)[1], QUEUE_STOP_BOUND_SECONDS)
+        self.assertLess(sorted(starts)[1], QUEUE_START_BOUND_SECONDS)
+
+
 if __name__ == "__main__":
     unittest.main()

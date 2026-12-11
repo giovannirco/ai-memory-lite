@@ -200,8 +200,8 @@ def _route(event: Event, ignored: bool, identity: ProjectIdentity, state: Dict[s
     if event.kind is EventKind.SESSION_START:
         capture.append_event(paths, key, event)
         _prune(paths, config, now)
-        stop_at = time.monotonic() + SWEEP_MAX_SECONDS
-        _guard(paths, "distill.sweep", lambda: distill.sweep_idle_sessions(paths, config, now, stop_at=stop_at), 0)
+        _guard(paths, "distill.sweep",
+               lambda: distill.sweep_idle_sessions(paths, config, now, budget_seconds=SWEEP_MAX_SECONDS), 0)
         if event.source == "compact":
             return HookResult(inject=_compact_text(paths, key, event, now, deadline))
         return HookResult(inject=_brief(paths, key, event, state, state_file, config, now, deadline))
@@ -426,10 +426,7 @@ def _brief_instructions(queue_len: int) -> Tuple[str, ...]:
 
 def _enqueue_for_distill(event: Event, state: Dict[str, Any], events: Sequence[Event], config: Config,
                          paths: MemoryPaths) -> bool:
-    already = distill.events_seen(paths, event.session_id)
-    if not distill.should_enqueue(events, config, already):
-        return False
-    return distill.enqueue(paths, state["project_key"], event.session_id, event.ts)
+    return distill.enqueue_if_due(paths, config, state["project_key"], event.session_id, events, event.ts)
 
 
 def _distill_stop_reason(event: Event, state: Dict[str, Any], paths: MemoryPaths) -> Optional[str]:
