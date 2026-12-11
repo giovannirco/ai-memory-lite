@@ -120,6 +120,28 @@ class ErrorLogTests(MemoryCase):
         self.assertFalse(health.is_skipped_session(self.paths, "s-1"))
 
 
+class LinkedStateTests(MemoryCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.outside = self.tmp / "outside"
+        self.outside.mkdir()
+        os.symlink(self.outside, self.root / "local")
+
+    def test_a_linked_state_folder_never_crashes_health_or_status(self) -> None:
+        self.assertFalse(health.is_skipped_session(self.paths, "s-1"))
+        self.assertEqual(health.health_lines(self.paths, self.config, False, False), [DAMAGED])
+        report = health.status_report(self.paths, self.config)
+        self.assertTrue(report["state_folder_unsafe"])
+        self.assertIsNone(report["errors_log"])
+        self.assertEqual(list(self.outside.iterdir()), [])
+
+    def test_a_safe_state_folder_is_reported_as_such(self) -> None:
+        (self.root / "local").unlink()
+        report = health.status_report(self.paths, self.config)
+        self.assertFalse(report["state_folder_unsafe"])
+        self.assertEqual(report["errors_log"], str(self.root / "local" / "state" / "errors.log"))
+
+
 class CoverageTests(MemoryCase):
     def setUp(self) -> None:
         super().setUp()

@@ -15,7 +15,7 @@ TEMP_FILE_PREFIX = ".aiml-tmp."
 _GITIGNORE_LINE = "local/"
 
 
-class ConfinementError(Exception):
+class ConfinementError(ValueError):
     pass
 
 
@@ -41,7 +41,7 @@ class MemoryPaths:
     root: Path
 
     def projects_dir(self) -> Path:
-        return self.root / "projects"
+        return confine(self.root, self.root / "projects")
 
     def project_dir(self, key: str) -> Path:
         return confine(self.root, self.projects_dir() / _require_component(key))
@@ -59,25 +59,37 @@ class MemoryPaths:
         return confine(self.root, self.project_dir(key) / "_pending")
 
     def local_dir(self) -> Path:
-        return self.root / "local"
+        return confine(self.root, self.root / "local")
+
+    def raw_root(self) -> Path:
+        return confine(self.root, self.local_dir() / "raw")
 
     def raw_dir(self, key: str) -> Path:
-        return confine(self.root, self.local_dir() / "raw" / _require_component(key))
+        return confine(self.root, self.raw_root() / _require_component(key))
 
     def raw_file(self, key: str, session_id: str) -> Path:
         return confine(self.root, self.raw_dir(key) / f"{_require_component(session_id)}.jsonl")
 
     def state_dir(self) -> Path:
-        return self.local_dir() / "state"
+        return confine(self.root, self.local_dir() / "state")
 
     def session_state_file(self, session_id: str) -> Path:
         return confine(self.root, self.state_dir() / "sessions" / f"{_require_component(session_id)}.json")
 
     def errors_log(self) -> Path:
-        return self.state_dir() / "errors.log"
+        return confine(self.root, self.state_dir() / "errors.log")
+
+    def health_file(self) -> Path:
+        return confine(self.root, self.state_dir() / "health.json")
+
+    def skipped_sessions_file(self) -> Path:
+        return confine(self.root, self.state_dir() / "skipped-sessions.txt")
 
     def commit_lock(self) -> Path:
-        return self.state_dir() / "commit.lock"
+        return confine(self.root, self.state_dir() / "commit.lock")
+
+    def gitignore_file(self) -> Path:
+        return confine(self.root, self.root / ".gitignore")
 
 
 def ensure_dir(path: Path) -> None:
@@ -166,7 +178,7 @@ def write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
 
 def update_json(path: Path, changes: Dict[str, Any]) -> Dict[str, Any]:
     ensure_dir(path.parent)
-    lock_path = path.parent / f"{path.name}.lock"
+    lock_path = confine(path.parent, path.parent / f"{path.name}.lock")
     fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, FILE_MODE)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -183,10 +195,12 @@ def update_json(path: Path, changes: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def ensure_memory_root(paths: MemoryPaths) -> None:
+    gitignore = paths.gitignore_file()
+    raw_root = paths.raw_root()
+    state_dir = paths.state_dir()
     ensure_dir(paths.projects_dir())
-    ensure_dir(paths.local_dir() / "raw")
-    ensure_dir(paths.state_dir())
-    gitignore = paths.root / ".gitignore"
+    ensure_dir(raw_root)
+    ensure_dir(state_dir)
     if not gitignore.exists():
         write_atomic(gitignore, _GITIGNORE_LINE + "\n")
         return

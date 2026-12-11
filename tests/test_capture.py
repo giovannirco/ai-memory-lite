@@ -264,6 +264,14 @@ class RawFileTests(unittest.TestCase):
         self.assertEqual(list_session_ids(self.paths, "acme-api"), ["s1", "s2"])
         self.assertEqual(list_project_keys(self.paths), ["acme-api", "billing", "pages-only"])
 
+    def test_symlinked_project_folders_are_not_listed(self) -> None:
+        outside = self.paths.root.parent / "outside"
+        (outside / "evil").mkdir(parents=True)
+        append_event(self.paths, "acme-api", make_event(session_id="s1"))
+        os.symlink(outside / "evil", self.paths.projects_dir() / "linked")
+        os.symlink(outside / "evil", self.paths.local_dir() / "raw" / "linked-raw")
+        self.assertEqual(list_project_keys(self.paths), ["acme-api"])
+
     def test_prune_raw_removes_only_files_older_than_the_retention(self) -> None:
         now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
         for session_id, age_days in (("old", 31), ("edge", 29), ("new", 0)):

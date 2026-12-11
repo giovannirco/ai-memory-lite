@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import IO, Dict, List, Optional, Sequence, Tuple
 
 from aiml.redact import Redactor
-from aiml.storage import FILE_MODE, TEMP_FILE_PREFIX, ensure_dir, read_json, write_json_atomic
+from aiml.storage import FILE_MODE, TEMP_FILE_PREFIX, confine, ensure_dir, read_json, write_json_atomic
 
 GIT_TIMEOUT_SECONDS = 1.5
 TERMINATE_GRACE_SECONDS = 0.5
@@ -337,7 +337,7 @@ def commit_paths(
             return CommitResult(False, "locked")
         except OSError as err:
             raise GitError("cannot take commit lock " + str(lock_file) + ": " + str(err)) from err
-        record_file = lock_file.parent / PENDING_RECORD_NAME
+        record_file = confine(lock_file.parent, lock_file.parent / PENDING_RECORD_NAME)
         try:
             landed, unstaged = _recover(root, record_file, deadline)
         except _GitTimeout:

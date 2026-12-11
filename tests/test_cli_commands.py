@@ -87,6 +87,24 @@ class StatusTests(CommandCase):
         code, out, _ = self.run_cli(["status", "--json"])
         self.assertEqual((code, json.loads(out)["health_state_damaged"]), (0, True))
 
+    def test_a_linked_state_folder_is_reported_not_crashed_on(self) -> None:
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        os.symlink(outside, self.root / "local")
+        code, out, err = self.run_cli(["status"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("state_folder_unsafe: yes\n", out)
+        self.assertIn("errors_log: none\n", out)
+        code, out, _ = self.run_cli(["status", "--json"])
+        self.assertEqual((code, json.loads(out)["state_folder_unsafe"]), (0, True))
+        code, out, err = self.run_cli(["handoff", "create", "--project", "api"], "A note.")
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        payload = json.dumps({"session_id": "sess-0001", "cwd": str(self.repo), "source": "startup"})
+        self.assertEqual(self.run_cli(["hook", "--agent", "claude-code", "--event", "session-start"], payload)[:2],
+                         (0, "{}\n"))
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_unreadable_managed_policy_is_listed(self) -> None:
         self.assertIn("claude_code.managed_policy.unreadable: none\n", self.run_cli(["status"])[1])
         policy = self.tmp / "managed-settings.json"

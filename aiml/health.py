@@ -10,7 +10,8 @@ from aiml import capture, gitrepo
 from aiml.config import Config
 from aiml.event import parse_ts, utc_now
 from aiml.redact import Redactor
-from aiml.storage import MemoryPaths, append_bytes, append_line, ensure_dir, read_json, update_json, write_json_atomic
+from aiml.storage import (ConfinementError, MemoryPaths, append_bytes, append_line, ensure_dir, read_json, update_json,
+                          write_json_atomic)
 
 COVERAGE_WINDOW_DAYS = 7
 COVERAGE_SETTLE_MINUTES = 10
@@ -27,14 +28,6 @@ _UNPRINTABLE_MESSAGE = "(message could not be read)"
 
 class HealthStateError(ValueError):
     pass
-
-
-def _health_file(paths: MemoryPaths) -> Path:
-    return paths.state_dir() / "health.json"
-
-
-def _skipped_file(paths: MemoryPaths) -> Path:
-    return paths.state_dir() / "skipped-sessions.txt"
 
 
 def claude_projects_dir() -> Path:
@@ -67,7 +60,7 @@ def log_error(paths: MemoryPaths, where: str, error: BaseException) -> None:
 
 def _read_state(paths: MemoryPaths) -> Dict[str, Any]:
     try:
-        return read_json(_health_file(paths), {})
+        return read_json(paths.health_file(), {})
     except (OSError, ValueError) as error:
         raise HealthStateError(f"health state cannot be read: {error}") from error
 
@@ -94,9 +87,9 @@ def read_new_errors(paths: MemoryPaths) -> int:
 
 def _replace_damaged_state(paths: MemoryPaths, changes: Dict[str, Any]) -> None:
     try:
-        update_json(_health_file(paths), changes)
+        update_json(paths.health_file(), changes)
     except ValueError:
-        write_json_atomic(_health_file(paths), changes)
+        write_json_atomic(paths.health_file(), changes)
 
 
 def mark_errors_seen(paths: MemoryPaths) -> None:
@@ -109,7 +102,7 @@ def mark_errors_seen(paths: MemoryPaths) -> None:
 
 def _skipped_lines(paths: MemoryPaths) -> List[bytes]:
     try:
-        return _skipped_file(paths).read_bytes().split(b"\n")
+        return paths.skipped_sessions_file().read_bytes().split(b"\n")
     except FileNotFoundError:
         return []
 
@@ -117,7 +110,7 @@ def _skipped_lines(paths: MemoryPaths) -> List[bytes]:
 def is_skipped_session(paths: MemoryPaths, session_id: str) -> bool:
     try:
         lines = _skipped_lines(paths)
-    except OSError as error:
+    except (OSError, ValueError) as error:
         log_error(paths, "hook:skipped-sessions", error)
         return False
     return session_id.encode("utf-8") in lines
@@ -127,14 +120,14 @@ def record_skipped_session(paths: MemoryPaths, session_id: str) -> None:
     try:
         ensure_dir(paths.state_dir())
         try:
-            data = _skipped_file(paths).read_bytes()
+            data = paths.skipped_sessions_file().read_bytes()
         except FileNotFoundError:
             data = b""
         entry = session_id.encode("utf-8")
         if entry in data.split(b"\n"):
             return
         separator = b"\n" if data and not data.endswith(b"\n") else b""
-        append_bytes(_skipped_file(paths), separator + entry + b"\n")
+        append_bytes(paths.skipped_sessions_file(), separator + entry + b"\n")
     except (OSError, ValueError):
         return
 
@@ -152,7 +145,7 @@ def _known_session_ids(paths: MemoryPaths) -> Set[str]:
     try:
         for project_key in capture.list_project_keys(paths):
             known.update(capture.list_session_ids(paths, project_key))
-        known.update(_skipped_file(paths).read_text(encoding="utf-8").splitlines())
+        known.update(paths.skipped_sessions_file().read_text(encoding="utf-8").splitlines())
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as error:
@@ -171,7 +164,7 @@ def _coverage_since(paths: MemoryPaths, now: datetime) -> Optional[datetime]:
             raise HealthStateError(f"coverage_since is not a timestamp: {stored!r}") from error
     try:
         ensure_dir(paths.state_dir())
-        update_json(_health_file(paths), {"coverage_since": now.astimezone(timezone.utc).strftime(_TS_FORMAT)})
+        update_json(paths.health_file(), {"coverage_since": now.astimezone(timezone.utc).strftime(_TS_FORMAT)})
     except (OSError, ValueError) as error:
         raise HealthStateError(f"health state cannot be written: {error}") from error
     return None
@@ -287,6 +280,16 @@ def _store_counts(paths: MemoryPaths) -> Dict[str, int]:
         return {"projects": 0, "sessions": 0, "open_handoffs": 0}
 
 
+def _errors_log_if_safe(paths: MemoryPaths) -> Optional[Path]:
+    try:
+        paths.health_file()
+        paths.skipped_sessions_file()
+        paths.commit_lock()
+        return paths.errors_log()
+    except ConfinementError:
+        return None
+
+
 def status_report(paths: MemoryPaths, config: Config) -> Dict[str, Any]:
     memory_git_root = gitrepo.find_git_root(paths.root)
     worklog_git_root = None if config.worklog_root is None else gitrepo.find_git_root(config.worklog_root)
@@ -302,5 +305,8 @@ def status_report(paths: MemoryPaths, config: Config) -> Dict[str, Any]:
         "health_state_damaged": damaged,
         "capture_roots": [str(root) for root in config.capture_roots],
     }
+    errors_log = _errors_log_if_safe(paths)
+    report["state_folder_unsafe"] = errors_log is None
+    report["errors_log"] = None if errors_log is None else str(errors_log)
     report.update(_store_counts(paths))
     return report

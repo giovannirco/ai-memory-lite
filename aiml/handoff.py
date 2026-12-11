@@ -13,7 +13,7 @@ from aiml.event import Event, EventKind, parse_ts
 from aiml.frontmatter import FrontmatterError, parse_frontmatter, render_frontmatter
 from aiml.redact import Redactor
 from aiml.session_page import files_touched, is_markup_block, last_reply, user_prompts
-from aiml.storage import MemoryPaths, confine, ensure_dir, write_atomic
+from aiml.storage import ConfinementError, MemoryPaths, confine, ensure_dir, write_atomic
 
 HANDOFF_ACTIVE_WINDOW_MINUTES = 10
 
@@ -232,7 +232,11 @@ def write_open(paths: MemoryPaths, handoff: Handoff) -> Path:
 
 
 def list_open(paths: MemoryPaths, project_key: str) -> List[Handoff]:
-    directory = paths.handoffs_open_dir(project_key)
+    try:
+        directory = paths.handoffs_open_dir(project_key)
+    except ConfinementError as error:
+        health.log_error(paths, "handoff:list", error)
+        return []
     if not directory.is_dir():
         return []
     handoffs = []

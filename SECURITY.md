@@ -56,12 +56,14 @@ The memory root (`memory_root` in the config) has this layout:
 | `local/state/commit.lock`, `commit-pending.json` | Commit lock; record of a git write left running after a timeout | Ignored |
 
 The tool creates files with mode 0600 and directories with mode 0700. Directories that already exist,
-such as the memory root you create yourself, keep their mode. Every path built from a project key, a
-session id or a handoff id (everything under `projects/`, `local/raw/` and `local/state/sessions/`)
-passes through `storage.confine`, which resolves symbolic links and refuses anything outside the root;
-keys and ids must be single path components. The fixed files `.gitignore`, `local/state/errors.log`,
-`health.json`, `skipped-sessions.txt`, `commit.lock` and `commit-pending.json` are joined to the root
-directly, without that check (see section 9).
+such as the memory root you create yourself, keep their mode. Every path under the memory root passes
+through `storage.confine`, which resolves symbolic links and refuses anything outside the root: paths
+built from a project key, a session id or a handoff id (everything under `projects/`, `local/raw/` and
+`local/state/sessions/`), and the fixed files `.gitignore`, `local/state/errors.log`, `health.json` and
+its lock, `skipped-sessions.txt`, `commit.lock` and `commit-pending.json`. Keys and ids must be single
+path components. If `local` or `local/state` is a symbolic link out of the root, hooks write nothing
+there and still exit 0, and `aiml status` reports `state_folder_unsafe: yes`. Project folders that are
+symbolic links are not listed.
 
 Git itself writes inside the repository's `.git` folder (objects, index, refs) when the tool commits.
 Those files are created by git, not by the tool, so their modes follow the user's umask (typically 0644
@@ -190,7 +192,7 @@ starts with `reload context`. Nothing is injected on any other event.
 | No `eval`, `exec`, `pickle` | `tests/test_safety.py::PackageSafetyTests::test_no_module_has_a_forbidden_import_or_call`, `tests/test_safety.py::CheckerTests::test_flags_calls_through_an_alias_or_getattr`, `tests/test_safety.py::CheckerTests::test_flags_modules_that_start_processes_or_run_code` |
 | Redaction before any write; scrub then truncate | `tests/test_capture.py::SanitizeEventTests::test_every_string_field_is_scrubbed`, `tests/test_capture.py::SanitizeEventTests::test_text_is_redacted_and_capped_by_kind`, `tests/test_redact.py::RedactAndCapTests::test_a_secret_straddling_the_cap_is_scrubbed_before_the_cut`, `tests/test_redact.py::RedactAndCapTests::test_a_secret_straddling_the_window_edge_never_reaches_the_output`, `tests/test_health.py::ErrorLogTests::test_error_text_is_redacted`, `tests/test_e2e_session.py::EndToEndTests::test_two_sessions` |
 | A file with a finding is never committed | `tests/test_gitrepo.py::CommitPathsTests::test_a_file_with_a_finding_is_skipped_and_the_rest_commit`, `tests/test_gitrepo.py::CommitPathsTests::test_a_previously_committed_file_that_gains_a_secret_is_skipped`, `tests/test_gitrepo.py::CommitPathsTests::test_a_file_above_the_scan_size_cap_is_not_read_and_the_rest_commit` |
-| Paths confined to the memory root; hostile ids refused | `tests/test_storage.py::ConfineTests::test_rejects_dot_dot_escape`, `tests/test_storage.py::ConfineTests::test_rejects_symlink_escape`, `tests/test_storage.py::MemoryPathsTests::test_keys_and_session_ids_must_be_single_components`, `tests/test_handoff_store.py::StoreTests::test_cancel_rejects_path_ids`, `tests/test_adapter_claude_code.py::ParseTests::test_bad_session_id_is_dropped` |
+| Paths confined to the memory root; hostile ids refused | `tests/test_storage.py::ConfineTests::test_rejects_dot_dot_escape`, `tests/test_storage.py::ConfineTests::test_rejects_symlink_escape`, `tests/test_storage.py::MemoryPathsTests::test_keys_and_session_ids_must_be_single_components`, `tests/test_storage.py::MemoryPathsTests::test_fixed_state_files_refuse_a_symlinked_local_or_state_folder`, `tests/test_storage.py::EnsureMemoryRootTests::test_a_symlinked_gitignore_or_local_folder_is_refused_and_nothing_is_written_there`, `tests/test_cli_commands.py::StatusTests::test_a_linked_state_folder_is_reported_not_crashed_on`, `tests/test_handoff_store.py::StoreTests::test_cancel_rejects_path_ids`, `tests/test_adapter_claude_code.py::ParseTests::test_bad_session_id_is_dropped` |
 | Hook fields of the wrong type are dropped; labels are capped | `tests/test_adapter_claude_code.py::ParseTests::test_wrong_types_never_reach_the_event`, `tests/test_adapter_claude_code.py::ParseTests::test_labels_are_cut_to_200_characters` |
 | Files 0600, directories 0700 | `tests/test_storage.py::WriteTests::test_ensure_dir_creates_every_level_private`, `tests/test_storage.py::WriteTests::test_write_atomic_creates_parents_and_replaces_content`, `tests/test_storage.py::WriteTests::test_append_line_appends_one_line_with_private_mode`, `tests/test_e2e_session.py::EndToEndTests::test_two_sessions` |
 | Capture is off outside capture roots; a marker can turn it off but never on | `tests/test_hooks_handle.py::HandleEventTests::test_uncaptured_repo_writes_nothing`, `tests/test_e2e_session.py::EndToEndTests::test_session_outside_capture_roots_leaves_no_trace`, `tests/test_capture.py::IsCapturedTests::test_marker_can_turn_capture_off_but_not_on`, `tests/test_hooks_handle.py::HandleEventTests::test_tool_result_from_an_excluded_repo_is_dropped` |
@@ -355,11 +357,6 @@ have staged an add or a rename inside the tool's folders and then deleted the fi
 `git status`), the tool's `git add` updates that entry in your index. If the memory root has no `.git`
 of its own but lies inside another repository, the tool commits into that repository, naming only its
 own files.
-
-**Fixed state files are not confined.** The files in `local/state/` that do not carry a key or id in
-their name, and the root `.gitignore`, are written without the `storage.confine` check. If `local` or
-`local/state` in the memory root is a symbolic link, these files are written where it points. Only
-someone who can already write the memory root can place such a link.
 
 **Some failures are not reported.** A handoff file in `handoffs/open/` that cannot be read or parsed,
 or whose id does not match its file name, is skipped silently: it is never shown, and no error is logged.

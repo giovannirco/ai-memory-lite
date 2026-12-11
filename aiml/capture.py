@@ -117,11 +117,12 @@ def list_session_ids(paths: MemoryPaths, project_key: str) -> List[str]:
 def _folder_names(folder: Path) -> List[str]:
     if not folder.is_dir():
         return []
-    return [entry.name for entry in folder.iterdir() if entry.is_dir()]
+    with os.scandir(folder) as entries:
+        return [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
 
 
 def list_project_keys(paths: MemoryPaths) -> List[str]:
-    names = set(_folder_names(paths.projects_dir())) | set(_folder_names(paths.local_dir() / "raw"))
+    names = set(_folder_names(paths.projects_dir())) | set(_folder_names(paths.raw_root()))
     return sorted(names)
 
 
@@ -129,7 +130,7 @@ def prune_raw(paths: MemoryPaths, retention_days: int, now: datetime) -> int:
     if retention_days <= 0:
         return 0
     cutoff = (now - timedelta(days=retention_days)).timestamp()
-    raw_root = paths.local_dir() / "raw"
+    raw_root = paths.raw_root()
     if not raw_root.is_dir():
         return 0
     deleted = 0

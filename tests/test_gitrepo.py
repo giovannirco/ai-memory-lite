@@ -24,7 +24,7 @@ from aiml.gitrepo import (
     init_repo,
 )
 from aiml.redact import Redactor
-from aiml.storage import TEMP_FILE_PREFIX, MemoryPaths, ensure_memory_root, write_atomic
+from aiml.storage import TEMP_FILE_PREFIX, ConfinementError, MemoryPaths, ensure_memory_root, write_atomic
 from tests.support import git_log, isolate_environment, make_git_repo, make_memory_root
 
 TOKEN = "ghp_FAKEfakeFAKEfakeFAKEfake012345678"
@@ -1008,6 +1008,16 @@ class CommitPathsTests(unittest.TestCase):
             return real_run_git(repo_root, args, timeout, sign)
 
         return mock.patch("aiml.gitrepo._run_git", fake)
+
+    def test_a_pending_record_linked_out_of_the_state_folder_is_refused(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        outside = self.tmp / "outside.json"
+        outside.write_text('{"head_before": null, "paths": [], "clean_before": []}', encoding="utf-8")
+        os.symlink(outside, self.pending_record())
+        with self.assertRaises(ConfinementError):
+            self.commit()
+        self.assertTrue(outside.is_file())
+        self.assertNotIn("projects/acme-api/sessions/a.md", committed_files(self.repo))
 
     def test_a_commit_left_running_is_recorded_privately(self) -> None:
         write_atomic(self.sessions / "a.md", "v1")

@@ -21,7 +21,7 @@ from aiml.handoff import HandoffError, build_manual_handoff, cancel, claim, list
 from aiml.hooks import HookResult, finish_event, handle_event
 from aiml.identity import MarkerError, resolve_project, slugify_key
 from aiml.redact import Redactor
-from aiml.storage import MemoryPaths, ensure_memory_root
+from aiml.storage import ConfinementError, MemoryPaths, ensure_memory_root
 
 HOOK_DEADLINE_SECONDS = 2.0
 _EMPTY_RESULT = "{}"
@@ -197,7 +197,6 @@ def _status_lines(report: Dict[str, Any]) -> List[str]:
 def _run_status(config: Config, as_json: bool) -> int:
     paths = MemoryPaths(config.memory_root)
     report = health.status_report(paths, config)
-    report["errors_log"] = str(paths.errors_log())
     adapter: Any = get_adapter(_AGENT)
     claude = adapter.status()
     claude["local_settings"] = _local_settings_report(adapter.claude_dir / _LOCAL_SETTINGS_NAME)
@@ -386,7 +385,7 @@ def _run_command(parsed: argparse.Namespace) -> int:
         if parsed.command == "handoff":
             return _run_handoff(config, parsed)
         return _run_install(config, parsed.command == "uninstall", parsed.yes)
-    except (_UserError, HandoffError, InstallError, OSError) as error:
+    except (_UserError, HandoffError, InstallError, ConfinementError, OSError) as error:
         return _fail(str(error))
 
 

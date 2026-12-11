@@ -102,6 +102,15 @@ class StoreTests(MemoryCase):
         self.assertTrue(any("zz-broken.md" in line for line in logged))
         self.assertTrue(any("auto-locked.md" in line for line in logged))
 
+    def test_a_linked_handoffs_folder_is_logged_and_lists_nothing(self) -> None:
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        write_open(self.paths, dataclasses.replace(make("auto-abc"), project_key="web"))
+        self.paths.project_dir("api").mkdir(parents=True)
+        (self.paths.project_dir("api") / "handoffs").symlink_to(outside)
+        self.assertEqual(list_open(self.paths, "api"), [])
+        self.assertIn("handoff:list", self.paths.errors_log().read_text(encoding="utf-8"))
+
     def test_auto_handoff_overwrites_itself(self) -> None:
         write_open(self.paths, make("auto-abc", summary="first"))
         write_open(self.paths, make("auto-abc", summary="second"))

@@ -146,6 +146,21 @@ class MemoryPathsTests(unittest.TestCase):
                 with self.assertRaises(ConfinementError):
                     paths.raw_file("acme-api", bad)
 
+    def test_fixed_state_files_refuse_a_symlinked_local_or_state_folder(self) -> None:
+        outside = self.tmp / "outside"
+        (outside / "state").mkdir(parents=True)
+        for link_name in ("local", "local/state"):
+            with self.subTest(link=link_name):
+                root = self.tmp / ("memory-" + link_name.replace("/", "-"))
+                link = root / link_name
+                link.parent.mkdir(parents=True)
+                os.symlink(outside / "state" if link_name == "local/state" else outside, link)
+                paths = MemoryPaths(root=root)
+                for call in (paths.state_dir, paths.errors_log, paths.commit_lock, paths.health_file,
+                             paths.skipped_sessions_file):
+                    with self.assertRaises(ConfinementError):
+                        call()
+
     def test_a_project_folder_that_is_a_symlink_out_of_the_root_is_rejected(self) -> None:
         root = self.tmp / "memory"
         (root / "projects").mkdir(parents=True)
@@ -305,6 +320,14 @@ class UpdateJsonTests(unittest.TestCase):
         self.assertEqual(self.target.read_text(encoding="utf-8"), "{broken")
         update_json(self.tmp / "other.json", {"a": 1})
 
+    def test_a_lock_file_linked_out_of_its_folder_is_refused(self) -> None:
+        self.target.parent.mkdir(parents=True)
+        outside = self.tmp / "outside.lock"
+        os.symlink(outside, self.target.parent / "abc.json.lock")
+        with self.assertRaises(ConfinementError):
+            update_json(self.target, {"a": 1})
+        self.assertFalse(outside.exists())
+
     def test_two_processes_updating_different_keys_lose_nothing(self) -> None:
         rounds = 200
         workers = [
@@ -346,6 +369,24 @@ class EnsureMemoryRootTests(unittest.TestCase):
         ensure_memory_root(paths)
         ensure_memory_root(paths)
         self.assertEqual((paths.root / ".gitignore").read_text(encoding="utf-8"), "*.swp\nlocal/\n")
+
+    def test_a_symlinked_gitignore_or_local_folder_is_refused_and_nothing_is_written_there(self) -> None:
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        target = outside / "victim"
+        target.write_text("keep", encoding="utf-8")
+        paths = MemoryPaths(root=self.tmp / "memory")
+        paths.root.mkdir()
+        os.symlink(target, paths.root / ".gitignore")
+        with self.assertRaises(ConfinementError):
+            ensure_memory_root(paths)
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+        other = MemoryPaths(root=self.tmp / "memory-2")
+        other.root.mkdir()
+        os.symlink(outside, other.root / "local")
+        with self.assertRaises(ConfinementError):
+            ensure_memory_root(other)
+        self.assertEqual(sorted(path.name for path in outside.iterdir()), ["victim"])
 
     def test_builder_gives_a_git_repo_that_ignores_local(self) -> None:
         paths = make_memory_root(self.tmp / "memory")
