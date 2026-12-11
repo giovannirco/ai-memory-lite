@@ -410,8 +410,8 @@ class InvisibleCharacterTests(unittest.TestCase):
 
 
 class BearerJoinerTests(unittest.TestCase):
-    JOINERS = ("​", "️", "\x85", "\x00", "\x01", "\x1f", "\x1b", "\x1b[0m", "⁠", "\U000e0020",
-               "ㅤ", "", "​ ​", "​​")
+    JOINERS = ("\u200b", "\ufe0f", "\x85", "\x00", "\x01", "\x1f", "\x1b", "\x1b[0m", "\u2060", "\U000e0020",
+               "\u3164", "\ue000", "\u200b \u200b", "\u200b\u200b")
 
     def test_bearer_joined_to_its_token_by_a_hidden_character_is_redacted(self) -> None:
         for joiner in self.JOINERS:
@@ -419,15 +419,22 @@ class BearerJoinerTests(unittest.TestCase):
                 out = Redactor().scrub("auth Bearer" + joiner + "abcdefghijklmnop1234 end")
                 self.assertEqual(out, "auth [REDACTED:bearer_token] end")
 
+    def test_a_joined_bearer_token_also_split_inside_is_redacted(self) -> None:
+        for text in ("Bearer\u200babcdefgh\u200bijklmnop1234", "Bearer\x1b[0mabcdefgh\u2060ijklmnop1234",
+                     "Bearer\ufe0fa\u200bbcdefghijklmnop1234"):
+            with self.subTest(text=text):
+                self.assertEqual(Redactor().scrub("auth " + text + " end"), "auth [REDACTED:bearer_token] end")
+
     def test_find_reports_a_joined_bearer_token(self) -> None:
-        findings = Redactor().find("Bearer​abcdefghijklmnop1234")
+        findings = Redactor().find("Bearer\u200babcdefghijklmnop1234")
         self.assertEqual([finding.pattern for finding in findings], ["bearer_token"])
 
     def test_prose_and_identifiers_with_bearer_are_untouched(self) -> None:
-        for text in ("the bearer of bad news", "Bearer​of bad news", "BearerTokenAuthenticationHandler",
-                     "use a bearer token here", "bearer​, then abcdefghijklmnop1234"):
+        for text in ("the bearer of bad news", "BearerTokenAuthenticationHandler", "use a bearer token here",
+                     "bearer\u200b, then abcdefghijklmnop1234", "a bearer\nof news", "bearer\tof"):
             with self.subTest(text=text):
-                self.assertEqual(Redactor().scrub(text), text.replace("​", ""))
+                self.assertEqual(Redactor().scrub(text), text.replace("\u200b", ""))
+        self.assertEqual(Redactor().scrub("Bearer\u200bof bad news"), "Bearer of bad news")
 
 
 class ConfiguredRedactorTests(unittest.TestCase):

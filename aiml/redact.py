@@ -102,9 +102,10 @@ _CONTROLS = re.compile(
     "\u2060-\u2064\u2066-\u2069\ufeff\ud800-\udfff]"
 )
 _BEARER_JOIN = re.compile(r"((?i:bearer))((?:" + _ESCAPES.pattern + r"|[^A-Za-z0-9._\-+/=]){1,64}?)"
-                          r"(?=[A-Za-z0-9._\-+/=]{16})")
+                          r"(?=[A-Za-z0-9._\-+/=])")
 _HIDDEN_CATEGORIES = frozenset(("Cc", "Cf", "Co", "Cn", "Cs", "Zl", "Zp", "Mn", "Me"))
 _FILLER_CODE_POINTS = frozenset((0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0))
+_KEPT_SPACES = frozenset("\t\n\r")
 _LONE_BELLS = re.compile("(\x1b\\][^\x07\x1b]*\x07)|\x07")
 _ESCAPE_BYTES = re.compile("[\x07\x1b]")
 _MARKER = re.compile(r"\[REDACTED:[a-z0-9_]+\]")
@@ -169,6 +170,8 @@ def _secret_start(match: re.Match[str]) -> int:
 
 
 def _is_hidden(character: str) -> bool:
+    if character in _KEPT_SPACES:
+        return False
     return ord(character) in _FILLER_CODE_POINTS or unicodedata.category(character) in _HIDDEN_CATEGORIES
 
 
