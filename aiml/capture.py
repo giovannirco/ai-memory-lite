@@ -134,10 +134,8 @@ def prune_raw(paths: MemoryPaths, retention_days: int, now: datetime) -> int:
     if not raw_root.is_dir():
         return 0
     deleted = 0
-    for key_dir in raw_root.iterdir():
-        if not key_dir.is_dir():
-            continue
-        for raw_file in key_dir.glob("*.jsonl"):
+    for name in _folder_names(raw_root):
+        for raw_file in (raw_root / name).glob("*.jsonl"):
             try:
                 if raw_file.is_file() and raw_file.stat().st_mtime < cutoff:
                     raw_file.unlink()

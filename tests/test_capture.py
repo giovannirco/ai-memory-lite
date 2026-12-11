@@ -272,6 +272,19 @@ class RawFileTests(unittest.TestCase):
         os.symlink(outside / "evil", self.paths.local_dir() / "raw" / "linked-raw")
         self.assertEqual(list_project_keys(self.paths), ["acme-api"])
 
+    def test_prune_raw_never_follows_a_linked_key_folder(self) -> None:
+        now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        outside = self.paths.root.parent / "outside"
+        outside.mkdir()
+        victim = outside / "old.jsonl"
+        victim.write_text("{}", encoding="utf-8")
+        stamp = now.timestamp() - 90 * 86400
+        os.utime(victim, (stamp, stamp))
+        self.paths.raw_root().mkdir(parents=True, exist_ok=True)
+        os.symlink(outside, self.paths.raw_root() / "linked")
+        self.assertEqual(prune_raw(self.paths, 30, now), 0)
+        self.assertTrue(victim.exists())
+
     def test_prune_raw_removes_only_files_older_than_the_retention(self) -> None:
         now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
         for session_id, age_days in (("old", 31), ("edge", 29), ("new", 0)):
