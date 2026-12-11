@@ -127,7 +127,8 @@ class LoadConfigTests(unittest.TestCase):
             with self.subTest(name=name):
                 config = load_config(self.write(self.base(models={"worklog": name, "distill": name})))
                 self.assertEqual(config.models, Models(worklog=name, distill=name))
-        for name in ("haiku\ntools: Read", "haiku\n", "my model", "a" * 101, "haiku;id", "{{AIML}}"):
+        for name in ("haiku\ntools: Read", "haiku\n", "my model", "a" * 101, "haiku;id", "{{AIML}}", "-haiku", "[x]",
+                     "_x", ".x"):
             for key in ("worklog", "distill"):
                 with self.subTest(name=name, key=key):
                     with self.assertRaisesRegex(ConfigError, r"models\.%s" % key):

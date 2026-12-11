@@ -56,8 +56,8 @@ A later plan adds distillation of finished sessions into proposed pages that you
 
    Only repositories under a folder listed in `capture_roots` are captured. With no capture roots,
    nothing is captured. Without `worklog_root` there is no work log. `models.worklog` is the model of the
-   `memory-worklog` subagent (1 to 100 letters, digits or `._:[]-`). Other keys, all optional:
-   `brief_max_chars` (1500 to 9500, default 4000), `commit_interval_minutes` (default 10),
+   `memory-worklog` subagent (1 to 100 letters, digits or `._:[]-`, starting with a letter or digit).
+   Other keys, all optional: `brief_max_chars` (1500 to 9500, default 4000), `commit_interval_minutes` (default 10),
    `worklog_min_new_events` (default 8) and `worklog_interval_minutes` (default 20) for the Stop reminder,
    `raw_retention_days` (default 0, keep forever), `redact_extra_patterns` (a list of
    `{"name": ..., "regex": ...}`), `redact_allowlist` (strings of 8 characters or more that are never

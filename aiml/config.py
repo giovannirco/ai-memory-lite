@@ -52,7 +52,7 @@ CONFIG_ENV_VAR = "AIML_CONFIG"
 _PATTERN_NAME = re.compile(r"[a-z0-9_]{1,40}")
 _PATTERN_KEYS = frozenset(("name", "regex"))
 _MODEL_KEYS = ("worklog", "distill")
-_MODEL_NAME = re.compile(r"[A-Za-z0-9._:\[\]-]{1,100}")
+_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}")
 _ALLOWLIST_MIN_LENGTH = 8
 _INT_RANGES: Dict[str, Tuple[int, Optional[int], int]] = {
     "brief_max_chars": (1500, 9500, 4000),
@@ -224,5 +224,6 @@ def _models(value: Any) -> Models:
             raise ConfigError(f"models.{key}: unknown key")
     for key, item in value.items():
         if not isinstance(item, str) or _MODEL_NAME.fullmatch(item) is None:
-            raise ConfigError(f"models.{key}: must be 1 to 100 letters, digits or . _ : [ ] -")
+            raise ConfigError(f"models.{key}: must be 1 to 100 letters, digits or . _ : [ ] -, "
+                              "starting with a letter or digit")
     return Models(**value)

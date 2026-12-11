@@ -533,7 +533,7 @@ Templates. Each `SKILL.md.tmpl` and `.md.tmpl` in the checkout is filled in by p
 `{{AIML}}` becomes the command prefix `<python> <tool_dir>/aiml.py`, and `{{MODEL_WORKLOG}}` and
 `{{MODEL_DISTILL}}` become `models.worklog` and `models.distill` from the config. The model name lands in
 the `model:` line of the agent's frontmatter, so the config accepts only 1 to 100 characters from
-`[A-Za-z0-9._:\[\]-]`: no newline, space or brace can add a frontmatter line such as `tools:` or another
+`[A-Za-z0-9._:\[\]-]`, the first a letter or digit: no newline, space or brace can add a frontmatter line such as `tools:` or another
 placeholder. The `memory-worklog` skill runs with `context: fork` and `agent: memory-worklog`; the agent
 lists `tools: Bash` and the model `models.worklog` (default `haiku`).
 
