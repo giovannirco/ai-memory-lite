@@ -7,11 +7,12 @@ from pathlib import Path
 from typing import Any, List, Sequence
 from unittest import mock
 
-from aiml import gitrepo, health
+from aiml import gitrepo, health, hooks
 from aiml.event import Event, EventKind
-from aiml.gitrepo import CommitResult, GitError
+from aiml.gitrepo import SCAN_MAX_BYTES, CommitResult, GitError
 from aiml.hooks import finish_event, handle_event
-from aiml.storage import update_json
+from aiml.redact import Redactor
+from aiml.storage import update_json, write_atomic
 from tests.builders import SID, MemoryCase, ev, git_commit_count, git_last_message, git_tracked
 
 
@@ -261,3 +262,22 @@ class FinishEventTests(MemoryCase):
         logged = self.paths.errors_log().read_text(encoding="utf-8")
         self.assertIn("unstaged after a git write left running failed", logged)
         self.assertIn("projects/api/sessions/x.md", logged)
+
+    def test_a_commit_budget_below_the_floor_is_skipped_silently(self) -> None:
+        with mock.patch("aiml.hooks.gitrepo.commit_paths") as commit:
+            self.run_event(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="one")
+            self.run_event(EventKind.SESSION_END, "2026-12-10T14:02:00Z", budget=1.29, source="logout")
+            commit.assert_not_called()
+        self.assertEqual(health.read_new_errors(self.paths), 0)
+
+    def test_a_near_cap_page_commits_at_the_budget_floor(self) -> None:
+        self.assertEqual(hooks.COMMIT_MIN_SECONDS, 0.6)
+        words = ["login", "timeout", "session", "handoff", "commit", "page", "retry", "budget", "scan", "index"]
+        text = " ".join(words[index % len(words)] + str(index % 97) for index in range(40000))
+        page = self.paths.sessions_dir("api") / "2026-12-10-near-cap.md"
+        write_atomic(page, text[:SCAN_MAX_BYTES - 100])
+        result = gitrepo.commit_paths(repo_root=self.root, pathspecs=[self.paths.sessions_dir("api")],
+                                      message="capture(api): session near-cap", lock_file=self.paths.commit_lock(),
+                                      redactor=Redactor(), timeout=hooks.COMMIT_MIN_SECONDS)
+        self.assertEqual(result.reason, "committed")
+        self.assertIn("projects/api/sessions/2026-12-10-near-cap.md", git_tracked(self.root))

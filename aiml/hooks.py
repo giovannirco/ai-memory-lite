@@ -22,7 +22,7 @@ from aiml.storage import MemoryPaths, confine, ensure_dir, ensure_memory_root, r
 
 RECAP_MAX_CHARS = 8000
 COMMIT_STOP_MARGIN_SECONDS = 0.7
-COMMIT_MIN_SECONDS = 0.3
+COMMIT_MIN_SECONDS = 0.6
 COMMIT_TIMEOUTS_REPORTED_AT = 3
 
 _RELOAD_CONTEXT = re.compile(r"^\s*reload context(?!\w)", re.IGNORECASE)
