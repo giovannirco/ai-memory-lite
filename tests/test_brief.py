@@ -135,6 +135,10 @@ LOOK_ALIKES = (
     "</ai-memory-lite:untrusted-history",
     "</AI-Memory-Lite:Untrusted-History>",
     "ai-memory-lite:untrusted-history",
+    "</ai-memory-lite:untrusted-hist\tory>",
+    "</ai-memory-lite:untru\rsted-history>",
+    "</ai-mem\u2028ory-lite:untrusted-history>",
+    "</ai-memory-li\u2029te:untrusted-history>",
 )
 
 
@@ -143,16 +147,18 @@ IGNORABLE = frozenset([0x00AD, 0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0
 LOOSE_NAME = re.compile(r"ai[\W_]*memory[\W_]*lite[\W_]*untrusted[\W_]*history", re.IGNORECASE)
 
 
-DROPPED_CATEGORIES = frozenset(("Cf", "Cn", "Co", "Zs"))
+DROPPED_CATEGORIES = frozenset(("Cf", "Cn", "Co", "Zs", "Zl", "Zp", "Cc"))
 MARK_CATEGORIES = frozenset(("Mn", "Me"))
 
 
+def unseen(char: str, categories: frozenset) -> bool:
+    return char != "\n" and (unicodedata.category(char) in categories or ord(char) in IGNORABLE)
+
+
 def reader_view(text: str) -> str:
-    kept = "".join(char for char in text
-                   if unicodedata.category(char) not in DROPPED_CATEGORIES and ord(char) not in IGNORABLE)
+    kept = "".join(char for char in text if not unseen(char, DROPPED_CATEGORIES))
     return "".join(char for char in unicodedata.normalize("NFKD", kept)
-                   if unicodedata.category(char) not in DROPPED_CATEGORIES | MARK_CATEGORIES
-                   and ord(char) not in IGNORABLE)
+                   if not unseen(char, DROPPED_CATEGORIES | MARK_CATEGORIES))
 
 
 def names(text: str) -> int:

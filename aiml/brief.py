@@ -21,7 +21,8 @@ _DROPPED_CATEGORIES = frozenset(("Cf", "Cn", "Co"))
 _DETECTION_DROPPED = _DROPPED_CATEGORIES | frozenset(("Mn", "Me"))
 _NAME_WORDS = ("ai", "memory", "lite", "untrusted", "history")
 _LOOSE_NAME = re.compile(r"[\W_]*".join(" *".join(word) for word in _NAME_WORDS), re.IGNORECASE)
-_SPACE_CATEGORY = "Zs"
+_SPACE_CATEGORIES = frozenset(("Zs", "Zl", "Zp", "Cc"))
+_LINE_BREAK = "\n"
 _NEUTRAL_NAME = "[ai-memory-lite marker removed]"
 _TRUNCATED = "\n[truncated]"
 _MIN_ROOM = 100
@@ -54,7 +55,7 @@ def _visible(text: str) -> str:
 
 def _detection_char(char: str, dropped: FrozenSet[str]) -> str:
     category = unicodedata.category(char)
-    if category == _SPACE_CATEGORY:
+    if category in _SPACE_CATEGORIES and char != _LINE_BREAK:
         return " "
     if ord(char) in _IGNORABLE or category in dropped:
         return ""
