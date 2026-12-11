@@ -90,6 +90,18 @@ class StoreTests(MemoryCase):
         self.assertEqual(list_open(self.paths, "api"), [make("auto-abc")])
         self.assertEqual(list_open(self.paths, "missing"), [])
 
+    def test_unreadable_entries_are_skipped_and_logged_once_each(self) -> None:
+        path = write_open(self.paths, make("auto-abc"))
+        (path.parent / "zz-broken.md").mkdir()
+        locked = write_open(self.paths, make("auto-locked"))
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o600)
+        self.assertEqual(list_open(self.paths, "api"), [make("auto-abc")])
+        logged = self.paths.errors_log().read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(logged), 2)
+        self.assertTrue(any("zz-broken.md" in line for line in logged))
+        self.assertTrue(any("auto-locked.md" in line for line in logged))
+
     def test_auto_handoff_overwrites_itself(self) -> None:
         write_open(self.paths, make("auto-abc", summary="first"))
         write_open(self.paths, make("auto-abc", summary="second"))

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from aiml import health
 from aiml.event import Event, EventKind, parse_ts
 from aiml.frontmatter import FrontmatterError, parse_frontmatter, render_frontmatter
 from aiml.redact import Redactor
@@ -236,9 +238,17 @@ def list_open(paths: MemoryPaths, project_key: str) -> List[Handoff]:
     handoffs = []
     for path in sorted(directory.glob("*" + _FILE_SUFFIX)):
         try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise HandoffError(f"not a regular file: {path}")
             text = path.read_text(encoding="utf-8")
+        except (FileNotFoundError, UnicodeDecodeError):
+            continue
+        except (OSError, HandoffError) as error:
+            health.log_error(paths, "handoff:list", error)
+            continue
+        try:
             handoff = parse_handoff(text, project_key)
-        except (FileNotFoundError, UnicodeDecodeError, HandoffError):
+        except HandoffError:
             continue
         if handoff.id + _FILE_SUFFIX == path.name:
             handoffs.append(handoff)

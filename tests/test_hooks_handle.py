@@ -167,6 +167,26 @@ class HandleEventTests(MemoryCase):
                 self.send(EventKind.SESSION_START, source="startup")
         self.assertEqual(len(list_open(self.paths, "api")), 1)
 
+    def test_a_failed_handoff_selection_still_sends_the_health_lines(self) -> None:
+        ensure_memory_root(self.paths)
+        health.log_error(self.paths, "hook:stop", ValueError("boom"))
+        with mock.patch("aiml.hooks.select_for_session", side_effect=PermissionError("open/ is unreadable")):
+            result = self.send(EventKind.SESSION_START, source="startup")
+        self.assertIn("ai-memory-lite: 2 hook error(s) since the last brief.", result.inject)
+        self.assertIn("open/ is unreadable", self.paths.errors_log().read_text(encoding="utf-8"))
+
+    def test_broken_entries_in_open_handoffs_do_not_stop_the_brief(self) -> None:
+        write_open(self.paths, waiting())
+        open_dir = self.paths.handoffs_open_dir("api")
+        (open_dir / "zz-broken.md").mkdir()
+        locked = open_dir / "auto-locked.md"
+        locked.write_text("x", encoding="utf-8")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o600)
+        result = self.send(EventKind.SESSION_START, source="startup")
+        self.assertIn("Session focused on: fix the login timeout", result.inject)
+        self.assertIn("ai-memory-lite: 2 hook error(s) since the last brief.", result.inject)
+
     def test_lost_claim_injects_no_handoff(self) -> None:
         write_open(self.paths, waiting())
         with mock.patch("aiml.hooks.claim", return_value=False):

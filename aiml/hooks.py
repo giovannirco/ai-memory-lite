@@ -238,7 +238,11 @@ def _rewrite(paths: MemoryPaths, identity: ProjectIdentity, event: Event) -> Lis
 
 def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], state_file: Path, config: Config,
            now: datetime) -> str:
-    candidate = select_for_session(paths, key, event.session_id, now)
+    try:
+        candidate = select_for_session(paths, key, event.session_id, now)
+    except (OSError, ValueError, HandoffError) as error:
+        health.log_error(paths, "hook:handoff", error)
+        candidate = None
     lines = tuple(health.health_lines(paths, config, _has_remote(config.memory_root),
                                       _has_remote(config.worklog_root)))
     text = compose_brief(_brief_inputs(paths, key, state, lines, candidate, now), config.brief_max_chars)
