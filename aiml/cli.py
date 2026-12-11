@@ -820,10 +820,20 @@ def _native_repo_root(key: str) -> Optional[Path]:
     return project.repo_root if project.key == key else None
 
 
+def _single_line(text: str) -> str:
+    return text.replace("\t", " ").replace("\n", " ")
+
+
 def _clean_hit(hit: SearchHit) -> Dict[str, Any]:
-    return {"source": _printable(hit.source), "path": _printable(hit.path), "title": _printable(hit.title),
-            "kind": _printable(hit.kind), "score": hit.score,
-            "snippet": _printable(hit.snippet)[:_SNIPPET_MAX_CHARS]}
+    return {"source": escape_untrusted(_printable(hit.source)), "path": escape_untrusted(_printable(hit.path)),
+            "title": escape_untrusted(_printable(hit.title)), "kind": escape_untrusted(_printable(hit.kind)),
+            "score": hit.score, "snippet": escape_untrusted(_printable(hit.snippet)[:_SNIPPET_MAX_CHARS])}
+
+
+def _hit_lines(number: int, hit: Mapping[str, Any]) -> str:
+    source, kind, path, title, snippet = (_single_line(hit[name])
+                                          for name in ("source", "kind", "path", "title", "snippet"))
+    return f"{number}. [{source}/{kind}] {path} | {title} | {hit['score']:.4f}\n   {snippet}"
 
 
 def _run_search(config: Config, parsed: argparse.Namespace) -> int:
@@ -838,8 +848,7 @@ def _run_search(config: Config, parsed: argparse.Namespace) -> int:
     if parsed.json:
         block = json.dumps(cleaned, ensure_ascii=False)
     else:
-        block = "\n".join(f"{number}. [{hit['source']}/{hit['kind']}] {hit['path']} | {hit['title']} | "
-                          f"{hit['score']:.4f}\n   {hit['snippet']}" for number, hit in enumerate(cleaned, start=1))
+        block = "\n".join(_hit_lines(number, hit) for number, hit in enumerate(cleaned, start=1))
     sys.stdout.write(wrap_untrusted(block) + "\n")
     return 0
 
@@ -866,7 +875,8 @@ def _run_recent(config: Config, parsed: argparse.Namespace) -> int:
     if not listed:
         sys.stdout.write("no pages\n")
         return 0
-    _print_untrusted("\n".join(f"{page.path}\t{page.title()}" for page in listed))
+    _print_untrusted("\n".join(f"{_single_line(_printable(page.path))}\t{_single_line(_printable(page.title()))}"
+                               for page in listed))
     return 0
 
 
