@@ -448,3 +448,57 @@ class SweepTest(DistillTestCase):
         (self.paths.raw_dir(KEY) / "s2.jsonl").symlink_to(outside)
         self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 1)
         self.assertEqual(self.queued_ids(), ["s1"])
+
+    def test_stop_at_already_past_confines_no_raw_file(self) -> None:
+        for index in range(5):
+            store_session(self.paths, KEY, make_events(8, 20, session_id="s%d" % index))
+        with mock.patch.object(MemoryPaths, "raw_file", autospec=True,
+                               side_effect=MemoryPaths.raw_file) as raw_file:
+            swept = distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1),
+                                                stop_at=time.monotonic() - 1)
+        self.assertEqual(swept, 0)
+        raw_file.assert_not_called()
+        self.assertEqual(len(self.paths.errors_log().read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_old_and_waiting_raw_files_are_not_confined(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s1"))
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s2", start=8 * 86400))
+        distill.enqueue(self.paths, KEY, "s2", stamp(8 * 86400 + 160))
+        with mock.patch.object(MemoryPaths, "raw_file", autospec=True,
+                               side_effect=MemoryPaths.raw_file) as raw_file:
+            swept = distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(days=8, hours=1))
+        self.assertEqual(swept, 0)
+        raw_file.assert_not_called()
+
+    def test_raw_file_larger_than_one_chunk_is_counted_whole(self) -> None:
+        events = make_events(8, 20)
+        events[3] = Event(kind=EventKind.USER_PROMPT, agent="claude-code", session_id="s1", cwd="/w/api",
+                          ts=stamp(60), text="x" * (3 * 1024 * 1024))
+        store_session(self.paths, KEY, events)
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 1)
+        self.assertEqual(self.queued_ids(), ["s1"])
+
+    def test_projects_folder_linked_outside_the_root_does_not_stop_the_sweep(self) -> None:
+        store_session(self.paths, KEY, make_events(8, 20, session_id="s1"))
+        projects = self.paths.root / "projects"
+        if projects.exists():
+            projects.rename(self.base / "outside-projects")
+        else:
+            (self.base / "outside-projects").mkdir()
+        projects.symlink_to(self.base / "outside-projects", target_is_directory=True)
+        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=1)), 1)
+        self.assertEqual(self.queued_ids(), ["s1"])
+
+
+class SweepLatencyTest(DistillTestCase):
+    def test_sweep_of_ten_thousand_raw_files_stays_within_its_cap(self) -> None:
+        for project in range(20):
+            raw_dir = self.paths.raw_dir("p%d" % project)
+            raw_dir.mkdir(parents=True)
+            for session in range(500):
+                (raw_dir / ("s%d.jsonl" % session)).write_bytes(b"")
+        now = datetime.now(timezone.utc)
+        started = time.monotonic()
+        distill.sweep_idle_sessions(self.paths, self.config, now, stop_at=started + 0.3)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0)

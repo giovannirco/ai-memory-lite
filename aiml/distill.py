@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import re
+import stat
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -25,6 +26,8 @@ BRIEF_INSTRUCTION = ("ai-memory-lite: {n} finished sessions are waiting to be di
                      "skill now in the background, then carry on with the user's request.")
 
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+_SCAN_CHECK_EVERY = 256
+_COUNT_CHUNK_BYTES = 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -240,28 +243,78 @@ def _seen_counts(processed: Sequence[_Processed]) -> Dict[str, int]:
     return {line.session_id: line.events_seen for line in processed}
 
 
-def _recent_sessions(paths: MemoryPaths, waiting: Set[str], now: datetime) -> List[Tuple[str, str]]:
+class _SweepStopped(Exception):
+    pass
+
+
+def _check_stop(stop_at: Optional[float]) -> None:
+    if stop_at is not None and time.monotonic() >= stop_at:
+        raise _SweepStopped()
+
+
+def _raw_project_keys(paths: MemoryPaths) -> List[str]:
+    try:
+        with os.scandir(paths.raw_root()) as entries:
+            return sorted(entry.name for entry in entries if entry.is_dir(follow_symlinks=False))
+    except (OSError, ValueError):
+        return []
+
+
+def _session_id_of(entry: os.DirEntry[str]) -> Optional[str]:
+    if not entry.name.endswith(".jsonl"):
+        return None
+    session_id = entry.name[:-len(".jsonl")]
+    return session_id if _valid_session_id(session_id) else None
+
+
+def _regular_mtime(entry: os.DirEntry[str]) -> Optional[float]:
+    try:
+        status = entry.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    return status.st_mtime if stat.S_ISREG(status.st_mode) else None
+
+
+def _recent_sessions(paths: MemoryPaths, waiting: Set[str], now: datetime,
+                     stop_at: Optional[float]) -> List[Tuple[str, str]]:
     cutoff = (now - timedelta(days=SWEEP_WINDOW_DAYS)).timestamp()
     found: List[Tuple[float, str, str]] = []
-    for project_key in capture.list_project_keys(paths):
-        for session_id in capture.list_session_ids(paths, project_key):
-            if session_id in waiting:
-                continue
-            try:
-                modified = paths.raw_file(project_key, session_id).stat().st_mtime
-            except (OSError, ValueError):
-                continue
-            if modified < cutoff:
-                continue
-            found.append((modified, project_key, session_id))
-    found.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))
+    visited = 0
+    for project_key in _raw_project_keys(paths):
+        try:
+            with os.scandir(paths.raw_dir(project_key)) as entries:
+                for entry in entries:
+                    if visited % _SCAN_CHECK_EVERY == 0:
+                        _check_stop(stop_at)
+                    visited += 1
+                    session_id = _session_id_of(entry)
+                    if session_id is None or session_id in waiting:
+                        continue
+                    modified = _regular_mtime(entry)
+                    if modified is None or modified < cutoff:
+                        continue
+                    found.append((modified, project_key, session_id))
+        except (OSError, ValueError):
+            continue
+    found.sort(key=lambda item: (-item[0], item[1], item[2]))
     return [(project_key, session_id) for _, project_key, session_id in found]
 
 
+def _count_lines(path: Path, stop_at: Optional[float]) -> int:
+    count = 0
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(_COUNT_CHUNK_BYTES)
+            if not chunk:
+                return count
+            count += chunk.count(b"\n")
+            _check_stop(stop_at)
+
+
 def _idle_events(paths: MemoryPaths, config: Config, project_key: str, session_id: str, seen: int,
-                 now: datetime) -> List[Event]:
+                 now: datetime, stop_at: Optional[float]) -> List[Event]:
     try:
-        lines = paths.raw_file(project_key, session_id).read_bytes().count(b"\n")
+        lines = _count_lines(paths.raw_file(project_key, session_id), stop_at)
         if lines - seen < config.distill_min_events:
             return []
         events = capture.read_events(paths, project_key, session_id)
@@ -275,23 +328,29 @@ def _idle_events(paths: MemoryPaths, config: Config, project_key: str, session_i
     return events
 
 
-def sweep_idle_sessions(paths: MemoryPaths, config: Config, now: datetime, *,
-                        stop_at: Optional[float] = None) -> int:
+def _sweep(paths: MemoryPaths, config: Config, now: datetime, stop_at: Optional[float],
+           queued: List[str]) -> None:
     processed = _processed_lines(paths)
     waiting = {item.session_id for item in _waiting(_queue_entries(paths), processed)}
     seen_counts = _seen_counts(processed)
-    queued = 0
-    for project_key, session_id in _recent_sessions(paths, waiting, now):
-        if stop_at is not None and time.monotonic() >= stop_at:
-            health.log_error(paths, "distill.sweep", RuntimeError("sweep stopped at its time limit"))
-            break
+    for project_key, session_id in _recent_sessions(paths, waiting, now, stop_at):
+        _check_stop(stop_at)
         seen = seen_counts.get(session_id, 0)
-        events = _idle_events(paths, config, project_key, session_id, seen, now)
+        events = _idle_events(paths, config, project_key, session_id, seen, now, stop_at)
         if not events or not should_enqueue(events, config, seen):
             continue
         if enqueue(paths, project_key, session_id, _format_ts(now)):
-            queued += 1
-    return queued
+            queued.append(session_id)
+
+
+def sweep_idle_sessions(paths: MemoryPaths, config: Config, now: datetime, *,
+                        stop_at: Optional[float] = None) -> int:
+    queued: List[str] = []
+    try:
+        _sweep(paths, config, now, stop_at, queued)
+    except _SweepStopped:
+        health.log_error(paths, "distill.sweep", RuntimeError("sweep stopped at its time limit"))
+    return len(queued)
 
 
 def _read_claims(paths: MemoryPaths) -> Dict[str, Any]:
