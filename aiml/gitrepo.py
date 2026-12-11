@@ -235,6 +235,41 @@ def _status(repo_root: Path, specs: Sequence[str], timeout: float) -> List[str]:
     return sorted(_status_codes(repo_root, specs, timeout))
 
 
+def _head_is_unborn(repo_root: Path, timeout: float) -> bool:
+    try:
+        _run_git(repo_root, ["rev-parse", "-q", "--verify", "HEAD"], timeout)
+    except _GitTimeout:
+        raise
+    except GitError as error:
+        return str(error) == "git rev-parse failed: "
+    return False
+
+
+def committed_blobs(repo: Path, prefix: str, timeout: float) -> Dict[str, Tuple[str, str]]:
+    root = repo.resolve()
+    if not os.path.lexists(root / ".git"):
+        raise GitError("not the top-level of a git repository: " + str(root))
+    deadline = time.monotonic() + timeout
+    try:
+        output = _run_git(root, ["ls-tree", "-r", "-z", "HEAD", "--", prefix], timeout)
+    except _GitTimeout:
+        raise
+    except GitError:
+        if _head_is_unborn(root, deadline - time.monotonic()):
+            return {}
+        raise
+    blobs: Dict[str, Tuple[str, str]] = {}
+    for record in output.split("\0"):
+        if not record:
+            continue
+        info, separator, path = record.partition("\t")
+        fields = info.split(" ")
+        if not separator or len(fields) != 3:
+            raise GitError("unexpected git ls-tree output")
+        blobs[path] = (fields[0], fields[2])
+    return blobs
+
+
 def dirty_paths(repo_root: Path, pathspecs: Sequence[Path]) -> List[Path]:
     root = repo_root.resolve()
     if not os.path.lexists(root / ".git"):

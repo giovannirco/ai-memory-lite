@@ -18,6 +18,7 @@ from aiml.gitrepo import (
     CommitResult,
     GitError,
     commit_paths,
+    committed_blobs,
     dirty_paths,
     find_git_root,
     has_remote,
@@ -1146,6 +1147,59 @@ class CommitPathsTests(unittest.TestCase):
         self.assertIn("unreadable record", str(caught.exception))
         self.assertFalse(self.pending_record().exists())
         self.assertTrue(self.commit().committed)
+
+
+class CommittedBlobsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = isolate_environment(self)
+        self.repo = make_git_repo(self.tmp / "repo")
+
+    def test_maps_each_committed_path_under_the_prefix_to_mode_and_object_id(self) -> None:
+        write_atomic(self.repo / "projects" / "a" / "_rules" / "r one.md", "rule\n")
+        write_atomic(self.repo / "projects" / "a" / "notes" / "\u00e9.md", "note\n")
+        write_atomic(self.repo / "projects" / "a" / "run.sh", "#!/bin/sh\n")
+        (self.repo / "projects" / "a" / "run.sh").chmod(0o700)
+        os.symlink("notes", self.repo / "projects" / "a" / "link")
+        write_atomic(self.repo / "projects" / "b" / "x.md", "other\n")
+        write_atomic(self.repo / "projects" / "a" / "untracked.md", "u\n")
+        git(self.repo, "add", "projects/a/_rules", "projects/a/notes", "projects/a/run.sh", "projects/a/link",
+            "projects/b")
+        git(self.repo, "commit", "-q", "-m", "test: seed")
+        rule_id = git(self.repo, "hash-object", "projects/a/_rules/r one.md").strip()
+        result = committed_blobs(self.repo, "projects/a/", GIT_TIMEOUT_SECONDS)
+        self.assertEqual(sorted(result), ["projects/a/_rules/r one.md", "projects/a/link",
+                                          "projects/a/notes/\u00e9.md", "projects/a/run.sh"])
+        self.assertEqual(result["projects/a/_rules/r one.md"], ("100644", rule_id))
+        self.assertEqual(result["projects/a/run.sh"][0], "100755")
+        self.assertEqual(result["projects/a/link"][0], "120000")
+
+    def test_prefix_is_matched_case_sensitively(self) -> None:
+        write_atomic(self.repo / "projects" / "a" / "x.md", "x\n")
+        git(self.repo, "add", "projects")
+        git(self.repo, "commit", "-q", "-m", "test: seed")
+        self.assertEqual(committed_blobs(self.repo, "Projects/A/", GIT_TIMEOUT_SECONDS), {})
+
+    def test_unborn_head_gives_an_empty_map(self) -> None:
+        self.assertEqual(committed_blobs(self.repo, "projects/a/", GIT_TIMEOUT_SECONDS), {})
+
+    def test_failures_raise_git_error(self) -> None:
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "test: init")
+        (self.repo / "sub").mkdir()
+        for repo, timeout in ((self.tmp, GIT_TIMEOUT_SECONDS), (self.repo / "sub", GIT_TIMEOUT_SECONDS),
+                              (self.repo, 0.0)):
+            with self.subTest(repo=str(repo), timeout=timeout):
+                with self.assertRaises(GitError):
+                    committed_blobs(repo, "projects/a/", timeout)
+
+    def test_a_broken_head_is_an_error_not_an_empty_map(self) -> None:
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "test: init")
+        head = git(self.repo, "rev-parse", "HEAD").strip()
+        git(self.repo, "update-ref", "refs/heads/broken", head)
+        (self.repo / ".git" / "HEAD").write_text("ref: refs/heads/broken\n", encoding="utf-8")
+        ref = self.repo / ".git" / "refs" / "heads" / "broken"
+        ref.write_text("0" * 40 + "\n", encoding="utf-8")
+        with self.assertRaises(GitError):
+            committed_blobs(self.repo, "projects/a/", GIT_TIMEOUT_SECONDS)
 
 
 if __name__ == "__main__":
