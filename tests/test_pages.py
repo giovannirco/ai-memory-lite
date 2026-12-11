@@ -59,6 +59,11 @@ class SharedFrontmatterTests(unittest.TestCase):
 
 
 class PageModelTests(unittest.TestCase):
+    def test_git_blob_id_matches_git_and_refuses_an_unknown_length(self) -> None:
+        self.assertEqual(pages.git_blob_id(b"hello\n", 40), "ce013625030ba8dba906f756967f9e9ca394464a")
+        self.assertEqual(pages.git_blob_id(b"", 64), hashlib.sha256(b"blob 0\0").hexdigest())
+        self.assertIsNone(pages.git_blob_id(b"hello\n", 20))
+
     def test_defaults_come_from_the_folder(self) -> None:
         page = Page("decisions/use-utc.md", {}, "intro\n# Use UTC\n\ntext\n")
         self.assertEqual(

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import difflib
-import hashlib
 import json
 import os
 import re
@@ -40,11 +39,6 @@ _LOCAL_SETTINGS_NAME = "settings.local.json"
 _TEXT_MAX_BYTES = 65536
 _HANDOFF_SUFFIX = ".md"
 _PAGE_NEEDS_TERMINAL = "page --file and other projects need a terminal"
-_PENDING_FOLDER = "_pending"
-_PROTECTED_WRITE_REASON = "direct write to a protected page"
-_PROTECTED_DELETE_REASON = "direct delete of a protected page"
-_REGULAR_FILE_MODES = ("100644", "100755")
-_SHA1_HEX_LENGTH = 40
 _FRONTMATTER_LINE = re.compile(r"^line (\d+):")
 COMMIT_TIMEOUT_SECONDS = 10.0
 LOCK_RETRY_SECONDS = 5.0
@@ -53,8 +47,6 @@ HEAD_CHECK_TIMEOUT_SECONDS = 10.0
 _PENDING_NEEDS_TERMINAL = "pending {} needs an interactive terminal on stdin and stdout; run it yourself in a terminal"
 _PENDING_REFUSED = "refused, nothing changed"
 _PENDING_PROMPTS = {"approve": "Approve", "reject": "Reject"}
-_STRIPPED_CATEGORIES = ("Cc", "Cf", "Co", "Cn", "Zl", "Zp")
-_KEPT_CONTROLS = ("\t", "\n")
 _DIFF_UNAVAILABLE = "diff: not available (the proposal or its target cannot be shown)"
 _APPROVE_STOPPED = "pending approve stopped partway"
 _APPROVE_NOT_COMMITTED = ("approved files are written but not committed; propose and approve the same text "
@@ -367,13 +359,6 @@ def _repo_name(repo_root: Path, file: Path) -> str:
         return str(file)
 
 
-def _blob_id(data: bytes, id_length: int) -> str:
-    content = b"blob %d\0" % len(data) + data
-    if id_length == _SHA1_HEX_LENGTH:
-        return hashlib.sha1(content).hexdigest()
-    return hashlib.sha256(content).hexdigest()
-
-
 def _commit_with_retries(config: Config, paths: MemoryPaths, repo_root: Path,
                          contents: Mapping[Path, Optional[bytes]], message: str) -> gitrepo.CommitResult:
     redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
@@ -397,9 +382,9 @@ def _mismatched(repo_root: Path, contents: Mapping[Path, Optional[bytes]], skipp
         if data is None:
             if entry is not None:
                 found.append(name)
-        elif entry is None or entry[0] not in _REGULAR_FILE_MODES:
+        elif entry is None or entry[0] not in pages.REGULAR_FILE_MODES:
             found.append(name)
-        elif _blob_id(data, len(entry[1])) != entry[1]:
+        elif pages.git_blob_id(data, len(entry[1])) != entry[1]:
             found.append(name)
     return found
 
@@ -452,7 +437,7 @@ def _protected_at_head(paths: MemoryPaths, key: str, path: str) -> bool:
         entry = gitrepo.committed_blobs(repo_root, name, HEAD_CHECK_TIMEOUT_SECONDS).get(name)
         if entry is None:
             return False
-        if entry[0] not in _REGULAR_FILE_MODES:
+        if entry[0] not in pages.REGULAR_FILE_MODES:
             return True
         data = gitrepo.read_blob(repo_root, entry[1], HEAD_CHECK_TIMEOUT_SECONDS)
     except gitrepo.GitError as error:
@@ -499,7 +484,7 @@ def _page_text(paths: MemoryPaths, key: str, path: str) -> str:
 
 
 def _pending_contents(paths: MemoryPaths, key: str, proposal_id: str, text: str) -> Dict[Path, Optional[bytes]]:
-    return {paths.project_dir(key) / _PENDING_FOLDER / f"{proposal_id}.md": text.encode("utf-8")}
+    return {paths.project_dir(key) / pages.PENDING_FOLDER / f"{proposal_id}.md": text.encode("utf-8")}
 
 
 def _read_regular_file(path: Path) -> bytes:
@@ -534,7 +519,7 @@ def _page_write(config: Config, paths: MemoryPaths, key: str, parsed: argparse.N
     protected = _protected_at_head(paths, key, path)
     ensure_memory_root(paths)
     if protected:
-        proposal = pages.propose(paths, key, path, "write", page, _PROTECTED_WRITE_REASON, None, redactor, now)
+        proposal = pages.propose(paths, key, path, "write", page, pages.PROTECTED_WRITE_REASON, None, redactor, now)
         return _proposed(config, paths, key, path, proposal.id, proposal.text)
     outcome = pages.write_page(paths, key, page, redactor, now)
     if outcome.status == "proposed":
@@ -551,7 +536,7 @@ def _page_delete(config: Config, paths: MemoryPaths, key: str, parsed: argparse.
     redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
     now = utc_now()
     if _protected_at_head(paths, key, path):
-        proposal = pages.propose(paths, key, path, "delete", None, _PROTECTED_DELETE_REASON, None, redactor, now)
+        proposal = pages.propose(paths, key, path, "delete", None, pages.PROTECTED_DELETE_REASON, None, redactor, now)
         return _proposed(config, paths, key, path, proposal.id, proposal.text)
     outcome = pages.delete_page(paths, key, path, redactor, now)
     if outcome.status == "proposed":
@@ -581,8 +566,8 @@ def _is_interactive() -> bool:
 
 
 def _printable(text: str) -> str:
-    return "".join(character for character in text if character in _KEPT_CONTROLS or (
-        ord(character) not in IGNORABLE_CODE_POINTS and unicodedata.category(character) not in _STRIPPED_CATEGORIES))
+    return "".join(character for character in text if character in pages.ALLOWED_CONTROLS or (
+        ord(character) not in IGNORABLE_CODE_POINTS and unicodedata.category(character) not in pages.HIDDEN_CATEGORIES))
 
 
 def _print_untrusted(text: str) -> None:
@@ -616,9 +601,9 @@ def _snapshot_not_committed(paths: MemoryPaths, key: str, proposal: pages.Propos
         entry = gitrepo.committed_blobs(repo_root, name, HEAD_CHECK_TIMEOUT_SECONDS).get(name)
     except gitrepo.GitError as error:
         raise _UserError(f"{proposal.target}: cannot check the committed copy: {error}") from error
-    if entry is None or entry[0] not in _REGULAR_FILE_MODES:
+    if entry is None or entry[0] not in pages.REGULAR_FILE_MODES:
         return True
-    return _blob_id(proposal.target_snapshot, len(entry[1])) != entry[1]
+    return pages.git_blob_id(proposal.target_snapshot, len(entry[1])) != entry[1]
 
 
 def _count_line(proposal_id: str, diff: str) -> str:
@@ -694,7 +679,7 @@ def _approved_contents(paths: MemoryPaths, key: str, changed: Sequence[str], wri
 
 
 def _approve_started(paths: MemoryPaths, key: str, chosen: Sequence[pages.Proposal]) -> bool:
-    folder = paths.project_dir(key) / _PENDING_FOLDER
+    folder = paths.project_dir(key) / pages.PENDING_FOLDER
     return any(not os.path.lexists(folder / f"{proposal.id}.md") for proposal in chosen)
 
 

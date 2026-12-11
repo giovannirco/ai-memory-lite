@@ -39,21 +39,21 @@ _READ_PATH_PATTERN = re.compile(
 )
 _FILE_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*\.md$")
 _PAGE_PATH_MAX_LENGTH = 120
-_PENDING_FOLDER = "_pending"
+PENDING_FOLDER = "_pending"
 _PENDING_PREFIX = "pending_"
 _KEY_ORDER = ("title", "kind", "tier", "pinned", "tags", "entities", "abstract", "expires_at", "session_id", "agent")
 _PROPOSAL_ACTIONS = ("write", "delete")
-_PROTECTED_WRITE_REASON = "direct write to a protected page"
-_PROTECTED_DELETE_REASON = "direct delete of a protected page"
+PROTECTED_WRITE_REASON = "direct write to a protected page"
+PROTECTED_DELETE_REASON = "direct delete of a protected page"
 _DATE_ONLY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _PENDING_ID_PATTERN = re.compile(r"^[a-z0-9_][a-z0-9._-]*$")
-_ALLOWED_CONTROLS = ("\t", "\n")
-_HIDDEN_CATEGORIES = ("Cc", "Cf", "Co", "Cn", "Zl", "Zp")
+ALLOWED_CONTROLS = ("\t", "\n")
+HIDDEN_CATEGORIES = ("Cc", "Cf", "Co", "Cn", "Zl", "Zp")
 _TARGET_PRESENT = b"\x00present\x00"
 _TARGET_ABSENT = b"\x00absent"
 _LINE_BREAKS = ("\r\n", "\r", "\u2028", "\u2029")
-_RESERVED_PROJECT_KEYS = PROTECTED_FOLDERS + (_PENDING_FOLDER,)
-_REGULAR_FILE_MODES = ("100644", "100755")
+_RESERVED_PROJECT_KEYS = PROTECTED_FOLDERS + (PENDING_FOLDER,)
+REGULAR_FILE_MODES = ("100644", "100755")
 _SHA1_HEX_LENGTH = 40
 _SHA256_HEX_LENGTH = 64
 _READ_CHUNK_BYTES = 65536
@@ -373,7 +373,7 @@ def _read_listed(project: Path, path: str) -> Optional[bytes]:
         return None
 
 
-def _git_blob_id(data: bytes, id_length: int) -> Optional[str]:
+def git_blob_id(data: bytes, id_length: int) -> Optional[str]:
     content = b"blob %d\0" % len(data) + data
     if id_length == _SHA1_HEX_LENGTH:
         return hashlib.sha1(content).hexdigest()
@@ -384,9 +384,9 @@ def _git_blob_id(data: bytes, id_length: int) -> Optional[str]:
 
 def _matches_head(path: str, data: Optional[bytes], committed: Mapping[str, Tuple[str, str]]) -> bool:
     entry = committed.get(path)
-    if entry is None or data is None or entry[0] not in _REGULAR_FILE_MODES:
+    if entry is None or data is None or entry[0] not in REGULAR_FILE_MODES:
         return False
-    return _git_blob_id(data, len(entry[1])) == entry[1]
+    return git_blob_id(data, len(entry[1])) == entry[1]
 
 
 def _parsed_bytes(path: str, data: bytes) -> Optional[Page]:
@@ -502,8 +502,8 @@ def write_page(paths: MemoryPaths, project_key: str, page: Page, redactor: Redac
     scrubbed = _normalised_line_endings(_scrub_page(page, redactor))
     text, written = _render_checked(path, scrubbed.meta, scrubbed.body)
     if is_protected(path, written.meta) or (on_disk is not None and on_disk.pinned()):
-        proposal = propose(paths, project_key, path, "write", page, _PROTECTED_WRITE_REASON, None, redactor, now)
-        return WriteOutcome("proposed", f"{_PENDING_FOLDER}/{proposal.id}.md", proposal.text)
+        proposal = propose(paths, project_key, path, "write", page, PROTECTED_WRITE_REASON, None, redactor, now)
+        return WriteOutcome("proposed", f"{PENDING_FOLDER}/{proposal.id}.md", proposal.text)
     _log_file(paths, project_key, now)
     action = "update" if on_disk is not None else "create"
     write_atomic(target, text)
@@ -518,8 +518,8 @@ def delete_page(paths: MemoryPaths, project_key: str, path: str, redactor: Redac
     if on_disk is None:
         raise PageError(f"page not found: {path}")
     if is_protected(path, on_disk.meta):
-        proposal = propose(paths, project_key, path, "delete", None, _PROTECTED_DELETE_REASON, None, redactor, now)
-        return WriteOutcome("proposed", f"{_PENDING_FOLDER}/{proposal.id}.md", proposal.text)
+        proposal = propose(paths, project_key, path, "delete", None, PROTECTED_DELETE_REASON, None, redactor, now)
+        return WriteOutcome("proposed", f"{PENDING_FOLDER}/{proposal.id}.md", proposal.text)
     _log_file(paths, project_key, now)
     target.unlink()
     append_log(paths, project_key, now, "delete", on_disk.title(), redactor)
@@ -557,7 +557,7 @@ def propose(paths: MemoryPaths, project_key: str, target: str, action: str, page
     if _has_hidden_characters(text):
         raise PageError(f"{target}: contains invisible, control or format characters")
     proposal_id = _proposal_id(target)
-    pending_file = _guarded_file(_project(paths, project_key), _PENDING_FOLDER, f"{proposal_id}.md")
+    pending_file = _guarded_file(_project(paths, project_key), PENDING_FOLDER, f"{proposal_id}.md")
     current = _target_bytes(target, _page_file(paths, project_key, target))
     write_atomic(pending_file, text)
     return Proposal(proposal_id, target, action, clean_reason, session_id, now, written, _digest(text, current),
@@ -617,9 +617,9 @@ def _proposal_id(target: str) -> str:
 
 
 def _is_hidden(character: str) -> bool:
-    if character in _ALLOWED_CONTROLS:
+    if character in ALLOWED_CONTROLS:
         return False
-    return ord(character) in IGNORABLE_CODE_POINTS or unicodedata.category(character) in _HIDDEN_CATEGORIES
+    return ord(character) in IGNORABLE_CODE_POINTS or unicodedata.category(character) in HIDDEN_CATEGORIES
 
 
 def _has_hidden_characters(text: str) -> bool:
@@ -633,7 +633,7 @@ def _escaped_hidden(text: str) -> str:
 def _pending_file(paths: MemoryPaths, project_key: str, proposal_id: str) -> Path:
     if _PENDING_ID_PATTERN.fullmatch(proposal_id) is None:
         raise PageError(f"invalid proposal id: {proposal_id}")
-    return _guarded_file(_project(paths, project_key), _PENDING_FOLDER, f"{proposal_id}.md")
+    return _guarded_file(_project(paths, project_key), PENDING_FOLDER, f"{proposal_id}.md")
 
 
 def _pending_string(meta: Dict[str, Any], key: str, proposal_id: str) -> str:
@@ -704,7 +704,7 @@ def _pending_ids(paths: MemoryPaths, project_key: str) -> List[str]:
     project = _readable_project(paths, project_key)
     if project is None:
         return []
-    directory = project / _PENDING_FOLDER
+    directory = project / PENDING_FOLDER
     if directory.is_symlink() or not directory.is_dir():
         return []
     try:
@@ -825,7 +825,7 @@ def approve(paths: MemoryPaths, project_key: str, ids: Sequence[str], expected: 
             append_log(paths, project_key, now, "delete", title, redactor)
         _pending_file(paths, project_key, proposal.id).unlink()
     changed = [proposal.target for proposal, _text in planned]
-    changed += [f"{_PENDING_FOLDER}/{proposal.id}.md" for proposal, _text in planned]
+    changed += [f"{PENDING_FOLDER}/{proposal.id}.md" for proposal, _text in planned]
     changed.append(log_file.name)
     return changed
 
@@ -837,7 +837,7 @@ def reject(paths: MemoryPaths, project_key: str, ids: Sequence[str]) -> List[str
     removed: List[str] = []
     for proposal_id in proposal_ids:
         _pending_file(paths, project_key, proposal_id).unlink()
-        removed.append(f"{_PENDING_FOLDER}/{proposal_id}.md")
+        removed.append(f"{PENDING_FOLDER}/{proposal_id}.md")
     return removed
 
 
