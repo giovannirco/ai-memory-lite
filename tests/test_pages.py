@@ -525,6 +525,7 @@ class PendingTests(unittest.TestCase):
         )
 
 
+INVISIBLE_CHARACTERS = ("\u034f", "\ufe0f", "\U000e0100", "\u3164", "\u2800", "\ue000", "\u0378")
 HAND_WRITTEN_PENDING = ("---\ntitle: {title}\npending_target: {target}\npending_action: write\n"
                         "pending_reason: r\npending_created: 2026-12-10T14:03:22Z\n---\n\n{body}\n")
 
@@ -557,6 +558,25 @@ class PendingRulingTests(unittest.TestCase):
         self.assertFalse((self.fx.project_dir() / "_rules").exists())
         self.assertFalse((self.fx.project_dir() / "notes").exists())
         self.assertFalse((self.fx.project_dir() / "log-2026-12.md").exists())
+
+    def test_invisible_characters_are_refused_by_propose_list_and_approve(self) -> None:
+        for character in INVISIBLE_CHARACTERS:
+            with self.subTest(character=f"U+{ord(character):04X}"):
+                with self.assertRaises(PageError):
+                    self._propose("_rules/s.md", "S", f"run{character}\n")
+                self.assertFalse((self.fx.project_dir() / "_pending" / "_rules--s.md").exists())
+                pending = self._hand_write("_rules--s", "_rules/s.md", "S", f"run{character}")
+                self.assertEqual(pages.list_pending(self.fx.paths, self.fx.key), [])
+                with self.assertRaises(PageError):
+                    pages.approve(self.fx.paths, self.fx.key, ["_rules--s"],
+                                  shown(self.fx.paths, self.fx.key, ["_rules--s"]), self.fx.redactor, NOW)
+                self.assertFalse((self.fx.project_dir() / "_rules" / "s.md").exists())
+                pending.unlink()
+                self.fx.put("notes/t.md", f"---\ntitle: T\n---\n\nold{character}\n")
+                change = self._propose("notes/t.md", "T", "new\n")
+                with self.assertRaises(PageError):
+                    pages.proposal_diff(self.fx.paths, self.fx.key, change)
+                (self.fx.project_dir() / "_pending" / "notes--t.md").unlink()
 
     def test_reject_removes_a_proposal_with_hidden_characters(self) -> None:
         self._hand_write("_rules--esc", "_rules/esc.md", "Esc", "visible\x1b[2Khidden")

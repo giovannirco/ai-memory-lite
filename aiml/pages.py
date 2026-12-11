@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from aiml.brief import IGNORABLE_CODE_POINTS
 from aiml.event import SESSION_ID_PATTERN, parse_ts
 from aiml.frontmatter import FrontmatterError, parse_frontmatter, render_frontmatter
 from aiml.redact import Redactor
@@ -47,7 +48,7 @@ _PROTECTED_DELETE_REASON = "direct delete of a protected page"
 _DATE_ONLY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _PENDING_ID_PATTERN = re.compile(r"^[a-z0-9_][a-z0-9._-]*$")
 _ALLOWED_CONTROLS = ("\t", "\n")
-_HIDDEN_CATEGORIES = ("Cc", "Cf", "Zl", "Zp")
+_HIDDEN_CATEGORIES = ("Cc", "Cf", "Co", "Cn", "Zl", "Zp")
 _TARGET_PRESENT = b"\x00present\x00"
 _TARGET_ABSENT = b"\x00absent"
 _LINE_BREAKS = ("\r\n", "\r", "\u2028", "\u2029")
@@ -553,6 +554,8 @@ def propose(paths: MemoryPaths, project_key: str, target: str, action: str, page
     if session_id is not None:
         meta["pending_session"] = session_id
     text = _render(target, meta, scrubbed.body if scrubbed is not None else "")
+    if _has_hidden_characters(text):
+        raise PageError(f"{target}: contains invisible, control or format characters")
     proposal_id = _proposal_id(target)
     pending_file = _guarded_file(_project(paths, project_key), _PENDING_FOLDER, f"{proposal_id}.md")
     current = _target_bytes(target, _page_file(paths, project_key, target))
@@ -617,7 +620,7 @@ def _has_hidden_characters(text: str) -> bool:
     for character in text:
         if character in _ALLOWED_CONTROLS:
             continue
-        if unicodedata.category(character) in _HIDDEN_CATEGORIES:
+        if ord(character) in IGNORABLE_CODE_POINTS or unicodedata.category(character) in _HIDDEN_CATEGORIES:
             return True
     return False
 

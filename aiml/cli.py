@@ -10,13 +10,14 @@ import signal
 import stat
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from aiml import gitrepo, health, pages
 from aiml.adapters.base import ForeignHooksError, InstallChange, InstallError, apply_changes, get_adapter
 from aiml.adapters.claude_code import is_memory_hook_command
-from aiml.brief import escape_untrusted, wrap_untrusted
+from aiml.brief import IGNORABLE_CODE_POINTS, escape_untrusted, wrap_untrusted
 from aiml.config import Config, ConfigError, load_config
 from aiml.event import SESSION_ID_PATTERN, Event, utc_now
 from aiml.frontmatter import FrontmatterError, parse_frontmatter
@@ -51,7 +52,8 @@ HEAD_CHECK_TIMEOUT_SECONDS = 10.0
 _PENDING_NEEDS_TERMINAL = "pending {} needs an interactive terminal on stdin and stdout; run it yourself in a terminal"
 _PENDING_REFUSED = "refused, nothing changed"
 _PENDING_PROMPTS = {"approve": "Approve", "reject": "Reject"}
-_HIDDEN_CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f]")
+_STRIPPED_CATEGORIES = ("Cc", "Cf", "Co", "Cn", "Zl", "Zp")
+_KEPT_CONTROLS = ("\t", "\n")
 _DIFF_UNAVAILABLE = "diff: not available (the proposal or its target cannot be shown)"
 _APPROVE_STOPPED = "pending approve stopped partway"
 
@@ -573,7 +575,8 @@ def _is_interactive() -> bool:
 
 
 def _printable(text: str) -> str:
-    return _HIDDEN_CONTROLS.sub("", text)
+    return "".join(character for character in text if character in _KEPT_CONTROLS or (
+        ord(character) not in IGNORABLE_CODE_POINTS and unicodedata.category(character) not in _STRIPPED_CATEGORIES))
 
 
 def _print_untrusted(text: str) -> None:
@@ -593,9 +596,9 @@ def _proposal_block(proposal: pages.Proposal, diff: str) -> str:
 
 
 def _count_line(proposal_id: str, diff: str) -> str:
-    lines = diff.splitlines()
-    added = sum(1 for line in lines if line.startswith("+") and not line.startswith("+++"))
-    removed = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
+    body = diff.split("\n")[2:]
+    added = sum(1 for line in body if line.startswith("+"))
+    removed = sum(1 for line in body if line.startswith("-"))
     return f"{proposal_id}: +{added} -{removed} lines"
 
 
@@ -664,12 +667,24 @@ def _approved_contents(paths: MemoryPaths, key: str, changed: Sequence[str], wri
     return contents
 
 
+def _approve_started(paths: MemoryPaths, key: str, chosen: Sequence[pages.Proposal]) -> bool:
+    folder = paths.project_dir(key) / _PENDING_FOLDER
+    return any(not os.path.lexists(folder / f"{proposal.id}.md") for proposal in chosen)
+
+
 def _pending_approve(config: Config, paths: MemoryPaths, key: str, parsed: argparse.Namespace) -> int:
     listed = {proposal.id: proposal for proposal in pages.list_pending(paths, key)}
     entries = [entry.id for entry in pages.pending_entries(paths, key)]
     for proposal_id in parsed.ids:
         if proposal_id in entries and proposal_id not in listed:
             raise _not_shown_exactly(proposal_id)
+    unshowable = [proposal_id for proposal_id in entries if proposal_id not in listed]
+    if parsed.all and unshowable:
+        note = (f"{len(unshowable)} proposal(s) cannot be shown exactly and were left out; reject them with "
+                f"aiml pending reject {' '.join(unshowable)}")
+        if not listed:
+            raise _UserError(note)
+        sys.stderr.write("aiml: " + note + "\n")
     chosen = [listed[proposal_id] for proposal_id in _selected_ids(key, list(listed), parsed.ids, parsed.all)]
     shown: List[Tuple[str, str]] = []
     for proposal in chosen:
@@ -686,7 +701,9 @@ def _pending_approve(config: Config, paths: MemoryPaths, key: str, parsed: argpa
     try:
         changed = pages.approve(paths, key, [proposal.id for proposal in chosen],
                                 {proposal.id: proposal.digest for proposal in chosen}, redactor, now)
-    except OSError as error:
+    except (OSError, PageError) as error:
+        if isinstance(error, PageError) and not _approve_started(paths, key, chosen):
+            raise
         health.log_error(paths, "cli:pending", RuntimeError(_APPROVE_STOPPED))
         raise _UserError(_APPROVE_STOPPED + "; some files may have changed and nothing was committed; "
                          "see aiml status") from error
