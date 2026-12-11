@@ -46,6 +46,7 @@ _WORKLOG_NEEDS_TERMINAL = "worklog --file needs a terminal"
 _WORKLOG_NOT_CONFIGURED = "work log is not configured (set worklog_root)"
 _HEREDOC_DELIMITER = "AIML_TASK"
 _DELIMITER_REPLACEMENT = "[AIML_TASK]"
+_HIDDEN_OR_SURROGATE = pages.HIDDEN_CATEGORIES + ("Cs",)
 _FRONTMATTER_LINE = re.compile(r"^line (\d+):")
 COMMIT_TIMEOUT_SECONDS = 10.0
 LOCK_RETRY_SECONDS = 5.0
@@ -586,7 +587,7 @@ def _is_interactive() -> bool:
 
 def _printable(text: str) -> str:
     return "".join(character for character in text if character in pages.ALLOWED_CONTROLS or (
-        ord(character) not in IGNORABLE_CODE_POINTS and unicodedata.category(character) not in pages.HIDDEN_CATEGORIES))
+        ord(character) not in IGNORABLE_CODE_POINTS and unicodedata.category(character) not in _HIDDEN_OR_SURROGATE))
 
 
 def _agent_text(text: str, redactor: Redactor) -> str:

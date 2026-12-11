@@ -46,6 +46,7 @@ _SCAN_CHECK_EVERY = 256
 _COUNT_CHUNK_BYTES = 1024 * 1024
 _HEREDOC_DELIMITERS = ("AIML_PAGE", "AIML_TASK")
 _CUT_MARK = "…"
+_HIDDEN_OR_SURROGATE = pages.HIDDEN_CATEGORIES + ("Cs",)
 _PENDING_PREFIX = "_pending/"
 _EVENT_DROPPED_KEYS = ("agent", "cwd", "session_id")
 
@@ -428,7 +429,7 @@ def brief_instruction(queue_len: int) -> Optional[str]:
 
 def _printable(text: str) -> str:
     return "".join(character for character in text if character in pages.ALLOWED_CONTROLS or (
-        ord(character) not in IGNORABLE_CODE_POINTS and unicodedata.category(character) not in pages.HIDDEN_CATEGORIES))
+        ord(character) not in IGNORABLE_CODE_POINTS and unicodedata.category(character) not in _HIDDEN_OR_SURROGATE))
 
 
 def _without_heredoc_delimiters(text: str) -> str:
