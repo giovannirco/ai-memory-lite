@@ -567,6 +567,18 @@ class HandleEventTests(MemoryCase):
                   file_path=str(private / "notes.md"))
         self.assertEqual(capture.list_project_keys(self.paths), [])
 
+    def test_config_capture_off_applies_to_a_root_spelled_in_another_letter_case(self) -> None:
+        private = support.make_git_repo(self.work / "private")
+        if not (self.work / "PRIVATE").exists():
+            self.skipTest("the file system tells letter cases apart")
+        self.with_projects({self.work / "PRIVATE": ProjectSettings(project=None, capture=False, ignore_paths=())})
+        self.send(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="look around")
+        self.send(EventKind.TOOL_RESULT, "2026-12-10T14:02:00Z", tool="Read", tool_ok=True,
+                  text="PRIVATE CONTENT", file_path=str(private / "notes.md"))
+        self.assertEqual(self.send(EventKind.USER_PROMPT, "2026-12-10T14:03:00Z", cwd=private, text="private"),
+                         HookResult())
+        self.assertEqual([event.text for event in self.events()], ["look around"])
+
     def test_non_string_file_path_is_not_an_exclusion(self) -> None:
         event = ev(EventKind.TOOL_RESULT, cwd=str(self.repo), tool="Read", tool_ok=True, file_path=123)
         self.assertFalse(hooks._file_excluded_by_marker(event))

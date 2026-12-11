@@ -19,6 +19,7 @@ from aiml.identity import (
     read_remote_url,
     resolve_project,
     slugify_key,
+    unmatched_project_roots,
 )
 from tests.support import isolate_environment, make_git_repo
 
@@ -330,6 +331,40 @@ class ResolveProjectTests(unittest.TestCase):
         folder.mkdir()
         projects = {folder: ProjectSettings(project="Journal", capture=None, ignore_paths=())}
         self.assertEqual(resolve_project(folder, projects).key, "journal")
+
+    def test_config_entry_matches_a_root_spelled_in_another_letter_case(self) -> None:
+        repo = make_repo_with_commit(self.tmp / "api")
+        if not (self.tmp / "API").exists():
+            self.skipTest("the file system tells letter cases apart")
+        projects = {self.tmp / "API": ProjectSettings(project="Payments", capture=False, ignore_paths=())}
+        identity = resolve_project(repo, projects)
+        self.assertEqual((identity.key, identity.source), ("payments", "config"))
+        self.assertIs(identity.marker.capture, False)
+
+    def test_config_entry_for_a_missing_folder_never_matches_by_file_identity(self) -> None:
+        repo = make_repo_with_commit(self.tmp / "api")
+        projects = {self.tmp / "gone": ProjectSettings(project="Gone", capture=False, ignore_paths=())}
+        self.assertEqual(resolve_project(repo, projects).source, "folder")
+
+    def test_entries_that_name_no_repository_root_are_unmatched(self) -> None:
+        repo = make_repo_with_commit(self.tmp / "api")
+        (repo / "src").mkdir()
+        worktree = self.tmp / "elsewhere" / "feature-x"
+        git(repo, "worktree", "add", "-q", "-b", "feature-x", str(worktree))
+        plain = self.tmp / "notes"
+        plain.mkdir()
+        (self.tmp / "file.txt").write_text("x", encoding="utf-8")
+        settings = ProjectSettings(project=None, capture=False, ignore_paths=())
+        roots = [repo, repo / "src", worktree, plain, self.tmp / "missing", self.tmp / "file.txt"]
+        self.assertEqual(unmatched_project_roots({root: settings for root in roots}), roots[1:])
+        self.assertEqual(unmatched_project_roots({}), [])
+
+    def test_a_root_in_another_letter_case_is_matched(self) -> None:
+        make_repo_with_commit(self.tmp / "api")
+        if not (self.tmp / "API").exists():
+            self.skipTest("the file system tells letter cases apart")
+        settings = ProjectSettings(project=None, capture=False, ignore_paths=())
+        self.assertEqual(unmatched_project_roots({self.tmp / "API": settings}), [])
 
     def test_malformed_marker_stops_resolution(self) -> None:
         repo = make_repo_with_commit(self.tmp / "repo")

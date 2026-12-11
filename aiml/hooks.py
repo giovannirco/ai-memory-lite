@@ -15,7 +15,7 @@ from aiml.config import Config, ProjectSettings
 from aiml.event import Event, EventKind, parse_ts
 from aiml.frontmatter import render_frontmatter
 from aiml.handoff import Handoff, HandoffError, build_auto_handoff, claim, select_for_session, write_open
-from aiml.identity import ProjectIdentity, find_repo_root, read_marker, resolve_project
+from aiml.identity import ProjectIdentity, find_repo_root, project_settings, read_marker, resolve_project
 from aiml.pages import PageError
 from aiml.recap import compose_recap
 from aiml.redact import Redactor
@@ -169,7 +169,7 @@ def _file_excluded_by_marker(event: Event, projects: Optional[Mapping[Path, Proj
 
 
 def _marker_excludes(repo_root: Path, projects: Optional[Mapping[Path, ProjectSettings]]) -> bool:
-    settings = (projects or {}).get(repo_root)
+    settings = project_settings(projects, repo_root)
     if settings is not None and settings.capture is False:
         return True
     marker = read_marker(repo_root)

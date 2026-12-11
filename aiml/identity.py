@@ -6,7 +6,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional, Tuple
+from typing import Any, List, Mapping, Optional, Tuple
 
 from aiml.config import ProjectSettings
 
@@ -125,7 +125,7 @@ def slugify_key(value: str) -> str:
 def resolve_project(cwd: Path, projects: Optional[Mapping[Path, ProjectSettings]] = None) -> ProjectIdentity:
     """Name the project at cwd from its config entry, its marker, its upstream or origin remote, then its folder."""
     repo_root = find_repo_root(cwd) or cwd.resolve()
-    settings = (projects or {}).get(repo_root)
+    settings = project_settings(projects, repo_root)
     file_marker = read_marker(repo_root)
     marker = _merge(settings, file_marker)
     if settings is not None and settings.project is not None:
@@ -137,6 +137,41 @@ def resolve_project(cwd: Path, projects: Optional[Mapping[Path, ProjectSettings]
     if normalized is not None:
         return _identity(normalized.split("/", 1)[1], "remote", repo_root, marker)
     return _identity(repo_root.name or _UNNAMED, "folder", repo_root, marker)
+
+
+def project_settings(projects: Optional[Mapping[Path, ProjectSettings]], repo_root: Path) -> Optional[ProjectSettings]:
+    """Find the config entry for repo_root by path, then by file identity so other spellings of it match."""
+    if not projects:
+        return None
+    exact = projects.get(repo_root)
+    if exact is not None:
+        return exact
+    target = _file_identity(repo_root)
+    if target is None:
+        return None
+    for root, settings in projects.items():
+        if _file_identity(root) == target:
+            return settings
+    return None
+
+
+def unmatched_project_roots(projects: Mapping[Path, ProjectSettings]) -> List[Path]:
+    """List the config entries whose path is not the root of a repository."""
+    unmatched: List[Path] = []
+    for root in projects:
+        identity = _file_identity(root)
+        found = find_repo_root(root) if identity is not None and root.is_dir() else None
+        if found is None or _file_identity(found) != identity:
+            unmatched.append(root)
+    return unmatched
+
+
+def _file_identity(path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return info.st_dev, info.st_ino
 
 
 def _merge(settings: Optional[ProjectSettings], marker: Optional[Marker]) -> Optional[Marker]:
