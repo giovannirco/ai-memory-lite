@@ -4,6 +4,7 @@ import json
 import os
 import time
 import unittest
+from datetime import date
 from pathlib import Path
 from typing import Any, List, Tuple
 from unittest import mock
@@ -242,6 +243,30 @@ class CommitHookTests(WorklogHookCase):
         self.send(EventKind.SESSION_END, "2026-03-10T00:20:00Z", finish=True, source="other")
         self.assertEqual(sorted(self.worklog_subjects()), ["worklog: 2026-03-09", "worklog: 2026-03-10"])
         self.assertEqual(git_out(self.repo, "status", "--porcelain", "--", "log"), "")
+
+    def test_failed_yesterday_rebuild_is_tried_once_per_local_day(self) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-03-09T23:50:00Z", text="Late fix")
+        self.send(EventKind.ASSISTANT_TEXT, "2026-03-09T23:55:00Z", finish=True, text="Done.")
+        real_write = worklog.write_day_file
+        yesterday_calls: List[date] = []
+
+        def fail_yesterday(paths: Any, config: Any, day: date) -> Any:
+            if day == date(2026, 3, 9):
+                yesterday_calls.append(day)
+                raise worklog.WorklogError("yesterday is broken")
+            return real_write(paths, config, day)
+
+        with mock.patch("aiml.hooks.worklog.write_day_file", side_effect=fail_yesterday):
+            self.send(EventKind.USER_PROMPT, "2026-03-10T00:10:00Z", text="And one more thing")
+            self.send(EventKind.ASSISTANT_TEXT, "2026-03-10T00:15:00Z", finish=True, text="Done again.")
+            self.assertEqual(self.state()["worklog_day"], "2026-03-10")
+            self.send(EventKind.USER_PROMPT, "2026-03-10T00:40:00Z", text="A last change")
+            self.send(EventKind.ASSISTANT_TEXT, "2026-03-10T00:45:00Z", finish=True, text="Done at last.")
+        self.assertEqual(yesterday_calls, [date(2026, 3, 9)])
+        self.assertIn("- Time: 00:10 to 00:45\n", self.day_file.read_text(encoding="utf-8"))
+        self.assertEqual(self.worklog_subjects(), ["worklog: 2026-03-10", "worklog: 2026-03-10", "worklog: 2026-03-09"])
+        self.assertEqual(len([line for line in self.paths.errors_log().read_text(encoding="utf-8").splitlines()
+                              if "yesterday is broken" in line]), 1)
 
     def test_reply_commits_work_log_once_per_interval(self) -> None:
         self.send(EventKind.USER_PROMPT, "2026-03-10T14:00:00Z", text="Fix the login timeout")

@@ -439,14 +439,14 @@ def _refresh_worklog_days(event: Event, state: Dict[str, Any], config: Config, p
     today = worklog.local_day(event.ts, config.timezone)
     yesterday = today - timedelta(days=1)
     state_file = paths.session_state_file(event.session_id)
-    mark = read_json(state_file, {}).get("worklog_day") != today.isoformat()
-    if mark and _session_has_day(event, state, config, paths, yesterday):
-        mark = _refresh_worklog_day(yesterday, config, paths)
-        if deadline - time.monotonic() < COMMIT_MIN_SECONDS:
+    if read_json(state_file, {}).get("worklog_day") != today.isoformat():
+        rebuilt = _session_has_day(event, state, config, paths, yesterday)
+        if rebuilt:
+            _refresh_worklog_day(yesterday, config, paths)
+        update_json(state_file, {"worklog_day": today.isoformat()})
+        if rebuilt and deadline - time.monotonic() < COMMIT_MIN_SECONDS:
             return False
     _refresh_worklog_day(today, config, paths)
-    if mark:
-        update_json(state_file, {"worklog_day": today.isoformat()})
     return True
 
 
@@ -455,13 +455,11 @@ def _session_has_day(event: Event, state: Dict[str, Any], config: Config, paths:
     return any(worklog.local_day(item.ts, config.timezone) == day for item in events)
 
 
-def _refresh_worklog_day(day: date, config: Config, paths: MemoryPaths) -> bool:
+def _refresh_worklog_day(day: date, config: Config, paths: MemoryPaths) -> None:
     try:
         worklog.write_day_file(paths, config, day)
     except Exception as error:
         health.log_error(paths, "worklog", error)
-        return False
-    return True
 
 
 def _worklog_stop_reason(event: Event, state: Dict[str, Any], events: Sequence[Event], config: Config,
