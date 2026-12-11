@@ -1130,6 +1130,20 @@ class ApprovalShowsWholeTextTests(unittest.TestCase):
         self.assertIn(NOT_COMMITTED_NOTE, out)
         self.assertIn("_rules--use-utc: +0 -0 lines", out)
 
+    def test_a_git_error_in_the_note_check_fails_closed(self) -> None:
+        self.fx.put("_rules/use-utc.md", RULE_TEXT)
+        self.fx.commit("_rules/use-utc.md")
+        proposed = RULE_TEXT + "More.\n"
+        self.assertEqual(run_main("page", "propose", "_rules/use-utc.md", "--reason", "r", stdin=proposed)[0], 0)
+        with mock.patch.object(cli, "_is_interactive", return_value=True), \
+                mock.patch("aiml.cli.gitrepo.committed_blobs", side_effect=GitError("ls-tree failed")):
+            code, out, err = run_main("pending", "approve", "_rules--use-utc", stdin="y\n")
+        self.assertEqual(code, 1)
+        self.assertNotIn("Approve", out)
+        self.assertIn("cannot check the committed copy", err)
+        self.assertEqual((self.fx.project_dir() / "_rules" / "use-utc.md").read_text(encoding="utf-8"), RULE_TEXT)
+        self.assertTrue((self.fx.project_dir() / "_pending" / "_rules--use-utc.md").exists())
+
     def test_an_uncommitted_file_missing_from_head_gets_the_note(self) -> None:
         self.fx.put("_rules/new.md", RULE_TEXT)
         self.assertEqual(run_main("page", "propose", "_rules/new.md", "--reason", "r", stdin=RULE_TEXT + "More.\n")[0],
