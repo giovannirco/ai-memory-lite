@@ -222,6 +222,14 @@ class BriefPagesFailureTests(unittest.TestCase):
         self.assertLess(text.index(health.unreadable_pending_line(1)), text.index(UNTRUSTED_OPEN))
         self.assertNotIn("page reads skipped", self.errors())
 
+    def test_little_time_left_logs_no_pending_skip_without_proposals(self) -> None:
+        for entry in (self.fx.project_dir() / "_pending").iterdir():
+            entry.unlink()
+        self._start_with_budget(0.0)
+        skipped = [line for line in self.errors().splitlines() if "page reads skipped" in line]
+        self.assertEqual(len(skipped), 1)
+        self.assertNotIn("pending", skipped[0].split("page reads skipped near the hook deadline: ")[1].split(", "))
+
     def test_little_time_left_keeps_the_pending_count_and_opens_no_pending_file(self) -> None:
         self._add_unreadable_proposal()
         opened: List[Path] = []

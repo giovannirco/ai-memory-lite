@@ -390,6 +390,8 @@ def _pending_counts(paths: MemoryPaths, project_key: str, deadline: Optional[flo
     except (OSError, ValueError, PageError) as error:
         health.log_error(paths, "hooks.pages", error)
         return 0, ()
+    if not proposal_ids:
+        return 0, ()
     if not _page_time(deadline, skipped, "pending"):
         return len(proposal_ids), ()
     try:
