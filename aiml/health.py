@@ -4,7 +4,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from aiml import capture, gitrepo
 from aiml.config import Config
@@ -28,7 +28,8 @@ _OPEN_FOLDER_LINE = "ai-memory-lite: the memory folder can be read by other user
 _OPEN_GIT_FOLDER_LINE = ("ai-memory-lite: the git folder of the memory repository can be read by other users. "
                          "Run chmod 700 on it.")
 _GROUP_AND_OTHER_BITS = 0o077
-_COMMIT_MISSES = "commit_misses"
+COMMIT_MISSES_KEY = "commit_misses"
+WORKLOG_COMMIT_MISSES_KEY = "worklog_commit_misses"
 _UNAPPROVED_LINE = ("ai-memory-lite: %d protected page file(s) changed outside the approval commands and not injected. "
                     "Check git status in the memory folder.")
 _UNREADABLE_PENDING_LINE = ("ai-memory-lite: %d file(s) in _pending/ cannot be read as proposals. "
@@ -109,30 +110,35 @@ def mark_errors_seen(paths: MemoryPaths) -> None:
         return
 
 
-def _miss_count(data: Dict[str, Any]) -> int:
-    value = data.get(_COMMIT_MISSES, 0)
+def _miss_count(data: Dict[str, Any], key: str) -> int:
+    value = data.get(key, 0)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return 0
     return value
 
 
-def _add_miss(data: Dict[str, Any]) -> Dict[str, Any]:
-    data[_COMMIT_MISSES] = _miss_count(data) + 1
-    return data
+def _add_miss(key: str) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+    def add(data: Dict[str, Any]) -> Dict[str, Any]:
+        data[key] = _miss_count(data, key) + 1
+        return data
+    return add
 
 
-def record_commit_miss(paths: MemoryPaths) -> int:
+def record_miss(paths: MemoryPaths, key: str, where: str, message: str, reported_at: int) -> int:
     try:
         ensure_dir(paths.state_dir())
-        return _miss_count(modify_json(paths.health_file(), _add_miss))
+        count = _miss_count(modify_json(paths.health_file(), _add_miss(key)), key)
     except (OSError, ValueError):
-        return 0
+        count = 0
+    if count == reported_at:
+        log_error(paths, where, RuntimeError(message))
+    return count
 
 
-def reset_commit_misses(paths: MemoryPaths) -> None:
+def reset_misses(paths: MemoryPaths, key: str) -> None:
     try:
         ensure_dir(paths.state_dir())
-        update_json(paths.health_file(), {_COMMIT_MISSES: 0})
+        update_json(paths.health_file(), {key: 0})
     except (OSError, ValueError):
         return
 

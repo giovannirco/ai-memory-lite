@@ -19,8 +19,8 @@ from aiml.pages import PageError
 from aiml.recap import compose_recap
 from aiml.redact import Redactor
 from aiml.session_page import render_session_page, session_page_path
-from aiml.storage import (ConfinementError, MemoryPaths, confine, ensure_dir, ensure_memory_root, modify_json,
-                          read_json, update_json, write_atomic)
+from aiml.storage import (ConfinementError, MemoryPaths, confine, ensure_dir, ensure_memory_root, read_json,
+                          update_json, write_atomic)
 
 RECAP_MAX_CHARS = 8000
 COMMIT_STOP_MARGIN_SECONDS = 0.7
@@ -30,7 +30,6 @@ PAGES_GIT_TIMEOUT_SECONDS = 0.8
 RECENT_TITLES_SHOWN = 10
 HANDOFF_ATTEMPTS = 3
 PAGES_MIN_SECONDS = 0.6
-WORKLOG_COMMIT_MISSES_KEY = "worklog_commit_misses"
 
 Committed = Dict[str, Tuple[str, str]]
 
@@ -134,9 +133,9 @@ def _commit_capture(event: Event, key: str, state_file: Path, config: Config, pa
 
 
 def _count_commit_miss(paths: MemoryPaths) -> None:
-    if health.record_commit_miss(paths) == COMMIT_MISSES_REPORTED_AT:
-        health.log_error(paths, "commit", RuntimeError("the capture commit has not run %d times in a row"
-                                                       % COMMIT_MISSES_REPORTED_AT))
+    health.record_miss(paths, health.COMMIT_MISSES_KEY, "commit",
+                       "the capture commit has not run %d times in a row" % COMMIT_MISSES_REPORTED_AT,
+                       COMMIT_MISSES_REPORTED_AT)
 
 
 def _record_commit_result(event: Event, result: gitrepo.CommitResult, state_file: Path, paths: MemoryPaths) -> None:
@@ -147,7 +146,7 @@ def _record_commit_result(event: Event, result: gitrepo.CommitResult, state_file
         return
     if event.kind is not EventKind.SESSION_START and result.reason != "partial":
         update_json(state_file, {"last_commit_ts": event.ts})
-    health.reset_commit_misses(paths)
+    health.reset_misses(paths, health.COMMIT_MISSES_KEY)
 
 
 def _excluded_by_marker(cwd: Path) -> bool:
@@ -525,34 +524,10 @@ def _commit_worklog_folder(repo: Path, folder: Path, day: str, lock_file: Path, 
 
 
 def _count_worklog_miss(paths: MemoryPaths) -> None:
-    if _record_worklog_miss(paths) == COMMIT_MISSES_REPORTED_AT:
-        health.log_error(paths, "worklog", RuntimeError("the work log commit has not run %d times in a row"
-                                                        % COMMIT_MISSES_REPORTED_AT))
-
-
-def _record_worklog_miss(paths: MemoryPaths) -> int:
-    try:
-        ensure_dir(paths.state_dir())
-        return _worklog_miss_count(modify_json(paths.health_file(), _add_worklog_miss))
-    except (OSError, ValueError):
-        return 0
+    health.record_miss(paths, health.WORKLOG_COMMIT_MISSES_KEY, "worklog",
+                       "the work log commit has not run %d times in a row" % COMMIT_MISSES_REPORTED_AT,
+                       COMMIT_MISSES_REPORTED_AT)
 
 
 def _reset_worklog_misses(paths: MemoryPaths) -> None:
-    try:
-        ensure_dir(paths.state_dir())
-        update_json(paths.health_file(), {WORKLOG_COMMIT_MISSES_KEY: 0})
-    except (OSError, ValueError):
-        return
-
-
-def _worklog_miss_count(data: Dict[str, Any]) -> int:
-    value = data.get(WORKLOG_COMMIT_MISSES_KEY, 0)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return 0
-    return value
-
-
-def _add_worklog_miss(data: Dict[str, Any]) -> Dict[str, Any]:
-    data[WORKLOG_COMMIT_MISSES_KEY] = _worklog_miss_count(data) + 1
-    return data
+    health.reset_misses(paths, health.WORKLOG_COMMIT_MISSES_KEY)
