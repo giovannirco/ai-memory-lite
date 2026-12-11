@@ -132,6 +132,45 @@ class StatusTests(CommandCase):
         self.assertEqual(json.loads(self.run_cli(["status", "--json"])[1])["memory_root_exists"], False)
         self.assertFalse(self.root.exists())
 
+    def _install(self) -> Path:
+        self.assertEqual(self.run_cli(["install", "--agent", "claude-code", "--yes"], tty=True)[0], 0)
+        return self.home / ".claude" / "settings.json"
+
+    def test_installed_hooks_in_settings_give_no_warning(self) -> None:
+        self._install()
+        out = self.run_cli(["status"])[1]
+        self.assertIn("claude_code.hooks_missing: none\n", out)
+        self.assertIn("claude_code.settings_unreadable: no\n", out)
+        self.assertNotIn("warning:", out)
+
+    def test_hooks_missing_from_settings_are_warned_about(self) -> None:
+        settings = self._install()
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        del data["hooks"]["Stop"]
+        del data["hooks"]["SessionStart"]
+        settings.write_text(json.dumps(data), encoding="utf-8")
+        out = self.run_cli(["status"])[1]
+        self.assertIn("claude_code.hooks_missing: SessionStart, Stop\n", out)
+        self.assertIn("warning: the memory hooks for SessionStart, Stop are missing from %s; run aiml install "
+                      "--agent claude-code again\n" % settings, out)
+        self.assertEqual(json.loads(self.run_cli(["status", "--json"])[1])["claude_code"]["hooks_missing"],
+                         ["SessionStart", "Stop"])
+
+    def test_unparseable_settings_are_warned_about(self) -> None:
+        settings = self._install()
+        settings.write_text("{broken", encoding="utf-8")
+        out = self.run_cli(["status"])[1]
+        self.assertIn("claude_code.settings_unreadable: yes\n", out)
+        self.assertIn("warning: %s cannot be parsed; Claude Code may not run the memory hooks\n" % settings, out)
+
+    def test_settings_are_not_checked_when_not_installed(self) -> None:
+        settings = self.home / ".claude" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text("{broken", encoding="utf-8")
+        out = self.run_cli(["status"])[1]
+        self.assertIn("claude_code.settings_unreadable: no\n", out)
+        self.assertNotIn("warning:", out)
+
     def test_unreadable_managed_policy_is_listed(self) -> None:
         self.assertIn("claude_code.managed_policy.unreadable: none\n", self.run_cli(["status"])[1])
         policy = self.tmp / "managed-settings.json"

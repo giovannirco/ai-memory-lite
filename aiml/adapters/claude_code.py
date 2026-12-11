@@ -626,4 +626,35 @@ class ClaudeCodeAdapter:
                              _json_text(data), settings_text)
 
     def status(self) -> Dict[str, Any]:
-        return {"installed": self.manifest_path.exists(), "managed_policy": read_managed_policy(self.policy_files)}
+        installed = self.manifest_path.exists()
+        report: Dict[str, Any] = {"installed": installed, "managed_policy": read_managed_policy(self.policy_files),
+                                  "settings_unreadable": False, "hooks_missing": []}
+        if installed:
+            report.update(self._settings_hook_check())
+        return report
+
+    def _settings_hook_check(self) -> Dict[str, Any]:
+        try:
+            manifest = self._read_manifest()
+        except InstallError:
+            return {}
+        if manifest is None:
+            return {}
+        try:
+            text = read_current_text(self.settings_path)
+            data = {} if text is None else json.loads(text)
+        except (InstallError, ValueError):
+            return {"settings_unreadable": True}
+        if not isinstance(data, dict):
+            return {"settings_unreadable": True}
+        hooks = data.get("hooks")
+        hooks = hooks if isinstance(hooks, dict) else {}
+        prefix = manifest["command_prefix"]
+        missing = []
+        for settings_name, cli_name in HOOK_EVENTS:
+            command = f"{prefix} hook --agent {AGENT_NAME} --event {cli_name}"
+            groups = hooks.get(settings_name)
+            entries = _hook_entries({settings_name: groups}) if isinstance(groups, list) else []
+            if not any(entry.get("command") == command for entry in entries):
+                missing.append(settings_name)
+        return {"hooks_missing": missing}

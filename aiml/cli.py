@@ -206,6 +206,8 @@ def _status_lines(report: Dict[str, Any]) -> List[str]:
         policy = claude["managed_policy"]
         local = claude["local_settings"]
         lines.append(f"claude_code.installed: {_status_value(claude['installed'])}")
+        lines.append(f"claude_code.hooks_missing: {_status_value(claude['hooks_missing'])}")
+        lines.append(f"claude_code.settings_unreadable: {_status_value(claude['settings_unreadable'])}")
         for name in ("present", "hooks_blocked", "skills_blocked", "agents_blocked", "unreadable"):
             lines.append(f"claude_code.managed_policy.{name}: {_status_value(policy[name])}")
         lines.append(f"claude_code.local_settings.memory_hooks: {local['memory_hooks']}")
@@ -215,7 +217,13 @@ def _status_lines(report: Dict[str, Any]) -> List[str]:
     if report["memory_git_folder_open_to_others"]:
         lines.append("warning: other users can read the git folder %s of the memory repository; run chmod 700 on it"
                      % report["memory_git_folder"])
-    local = report["claude_code"]["local_settings"]
+    claude = report["claude_code"]
+    if claude["settings_unreadable"]:
+        lines.append("warning: %s cannot be parsed; Claude Code may not run the memory hooks" % claude["settings_path"])
+    if claude["hooks_missing"]:
+        lines.append("warning: the memory hooks for %s are missing from %s; run aiml install --agent claude-code again"
+                     % (", ".join(claude["hooks_missing"]), claude["settings_path"]))
+    local = claude["local_settings"]
     if local["memory_hooks"] > 0:
         lines.append("warning: %d hook command(s) of a memory system are in %s; install does not manage that file"
                      % (local["memory_hooks"], local["path"]))
@@ -228,6 +236,7 @@ def _run_status(config: Config, as_json: bool) -> int:
     adapter = get_adapter(_AGENT)
     claude = adapter.status()
     claude["local_settings"] = _local_settings_report(adapter.claude_dir / _LOCAL_SETTINGS_NAME)
+    claude["settings_path"] = str(adapter.settings_path)
     report["claude_code"] = claude
     if as_json:
         sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
