@@ -368,6 +368,31 @@ def _errors_log_if_safe(paths: MemoryPaths) -> Optional[Path]:
         return None
 
 
+def _distill_queue_count(paths: MemoryPaths) -> Optional[int]:
+    from aiml import distill
+    try:
+        return len(distill.read_queue(paths))
+    except (OSError, ValueError):
+        return None
+
+
+def _pending_by_project(paths: MemoryPaths) -> Dict[str, int]:
+    from aiml import pages
+    try:
+        project_keys = capture.list_project_keys(paths)
+    except (OSError, ValueError):
+        return {}
+    counts: Dict[str, int] = {}
+    for key in project_keys:
+        try:
+            count = len(pages.list_pending(paths, key))
+        except (OSError, ValueError, pages.PageError):
+            continue
+        if count > 0:
+            counts[key] = count
+    return counts
+
+
 def status_report(paths: MemoryPaths, config: Config) -> Dict[str, Any]:
     memory_git_root = gitrepo.find_git_root(paths.root)
     worklog_git_root = None if config.worklog_root is None else gitrepo.find_git_root(config.worklog_root)
@@ -393,4 +418,8 @@ def status_report(paths: MemoryPaths, config: Config) -> Dict[str, Any]:
     report["state_folder_unsafe"] = errors_log is None
     report["errors_log"] = None if errors_log is None else str(errors_log)
     report.update(_store_counts(paths))
+    report["distill_queue"] = _distill_queue_count(paths)
+    pending = _pending_by_project(paths)
+    report["pending_proposals"] = sum(pending.values())
+    report["pending_by_project"] = pending
     return report

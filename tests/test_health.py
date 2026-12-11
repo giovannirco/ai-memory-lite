@@ -137,6 +137,13 @@ class LinkedStateTests(MemoryCase):
         self.assertIsNone(report["errors_log"])
         self.assertEqual(list(self.outside.iterdir()), [])
 
+    def test_a_linked_state_folder_reports_no_distill_queue(self) -> None:
+        report = health.status_report(self.paths, self.config)
+        self.assertIsNone(report["distill_queue"])
+        self.assertEqual(report["pending_proposals"], 0)
+        self.assertEqual(report["pending_by_project"], {})
+        self.assertEqual(list(self.outside.iterdir()), [])
+
     def test_a_safe_state_folder_is_reported_as_such(self) -> None:
         (self.root / "local").unlink()
         report = health.status_report(self.paths, self.config)

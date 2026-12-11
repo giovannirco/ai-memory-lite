@@ -210,6 +210,10 @@ def _local_settings_report(path: Path) -> Dict[str, Any]:
 def _status_lines(report: Dict[str, Any]) -> List[str]:
     lines: List[str] = []
     for key in sorted(report):
+        if key == "pending_by_project":
+            for project_key in sorted(report[key]):
+                lines.append(f"pending_by_project.{project_key}: {report[key][project_key]}")
+            continue
         if key != "claude_code":
             lines.append(f"{key}: {_status_value(report[key])}")
             continue

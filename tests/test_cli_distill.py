@@ -4,10 +4,15 @@ import contextlib
 import io
 import json
 import unittest
+from datetime import datetime, timezone
 from typing import Any, Dict, Tuple
+from unittest import mock
 
-from aiml import cli, distill
+from aiml import cli, distill, health, pages
+from aiml.adapters.claude_code import ClaudeCodeAdapter
 from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
+from aiml.pages import Page
+from aiml.redact import Redactor
 from tests.memory_fixture import MemoryFixture
 from tests.support import isolate_environment, make_config, make_memory_root, write_config_file
 from tests.test_cli_pages import NOTE_TEXT, enter_work, run_main
@@ -138,3 +143,49 @@ class QueuedSessionProposeTest(unittest.TestCase):
                 self.assertEqual((code, out), (2, ""))
                 self.assertEqual(err, "aiml: page --file and other projects need a terminal\n")
         self.assertEqual(sorted(path.name for path in self.other.rglob("*")), ["notes", "x.md"])
+
+
+class DistillStatusTest(CliCase):
+    def setUp(self) -> None:
+        super().setUp()
+        adapter = ClaudeCodeAdapter(home=self.base, policy_files=[])
+        patcher = mock.patch("aiml.cli.get_adapter", side_effect=lambda name: adapter)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def propose(self, project_key: str, target: str) -> None:
+        pages.propose(self.paths, project_key, target, "write", Page(path=target, meta={"title": target}, body="x"),
+                      "reason", None, Redactor(), "2026-12-10T14:00:00Z")
+
+    def test_counts_start_at_zero(self) -> None:
+        report = health.status_report(self.paths, self.config)
+        self.assertEqual(report["distill_queue"], 0)
+        self.assertEqual(report["pending_proposals"], 0)
+        self.assertEqual(report["pending_by_project"], {})
+        code, out, _ = self.run_cli("status")
+        self.assertEqual(code, 0)
+        self.assertIn("distill_queue: 0\n", out)
+        self.assertIn("pending_proposals: 0\n", out)
+        self.assertNotIn("pending_by_project", out)
+
+    def test_counts_queue_and_pending(self) -> None:
+        distill.enqueue(self.paths, "acme-api", "s1", "2026-12-10T14:00:00Z")
+        distill.enqueue(self.paths, "acme-api", "s2", "2026-12-10T14:01:00Z")
+        distill.enqueue(self.paths, "web", "s3", "2026-12-10T14:02:00Z")
+        distill.mark_done(self.paths, "s3", 12)
+        distill.claim_batch(self.paths, self.config, datetime(2026, 12, 10, 15, 0, 0, tzinfo=timezone.utc))
+        self.propose("acme-api", "decisions/use-utc.md")
+        self.propose("acme-api", "gotchas/flaky-login.md")
+        self.propose("web", "_rules/no-force-push.md")
+        report = health.status_report(self.paths, self.config)
+        self.assertEqual(report["distill_queue"], 2)
+        self.assertEqual(report["pending_proposals"], 3)
+        self.assertEqual(report["pending_by_project"], {"acme-api": 2, "web": 1})
+        code, out, _ = self.run_cli("status")
+        self.assertEqual(code, 0)
+        self.assertIn("distill_queue: 2\n", out)
+        self.assertIn("pending_proposals: 3\n", out)
+        self.assertIn("pending_by_project.acme-api: 2\npending_by_project.web: 1\n", out)
+        code, out, _ = self.run_cli("status", "--json")
+        self.assertEqual(json.loads(out)["pending_by_project"], {"acme-api": 2, "web": 1})
+        self.assertEqual(json.loads(out)["distill_queue"], 2)
