@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from aiml.event import SESSION_ID_PATTERN
+from aiml.event import SESSION_ID_PATTERN, parse_ts
 from aiml.frontmatter import FrontmatterError, parse_frontmatter, render_frontmatter
 from aiml.redact import Redactor
 from aiml.storage import ConfinementError, MemoryPaths, append_line, confine, write_atomic
@@ -44,6 +44,7 @@ _PROTECTED_DELETE_REASON = "direct delete of a protected page"
 _DATE_ONLY_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _PENDING_ID_PATTERN = re.compile(r"^[a-z0-9_][a-z0-9._-]*$")
 _ALLOWED_CONTROLS = ("\t", "\n")
+_RESERVED_PROJECT_KEYS = tuple(KIND_BY_FOLDER) + (_PENDING_FOLDER,)
 
 
 class PageError(Exception):
@@ -155,6 +156,24 @@ class WriteOutcome:
     path: str
 
 
+def _readable_project(paths: MemoryPaths, project_key: str) -> Optional[Path]:
+    if project_key in _RESERVED_PROJECT_KEYS:
+        raise PageError(f"invalid project key: {project_key}")
+    try:
+        if (paths.projects_dir() / project_key).is_symlink():
+            return None
+        return paths.project_dir(project_key)
+    except ConfinementError as error:
+        raise PageError(f"invalid project key: {project_key}") from error
+
+
+def _project(paths: MemoryPaths, project_key: str) -> Path:
+    project = _readable_project(paths, project_key)
+    if project is None:
+        raise PageError(f"refusing a linked project folder: {project_key}")
+    return project
+
+
 def _guarded_file(project: Path, folder: str, name: str) -> Path:
     directory = project / folder
     if directory.is_symlink():
@@ -170,11 +189,15 @@ def _guarded_file(project: Path, folder: str, name: str) -> Path:
 
 def _page_file(paths: MemoryPaths, project_key: str, path: str) -> Path:
     folder, name = path.split("/", 1)
-    return _guarded_file(paths.project_dir(project_key), folder, name)
+    return _guarded_file(_project(paths, project_key), folder, name)
 
 
 def _log_file(paths: MemoryPaths, project_key: str, ts: str) -> Path:
-    project = paths.project_dir(project_key)
+    try:
+        parse_ts(ts)
+    except ValueError as error:
+        raise PageError(f"invalid log timestamp: {ts!r}") from error
+    project = _project(paths, project_key)
     candidate = project / f"log-{ts[:7]}.md"
     if candidate.is_symlink():
         raise PageError(f"refusing a linked file: {candidate.name}")
@@ -196,6 +219,15 @@ def _render(path: str, meta: Dict[str, Any], body: str) -> str:
         return render_frontmatter(_ordered(meta), body)
     except FrontmatterError as error:
         raise PageError(f"{path}: {error}") from error
+
+
+def _render_checked(path: str, meta: Dict[str, Any], body: str) -> Tuple[str, Dict[str, Any]]:
+    text = _render(path, meta, body)
+    try:
+        written_meta, _body = parse_frontmatter(text)
+    except FrontmatterError as error:
+        raise PageError(f"{path}: the text to write does not read back: {error}") from error
+    return text, written_meta
 
 
 def _scrub_value(value: Any, redactor: Redactor) -> Any:
@@ -233,6 +265,17 @@ def _page_on_disk(path: str, target: Path) -> Optional[Page]:
         return None
 
 
+def _existing_page(path: str, target: Path) -> Optional[Page]:
+    if not target.exists():
+        return None
+    if not target.is_file():
+        raise PageError(f"{path} is not a regular file")
+    try:
+        return _parse_file(path, target)
+    except OSError as error:
+        raise PageError(f"{path}: cannot be read") from error
+
+
 def _validated_read_path(path: str) -> str:
     if len(path) > _PAGE_PATH_MAX_LENGTH or _READ_PATH_PATTERN.fullmatch(path) is None:
         raise PageError(f"invalid page path: {path}")
@@ -247,7 +290,9 @@ def read_page(paths: MemoryPaths, project_key: str, path: str) -> Page:
 
 
 def list_pages(paths: MemoryPaths, project_key: str, include_sessions: bool = True) -> List[Page]:
-    project = paths.project_dir(project_key)
+    project = _readable_project(paths, project_key)
+    if project is None:
+        return []
     found: List[Page] = []
     for folder in KIND_BY_FOLDER:
         if folder == "sessions" and not include_sessions:
@@ -287,7 +332,9 @@ def _is_dirty(target: Path, dirty: Set[Path]) -> bool:
 
 
 def brief_pages(paths: MemoryPaths, project_key: str, now: datetime, dirty: Sequence[Path] = ()) -> List[Page]:
-    project = paths.project_dir(project_key)
+    project = _readable_project(paths, project_key)
+    if project is None:
+        return []
     dirty_set = _resolved_set(dirty)
     kept = [page for page in list_pages(paths, project_key, include_sessions=False)
             if not is_expired(page, now) and not _is_dirty(project / page.path, dirty_set)]
@@ -322,9 +369,12 @@ def _recent_candidates(project: Path) -> List[Tuple[int, str, Path]]:
 
 def recent_pages(paths: MemoryPaths, project_key: str, limit: int = 10, dirty: Sequence[Path] = (),
                  now: Optional[datetime] = None) -> List[Page]:
+    project = _readable_project(paths, project_key)
+    if project is None:
+        return []
     dirty_set = _resolved_set(dirty)
     kept: List[Page] = []
-    for _mtime, path, target in _recent_candidates(paths.project_dir(project_key)):
+    for _mtime, path, target in _recent_candidates(project):
         if len(kept) >= limit:
             break
         if _is_dirty(target, dirty_set):
@@ -359,7 +409,9 @@ def _unapproved_entry(project: Path, parts: Tuple[str, ...]) -> bool:
 
 
 def count_unapproved(paths: MemoryPaths, project_key: str, dirty: Sequence[Path]) -> int:
-    project = paths.project_dir(project_key)
+    project = _readable_project(paths, project_key)
+    if project is None:
+        return 0
     resolved_project = project.resolve()
     entries: Set[Tuple[str, ...]] = set()
     for entry in dirty:
@@ -374,32 +426,31 @@ def count_unapproved(paths: MemoryPaths, project_key: str, dirty: Sequence[Path]
 def write_page(paths: MemoryPaths, project_key: str, page: Page, redactor: Redactor, now: str) -> WriteOutcome:
     path = validate_page_path(page.path)
     target = _page_file(paths, project_key, path)
-    on_disk = _page_on_disk(path, target) if target.is_file() else None
-    if is_protected(path, page.meta) or (on_disk is not None and on_disk.pinned()):
+    on_disk = _existing_page(path, target)
+    scrubbed = _scrub_page(page, redactor)
+    text, written_meta = _render_checked(path, scrubbed.meta, scrubbed.body)
+    if is_protected(path, written_meta) or (on_disk is not None and on_disk.pinned()):
         proposal = propose(paths, project_key, path, "write", page, _PROTECTED_WRITE_REASON, None, redactor, now)
         return WriteOutcome("proposed", f"{_PENDING_FOLDER}/{proposal.id}.md")
-    scrubbed = _scrub_page(page, redactor)
-    text = _render(path, scrubbed.meta, scrubbed.body)
     _log_file(paths, project_key, now)
-    action = "update" if target.exists() else "create"
+    action = "update" if on_disk is not None else "create"
     write_atomic(target, text)
-    append_log(paths, project_key, now, action, scrubbed.title())
+    append_log(paths, project_key, now, action, scrubbed.title(), redactor)
     return WriteOutcome("written", path)
 
 
-def delete_page(paths: MemoryPaths, project_key: str, path: str, now: str) -> WriteOutcome:
+def delete_page(paths: MemoryPaths, project_key: str, path: str, redactor: Redactor, now: str) -> WriteOutcome:
     validate_page_path(path)
     target = _page_file(paths, project_key, path)
-    if not target.is_file():
+    on_disk = _existing_page(path, target)
+    if on_disk is None:
         raise PageError(f"page not found: {path}")
-    on_disk = _page_on_disk(path, target)
-    if is_protected(path, {}) or (on_disk is not None and on_disk.pinned()):
-        proposal = propose(paths, project_key, path, "delete", None, _PROTECTED_DELETE_REASON, None, Redactor(), now)
+    if is_protected(path, on_disk.meta):
+        proposal = propose(paths, project_key, path, "delete", None, _PROTECTED_DELETE_REASON, None, redactor, now)
         return WriteOutcome("proposed", f"{_PENDING_FOLDER}/{proposal.id}.md")
-    title = (on_disk or Page(path, {}, "")).title()
     _log_file(paths, project_key, now)
     target.unlink()
-    append_log(paths, project_key, now, "delete", title)
+    append_log(paths, project_key, now, "delete", on_disk.title(), redactor)
     return WriteOutcome("written", path)
 
 
@@ -427,7 +478,7 @@ def propose(paths: MemoryPaths, project_key: str, target: str, action: str, page
         meta["pending_session"] = session_id
     text = _render(target, meta, scrubbed.body if scrubbed is not None else "")
     proposal_id = _proposal_id(target)
-    pending_file = _guarded_file(paths.project_dir(project_key), _PENDING_FOLDER, f"{proposal_id}.md")
+    pending_file = _guarded_file(_project(paths, project_key), _PENDING_FOLDER, f"{proposal_id}.md")
     write_atomic(pending_file, text)
     return Proposal(proposal_id, target, action, clean_reason, session_id, now, scrubbed)
 
@@ -436,8 +487,8 @@ def _normalised_line_endings(page: Page) -> Page:
     return Page(page.path, page.meta, page.body.replace("\r\n", "\n").replace("\r", "\n"))
 
 
-def append_log(paths: MemoryPaths, project_key: str, ts: str, action: str, title: str) -> None:
-    flat = Redactor().scrub(title).replace("\r", " ").replace("\n", " ")
+def append_log(paths: MemoryPaths, project_key: str, ts: str, action: str, title: str, redactor: Redactor) -> None:
+    flat = redactor.scrub(title).replace("\r", " ").replace("\n", " ")
     append_line(_log_file(paths, project_key, ts), f"## [{ts}] {action} | {flat}")
 
 
@@ -457,7 +508,7 @@ def _has_hidden_characters(text: str) -> bool:
 def _pending_file(paths: MemoryPaths, project_key: str, proposal_id: str) -> Path:
     if _PENDING_ID_PATTERN.fullmatch(proposal_id) is None:
         raise PageError(f"invalid proposal id: {proposal_id}")
-    return _guarded_file(paths.project_dir(project_key), _PENDING_FOLDER, f"{proposal_id}.md")
+    return _guarded_file(_project(paths, project_key), _PENDING_FOLDER, f"{proposal_id}.md")
 
 
 def _pending_string(meta: Dict[str, Any], key: str, proposal_id: str) -> str:
@@ -500,7 +551,10 @@ def _load_proposal(paths: MemoryPaths, project_key: str, proposal_id: str, refus
 
 
 def list_pending(paths: MemoryPaths, project_key: str) -> List[Proposal]:
-    directory = paths.project_dir(project_key) / _PENDING_FOLDER
+    project = _readable_project(paths, project_key)
+    if project is None:
+        return []
+    directory = project / _PENDING_FOLDER
     if directory.is_symlink() or not directory.is_dir():
         return []
     try:
@@ -533,25 +587,27 @@ def _checked_target(paths: MemoryPaths, project_key: str, proposal: Proposal) ->
     return target
 
 
-def approve(paths: MemoryPaths, project_key: str, ids: Sequence[str], now: str) -> List[str]:
+def approve(paths: MemoryPaths, project_key: str, ids: Sequence[str], redactor: Redactor, now: str) -> List[str]:
     planned: List[Tuple[Proposal, Optional[str]]] = []
     for proposal_id in _unique(ids):
         proposal = _load_proposal(paths, project_key, proposal_id, refuse_hidden=True)
         _checked_target(paths, project_key, proposal)
         page = proposal.page
-        planned.append((proposal, _render(proposal.target, page.meta, page.body) if page is not None else None))
+        text = _render_checked(proposal.target, page.meta, page.body)[0] if page is not None else None
+        planned.append((proposal, text))
     log_file = _log_file(paths, project_key, now)
     for proposal, text in planned:
         target = _checked_target(paths, project_key, proposal)
         if proposal.page is not None and text is not None:
             action = "update" if target.exists() else "create"
             write_atomic(target, text)
-            append_log(paths, project_key, now, action, proposal.page.title())
+            append_log(paths, project_key, now, action, proposal.page.title(), redactor)
         else:
             on_disk = _page_on_disk(proposal.target, target) if target.is_file() else None
             if target.is_file():
                 target.unlink()
-            append_log(paths, project_key, now, "delete", (on_disk or Page(proposal.target, {}, "")).title())
+            title = (on_disk or Page(proposal.target, {}, "")).title()
+            append_log(paths, project_key, now, "delete", title, redactor)
         _pending_file(paths, project_key, proposal.id).unlink()
     changed = [proposal.target for proposal, _text in planned]
     changed += [f"{_PENDING_FOLDER}/{proposal.id}.md" for proposal, _text in planned]
