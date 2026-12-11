@@ -8,6 +8,7 @@ from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN, BriefInputs, compose_bri
 from aiml.event import Event, EventKind
 from aiml.handoff import Handoff, write_open
 from aiml.pages import Page
+from aiml.storage import ConfinementError
 from tests.memory_fixture import MemoryFixture
 
 RULE_BODY = "Store every timestamp in UTC."
@@ -191,3 +192,22 @@ class BriefPagesFailureTests(unittest.TestCase):
         self.assertEqual(pages.list_pending(self.fx.paths, self.fx.key), [])
         text = start(self.fx, "startup")
         self.assertIn(self.pending_line(1), text)
+
+
+class LinkedProjectFolderTests(unittest.TestCase):
+    def test_a_fresh_session_in_a_linked_project_folder_still_gets_the_tool_lines(self) -> None:
+        fx = MemoryFixture(self, with_git=True)
+        outside = fx.home / "outside"
+        outside.mkdir()
+        fx.paths.projects_dir().mkdir(parents=True, exist_ok=True)
+        (fx.paths.projects_dir() / fx.key).symlink_to(outside)
+        text = start(fx, "startup")
+        self.assertIn("ai-memory-lite: 1 hook error(s) since the last brief.", text)
+        self.assertNotIn(UNTRUSTED_OPEN, text)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertIn("hook:session", fx.paths.errors_log().read_text(encoding="utf-8"))
+        self.assertIn("ai-memory-lite: 1 hook error(s) since the last brief.", start(fx, "startup", "s-two"))
+        with self.assertRaises(ConfinementError):
+            hooks.handle_event(Event(kind=EventKind.USER_PROMPT, agent="claude-code", session_id="s-two",
+                                     cwd=str(fx.work), ts="2026-12-10T14:01:00Z", text="hi"), fx.config)
+

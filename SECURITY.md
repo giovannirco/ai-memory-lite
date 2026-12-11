@@ -76,6 +76,8 @@ fixed files `.gitignore`, `local/state/errors.log`, `health.json` and its lock, 
 components. If `local` or `local/state` is a symbolic link out of the root, hooks write nothing
 there and still exit 0, and `aiml status` reports `state_folder_unsafe: yes`. Project folders that are
 symbolic links are not listed, and pruning old raw files never follows a linked folder in `local/raw/`.
+A session that starts in a project whose folder links out of the root writes nothing there; it logs the
+error and its brief carries only the tool lines.
 Page, proposal and log paths are also confined to the project's own folder: page paths must match
 `<folder>/<slug>.md` with a known folder and a slug of lowercase letters, digits, `.`, `_` and `-`;
 proposal ids must be a single component of those characters; a project key equal to `_rules`, `_slots` or `_pending` (in any

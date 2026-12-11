@@ -19,7 +19,8 @@ from aiml.pages import PageError
 from aiml.recap import compose_recap
 from aiml.redact import Redactor
 from aiml.session_page import render_session_page, session_page_path
-from aiml.storage import MemoryPaths, confine, ensure_dir, ensure_memory_root, read_json, update_json, write_atomic
+from aiml.storage import (ConfinementError, MemoryPaths, confine, ensure_dir, ensure_memory_root, read_json,
+                          update_json, write_atomic)
 
 RECAP_MAX_CHARS = 8000
 COMMIT_STOP_MARGIN_SECONDS = 0.7
@@ -57,7 +58,13 @@ def handle_event(event: Event, config: Config, budget_seconds: Optional[float] =
             return HookResult()
         if health.is_skipped_session(paths, event.session_id) or _file_excluded_by_marker(event):
             return HookResult()
-        state = _start_session_state(paths, state_file, identity, event)
+        try:
+            state = _start_session_state(paths, state_file, identity, event)
+        except ConfinementError as error:
+            if event.kind is not EventKind.SESSION_START:
+                raise
+            health.log_error(paths, "hook:session", error)
+            return HookResult(inject=_tool_lines_only(paths, config) or None)
         identity = _stored_identity(state, identity)
     else:
         if _excluded_by_marker(Path(event.cwd)) or _file_excluded_by_marker(event):
@@ -274,6 +281,14 @@ def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], st
         if brief_includes_handoff(text) and _claim(paths, candidate):
             return text
     return without_handoff
+
+
+def _tool_lines_only(paths: MemoryPaths, config: Config) -> str:
+    lines = tuple(health.health_lines(paths, config, _has_remote(config.memory_root),
+                                      _has_remote(config.worklog_root)))
+    text = compose_brief(BriefInputs(lines, None, (), (), 0, 0, ()), config.brief_max_chars)
+    health.mark_errors_seen(paths)
+    return text
 
 
 def _claim(paths: MemoryPaths, handoff: Handoff) -> bool:
