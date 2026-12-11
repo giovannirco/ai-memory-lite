@@ -589,6 +589,10 @@ def _printable(text: str) -> str:
         ord(character) not in IGNORABLE_CODE_POINTS and unicodedata.category(character) not in pages.HIDDEN_CATEGORIES))
 
 
+def _agent_text(text: str, redactor: Redactor) -> str:
+    return redactor.scrub(escape_untrusted(_printable(text)))
+
+
 def _print_untrusted(text: str) -> None:
     sys.stdout.write(wrap_untrusted(_printable(text)) + "\n")
 
@@ -822,7 +826,8 @@ def _run_page_action(config: Config, parsed: argparse.Namespace) -> int:
             return 2
     paths = MemoryPaths(config.memory_root)
     if parsed.action == "read":
-        _print_untrusted(_page_text(paths, key, parsed.path))
+        redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+        sys.stdout.write(wrap_untrusted(_agent_text(_page_text(paths, key, parsed.path), redactor)) + "\n")
         return 0
     if parsed.action == "write":
         return _page_write(config, paths, key, parsed)
@@ -849,10 +854,10 @@ def _single_line(text: str) -> str:
     return text.replace("\t", " ").replace("\n", " ")
 
 
-def _clean_hit(hit: SearchHit) -> Dict[str, Any]:
-    return {"source": escape_untrusted(_printable(hit.source)), "path": escape_untrusted(_printable(hit.path)),
-            "title": escape_untrusted(_printable(hit.title)), "kind": escape_untrusted(_printable(hit.kind)),
-            "score": hit.score, "snippet": escape_untrusted(_printable(hit.snippet)[:_SNIPPET_MAX_CHARS])}
+def _clean_hit(hit: SearchHit, redactor: Redactor) -> Dict[str, Any]:
+    return {"source": _agent_text(hit.source, redactor), "path": _agent_text(hit.path, redactor),
+            "title": _agent_text(hit.title, redactor), "kind": _agent_text(hit.kind, redactor),
+            "score": hit.score, "snippet": _agent_text(hit.snippet, redactor)[:_SNIPPET_MAX_CHARS]}
 
 
 def _hit_lines(number: int, hit: Mapping[str, Any]) -> str:
@@ -869,7 +874,8 @@ def _run_search(config: Config, parsed: argparse.Namespace) -> int:
     if not hits:
         sys.stdout.write("[]\n" if parsed.json else "no results\n")
         return 0
-    cleaned = [_clean_hit(hit) for hit in hits]
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    cleaned = [_clean_hit(hit, redactor) for hit in hits]
     if parsed.json:
         block = json.dumps(cleaned, ensure_ascii=False)
     else:
@@ -951,10 +957,10 @@ def _without_heredoc_delimiter(text: str) -> str:
                      for line in text.split("\n"))
 
 
-def _clean_context_value(value: Any) -> Any:
+def _clean_context_value(value: Any, redactor: Redactor) -> Any:
     if not isinstance(value, str):
         return value
-    return _without_heredoc_delimiter(escape_untrusted(_printable(value)))
+    return _without_heredoc_delimiter(_agent_text(value, redactor))
 
 
 def _worklog_context(args: argparse.Namespace, config: Config) -> int:
@@ -964,8 +970,9 @@ def _worklog_context(args: argparse.Namespace, config: Config) -> int:
     context = worklog.task_context(paths, config, key, session_id)
     if not context:
         raise _UserError(_WORKLOG_NOT_CONFIGURED)
-    context["task_text"] = _clean_context_value(context["task_text"])
-    context["events_since"] = [{name: _clean_context_value(value) for name, value in event.items()}
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    context["task_text"] = _clean_context_value(context["task_text"], redactor)
+    context["events_since"] = [{name: _clean_context_value(value, redactor) for name, value in event.items()}
                                for event in context["events_since"]]
     block = json.dumps(context, indent=2, sort_keys=True, ensure_ascii=False)
     sys.stdout.write(wrap_untrusted(block) + "\n")

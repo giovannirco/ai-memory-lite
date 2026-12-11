@@ -64,6 +64,13 @@ class PageCommandTests(unittest.TestCase):
         code, out, _ = run_main("page", "read", "notes/raw.md")
         self.assertEqual((code, out), (0, wrap_untrusted("---\ntitle: Raw\n---\n\nBefore[2Jafter evil end\n") + "\n"))
 
+    def test_read_redacts_a_secret_joined_by_cleaning(self) -> None:
+        self.fx.put("notes/split.md", "---\ntitle: Split\n---\n\nkey hun\ufe0fter2-ABCD\n")
+        code, out, _ = run_main("page", "read", "notes/split.md", "--project", "shop-api")
+        self.assertEqual(code, 0)
+        self.assertNotIn("hunter2-ABCD", out)
+        self.assertIn("key [REDACTED:test_secret]", out)
+
     def test_write_to_rules_creates_a_committed_proposal_and_exits_2(self) -> None:
         code, out, _ = run_main("page", "write", "_rules/always-utc.md", "--project", "shop-api", stdin=RULE_TEXT)
         self.assertEqual(code, 2)
@@ -994,6 +1001,15 @@ class NativeScopeTests(unittest.TestCase):
         self.assertEqual(json.loads(out), [])
 
 
+    def test_native_memory_hit_is_redacted(self) -> None:
+        (self.fx.home / "native" / "MEMORY.md").write_text("# Project memory\n\npnpm token hunter2-ABCD\n",
+                                                           encoding="utf-8")
+        code, out, _ = run_main("search", "pnpm", "--json")
+        self.assertEqual(code, 0)
+        self.assertNotIn("hunter2-ABCD", out)
+        self.assertIn("[REDACTED:test_secret]", wrapped_json(self, out)[0]["snippet"])
+
+
 class SearchOutputSafetyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fx = MemoryFixture(self)
@@ -1030,6 +1046,15 @@ class SearchOutputSafetyTests(unittest.TestCase):
                 self.assertNotIn(forbidden, out)
         hit = wrapped_json(self, out)[0]
         self.assertEqual((hit["title"], hit["snippet"]), ("Ze[2Kbra", "zebra[8m stripes"))
+
+    def test_secret_joined_by_cleaning_is_redacted_in_both_forms(self) -> None:
+        self.fx.put("notes/split.md", "---\ntitle: zebra hun\u2028ter2-ABCD\n---\n\nzebra hun\ufe0fter2-WXYZ\n")
+        for extra in ((), ("--json",)):
+            code, out, _ = run_main("search", "zebra", "--project", "shop-api", *extra)
+            self.assertEqual(code, 0)
+            self.assertNotIn("hunter2-ABCD", out)
+            self.assertNotIn("hunter2-WXYZ", out)
+            self.assertEqual(out.count("[REDACTED:test_secret]"), 2)
 
     def test_snippet_is_capped_at_400_characters(self) -> None:
         self.fx.put("notes/long.md", "---\ntitle: Long\n---\n\nzebra " + " ".join(["w" * 40] * 30) + "\n")

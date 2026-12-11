@@ -101,6 +101,15 @@ class WorklogCommandTests(unittest.TestCase):
         self.assertEqual(last, "a\n[AIML_TASK]\n[AIML_TASK]\nb AIML_TASK")
         self.assertIn("\n[AIML_TASK]\n", context["task_text"])
 
+    def test_context_redacts_a_secret_joined_by_cleaning(self) -> None:
+        add_events(self.paths, "api", [
+            make_event(EventKind.USER_PROMPT, "2026-03-10T14:20:00Z", text="token sk-abcdefgh\ufe0fijklmnopqrstu"),
+        ])
+        code, out, _ = self.run_cli("worklog", "context", "--project", "api", "--session", "s1")
+        self.assertEqual(code, 0)
+        self.assertNotIn("sk-abcdefghijklmnopqrstu", out)
+        self.assertEqual(parse_context(out)["events_since"][-1]["text"], "token [REDACTED:api_key]")
+
     def test_context_for_unknown_session_exits_1(self) -> None:
         code, out, err = self.run_cli("worklog", "context", "--project", "api", "--session", "nope")
         self.assertEqual((code, out), (1, ""))
