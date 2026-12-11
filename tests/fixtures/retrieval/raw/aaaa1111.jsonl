@@ -1,0 +1,4 @@
+{"agent":"claude-code","cwd":"/w/shop-api","kind":"session_start","session_id":"aaaa1111","source":"startup","ts":"2026-11-03T09:00:00Z"}
+{"agent":"claude-code","cwd":"/w/shop-api","kind":"user_prompt","session_id":"aaaa1111","text":"fix the login timeout","ts":"2026-11-03T09:00:10Z"}
+{"agent":"claude-code","cwd":"/w/shop-api","file_path":"src/auth/login.py","kind":"tool_result","session_id":"aaaa1111","text":"pytest: 1 failed - TimeoutError in test_login_slow after 30 seconds waiting for the ldap bind","tool":"Bash","tool_ok":false,"ts":"2026-11-03T09:05:00Z"}
+{"agent":"claude-code","cwd":"/w/shop-api","kind":"assistant_text","session_id":"aaaa1111","text":"The ldap bind was hitting the 30 second socket limit; raised it to 90 and added a regression test.","ts":"2026-11-03T09:20:00Z"}

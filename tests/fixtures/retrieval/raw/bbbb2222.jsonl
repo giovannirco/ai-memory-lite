@@ -1,0 +1,3 @@
+{"agent":"claude-code","cwd":"/w/shop-api","kind":"session_start","session_id":"bbbb2222","source":"startup","ts":"2026-11-20T15:00:00Z"}
+{"agent":"claude-code","cwd":"/w/shop-api","kind":"user_prompt","session_id":"bbbb2222","text":"why does the checkout test fail on CI","ts":"2026-11-20T15:00:05Z"}
+{"agent":"claude-code","cwd":"/w/shop-api","kind":"assistant_text","session_id":"bbbb2222","text":"The test does fail on CI only; still looking at why.","ts":"2026-11-20T15:30:00Z"}

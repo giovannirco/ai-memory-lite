@@ -1,0 +1,11 @@
+[
+  {"query": "what should we use for the orders database", "expect": "decisions/orders-database-postgres.md"},
+  {"query": "session cache redis", "expect": "decisions/session-cache-memcached.md"},
+  {"query": "duplicate order webhook", "expect": "gotchas/webhook-retries-duplicate-orders.md"},
+  {"query": "configuracao producao", "expect": "concepts/configuracao-de-ambiente.md"},
+  {"query": "followup-bulk-rename-runbook-titles", "expect": "notes/followup-bulk-rename-runbook-titles.md"},
+  {"query": "how do I rotate the staging password", "expect": "procedures/rotate-staging-password.md"},
+  {"query": "ldap bind socket", "expect": "sessions/2026-11-03-aaaa1111.md"},
+  {"query": "is it the UTC or the local time", "expect": "_rules/use-utc.md"},
+  {"query": "why does the checkout test fail", "expect": "notes/flaky-checkout-test.md"}
+]
