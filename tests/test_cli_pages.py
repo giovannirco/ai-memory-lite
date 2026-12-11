@@ -59,6 +59,11 @@ class PageCommandTests(unittest.TestCase):
         code, out, _ = run_main("page", "read", "decisions/use-utc.md", "--project", "shop-api")
         self.assertEqual((code, out), (0, wrap_untrusted(text) + "\n"))
 
+    def test_read_strips_control_and_bidi_characters(self) -> None:
+        self.fx.put("notes/raw.md", "---\ntitle: Raw\n---\n\nBefore\x1b[2Jafter \u202eevil\x07 end\n")
+        code, out, _ = run_main("page", "read", "notes/raw.md")
+        self.assertEqual((code, out), (0, wrap_untrusted("---\ntitle: Raw\n---\n\nBefore[2Jafter evil end\n") + "\n"))
+
     def test_write_to_rules_creates_a_committed_proposal_and_exits_2(self) -> None:
         code, out, _ = run_main("page", "write", "_rules/always-utc.md", "--project", "shop-api", stdin=RULE_TEXT)
         self.assertEqual(code, 2)

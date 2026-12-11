@@ -325,7 +325,7 @@ def _run_handoff(config: Config, parsed: argparse.Namespace) -> int:
             first = handoff.summary.splitlines()[0] if handoff.summary else ""
             lines.append(f"{handoff.id}\t{handoff.kind}\t{handoff.updated}\t{first}")
         if lines:
-            sys.stdout.write(wrap_untrusted("\n".join(lines)) + "\n")
+            _print_untrusted("\n".join(lines))
         return 0
     if parsed.action == "create":
         session_id = _session_id(parsed.session)
@@ -342,7 +342,7 @@ def _run_handoff(config: Config, parsed: argparse.Namespace) -> int:
         found = [handoff for handoff in list_open(paths, key) if handoff.id == parsed.id]
         if not found or not claim(paths, found[0]):
             raise _UserError(f"no open handoff {parsed.id!r} in project {key}")
-        sys.stdout.write(wrap_untrusted(render_handoff(found[0])) + "\n")
+        _print_untrusted(render_handoff(found[0]))
         sys.stdout.flush()
         _commit_handoffs(config, paths, key, "claim", found[0].id)
         return 0
@@ -803,7 +803,7 @@ def _run_page_action(config: Config, parsed: argparse.Namespace) -> int:
             return 2
     paths = MemoryPaths(config.memory_root)
     if parsed.action == "read":
-        sys.stdout.write(wrap_untrusted(_page_text(paths, key, parsed.path)) + "\n")
+        _print_untrusted(_page_text(paths, key, parsed.path))
         return 0
     if parsed.action == "write":
         return _page_write(config, paths, key, parsed)

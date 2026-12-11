@@ -284,9 +284,9 @@ starts with `reload context`. Nothing is injected on any other event.
   `--json`) and `recent`. Outside the markers the commands print only fixed text with validated paths, ids and numbers filled in
   (for example `[]`, `no results`, `no pages`, `written <path>`, `proposed <path> as <id>: ...`,
   `approved <n>`, the `<id>: +N -M lines` counts and the `y/N` question).
-  `search`, `recent` and the `pending` commands first strip control and invisible characters from every
-  stored field (C0 controls other than tab and newline, C1 controls, DEL, ESC, the Unicode categories
-  `Cf`, `Co`, `Cn`, `Zl` and `Zp`, and default-ignorable code points); `search` cuts each snippet to 400
+  Every one of these commands first strips control and invisible characters from the stored text (C0
+  controls other than tab and newline, C1 controls, DEL, ESC, the Unicode categories `Cf`, `Co`, `Cn`,
+  `Zl` and `Zp`, and default-ignorable code points); `search` cuts each snippet to 400
   characters before marker look-alikes are escaped, so an escaped snippet can come out slightly longer,
   and `--json` escapes each field before encoding, so the output stays valid JSON.
 
@@ -540,10 +540,6 @@ markers and never feeds the brief, so it reads pages as they are on disk, commit
 find text it wrote but did not commit. Raw sessions are read newest first until 16 MiB have been read,
 but the file that crosses that budget is read whole, so one very large session file is read on every
 query; older raw text is then found only through its session page.
-
-**Some commands print stored text without stripping control characters.** `page read`, `handoff list`
-and `handoff claim` print inside the markers, but do not remove control or invisible characters (escape
-sequences included); `search`, `recent` and the `pending` commands do.
 
 **Fencing lowers the risk of prompt injection; it does not remove it.** Marking stored text as history
 lowers the chance that the agent follows instructions hidden in old prompts or tool output. It does not
