@@ -159,9 +159,9 @@ The git subcommands it runs are:
 - `rev-parse -q --verify HEAD` and `rev-parse <commit>^{tree}` (read only);
 - `ls-tree -r -z HEAD -- <path>` (read only), with `symbolic-ref -q HEAD` and `show-ref --exists <ref>`
   (read only) to tell a repository with no commit yet. The session-start hook, and the recap after a
-  compaction, run it on the project folder before printing, with a limit of 0.8 seconds (up to about 1.3
-  seconds when git has to be stopped, see below), to check which pages
-  are committed and unmodified; when it fails or overruns, the output goes out without pages and the
+  compaction, run it on the project folder before printing, to check which pages are committed and
+  unmodified. Its git calls share one 0.8 second deadline, so the whole check returns within about 1.3
+  seconds even when git has to be stopped (see below); when it fails or overruns, the output goes out without pages and the
   error is logged. `recent` runs it on the project folder, `page write` and `page delete` on the target
   page, and the `page` and `pending` commands on each file they committed;
 - `cat-file blob <id>` (read only), to read the committed copy of a page before `page write` or
@@ -305,13 +305,20 @@ Protected pages and the approval gate:
   together with the current target as shown; if either changes before the write, approve refuses.
 - `pending approve` refuses any proposal whose displayed block would differ from the stored text (for
   example because escaping changed it) and tells the human to reject it.
-- Hidden characters never become part of a proposal. The redactor first removes, silently, C0 and C1
-  controls other than tab, newline and carriage return (line endings are then normalised), DEL, terminal escape sequences, bidirectional controls, zero-width
-  characters (such as U+200B) and the byte order mark. Of what is left, new text holding a format
-  (`Cf`), private-use (`Co`) or unassigned (`Cn`) character, a line or paragraph separator, or a
-  default-ignorable code point such as a variation selector is refused: a protected `page write`
-  holding one exits 1 and stores nothing. A hand-written pending file holding any of these characters is
-  skipped by `pending list` and refused by approve.
+- Hidden characters never become part of a proposal. The redactor first removes, silently: C0 controls
+  other than tab, newline and carriage return (BEL and ESC included, together with the terminal escape
+  sequences they start), DEL and the C1 controls, the soft hyphen U+00AD, U+061C, U+200B to U+200F
+  (zero-width characters and direction marks), U+202A to U+202E and U+2066 to U+2069 (bidirectional
+  controls), U+2060 to U+2064 (word joiner and invisible operators), the byte order mark U+FEFF and lone
+  surrogates. Line breaks are then normalised: CRLF, CR, U+2028 and U+2029 become a newline in the body
+  and a space in frontmatter values, so line and paragraph separators are converted, not refused. Of what
+  is left, new text holding a format (`Cf`), private-use (`Co`) or unassigned (`Cn`) character, or a
+  default-ignorable code point such as a variation selector, is refused: a protected `page write`
+  holding one exits 1 and stores nothing.
+- A hand-written pending file is checked on its file text as it is: one holding a C0 or C1 control other
+  than tab and newline (carriage return included), DEL, a `Cf`, `Co` or `Cn` character, a line or
+  paragraph separator or a default-ignorable code point is skipped by `pending list` and refused by
+  approve.
 - The current text of a target is shown with each such character as a visible `<U+XXXX>` escape and a
   note saying so, so a human can still replace or remove a protected page that already holds them.
 - `pending reject` removes any well-formed proposal, judged by the pending file's structure only, also
