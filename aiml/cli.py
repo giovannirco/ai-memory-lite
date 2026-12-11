@@ -32,6 +32,7 @@ from aiml.worklog import WorklogError
 
 HOOK_DEADLINE_SECONDS = 2.0
 _EMPTY_RESULT = "{}"
+_FINISH_DEADLINE = "hook deadline reached in the finish step"
 _AGENT = "claude-code"
 _DEFAULT_SESSION = "manual"
 _NEEDS_TERMINAL = "install and uninstall need a terminal"
@@ -136,6 +137,8 @@ def _run_hook(agent: str, event_name: str) -> int:
             except Exception as error:
                 _log_hook_error(config, "finish:" + event_name, error)
     except _Deadline:
+        if state["printed"]:
+            _log_hook_error(config, "finish:" + event_name, RuntimeError(_FINISH_DEADLINE))
         emit(empty)
     finally:
         signal.signal(signal.SIGALRM, signal.SIG_IGN)

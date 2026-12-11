@@ -114,8 +114,16 @@ class HookCommandTests(MemoryCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(text.splitlines()), 1)
         self.assertIn("hookSpecificOutput", json.loads(text))
-        self.assertEqual(health.read_new_errors(self.paths), 0)
+        self.assertEqual(health.read_new_errors(self.paths), 1)
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+
+    def test_deadline_in_the_finish_step_is_logged_once(self) -> None:
+        self.write_config_file()
+        with mock.patch("aiml.cli.HOOK_DEADLINE_SECONDS", 0.5), mock.patch("aiml.cli.finish_event", side_effect=slow):
+            self.assertEqual(self.run_hook("stop", self.payload(last_assistant_message="Done.")), (0, "{}\n"))
+        lines = self.paths.errors_log().read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("finish:stop RuntimeError: hook deadline reached in the finish step", lines[0])
 
     def test_deadline_during_handling_prints_empty(self) -> None:
         self.write_config_file()
