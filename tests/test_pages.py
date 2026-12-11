@@ -515,7 +515,7 @@ class PendingTests(unittest.TestCase):
         change = self._propose("notes/a.md", "A", "new line\n")
         self.assertEqual(
             pages.proposal_diff(self.fx.paths, self.fx.key, change),
-            "--- a/notes/a.md\n+++ b/notes/a.md\n@@ -2,4 +2,4 @@\n title: A\n ---\n \n-old line\n+new line",
+            "--- a/notes/a.md\n+++ b/notes/a.md\n@@ -1,5 +1,5 @@\n ---\n title: A\n ---\n \n-old line\n+new line",
         )
         removal = pages.propose(self.fx.paths, self.fx.key, "notes/a.md", "delete", None, "obsolete", None,
                                 self.fx.redactor, NOW)
@@ -1383,7 +1383,7 @@ class RejectAndSnapshotTests(unittest.TestCase):
         note.write_text("---\ntitle: A\n---\n\nswapped after show\n", encoding="utf-8")
         self.assertEqual(
             pages.proposal_diff(self.fx.paths, self.fx.key, listed),
-            "--- a/notes/a.md\n+++ b/notes/a.md\n@@ -2,4 +2,4 @@\n title: A\n ---\n \n-old line\n+new line",
+            "--- a/notes/a.md\n+++ b/notes/a.md\n@@ -1,5 +1,5 @@\n ---\n title: A\n ---\n \n-old line\n+new line",
         )
         with self.assertRaises(PageError):
             pages.approve(self.fx.paths, self.fx.key, ["notes--a"], {"notes--a": listed.digest}, self.fx.redactor, NOW)

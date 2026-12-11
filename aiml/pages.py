@@ -852,5 +852,10 @@ def proposal_diff(paths: MemoryPaths, project_key: str, proposal: Proposal) -> s
     else:
         proposed = ""
         tofile = "/dev/null"
-    return "\n".join(difflib.unified_diff(current.splitlines(), proposed.splitlines(), fromfile=fromfile,
-                                          tofile=tofile, lineterm=""))
+    before, after = current.splitlines(), proposed.splitlines()
+    if before == after and after:
+        span = f"1,{len(after)}"
+        return "\n".join([f"--- {fromfile}", f"+++ {tofile}", f"@@ -{span} +{span} @@"]
+                         + [" " + line for line in after])
+    return "\n".join(difflib.unified_diff(before, after, fromfile=fromfile, tofile=tofile,
+                                          n=len(before) + len(after), lineterm=""))

@@ -301,8 +301,11 @@ Protected pages and the approval gate:
 - `pending approve` and `pending reject` need a terminal on both standard input and standard output;
   otherwise they exit 2 and change nothing. They show each proposal and ask for `y`.
 - Each proposal is wrapped in its own marker block with its id, target, action, reason, a unified diff
-  and its added and removed line counts. Approval is bound to the SHA-256 digest of the pending text shown
-  together with the current target as shown; if either changes before the write, approve refuses.
+  and its added and removed line counts. The diff shows the whole new text, every line as context or as
+  an addition, even when it equals the current file. When the current file differs from the copy at
+  `HEAD`, or `HEAD` has none, `pending approve` adds the fixed line `note: the current file is not the
+  committed copy`. Approval is bound to the SHA-256 digest of the pending text shown together with the
+  current target as shown; if either changes before the write, approve refuses.
 - `pending approve` refuses any proposal whose displayed block would differ from the stored text (for
   example because escaping changed it) and tells the human to reject it.
 - Hidden characters never become part of a proposal. The redactor first removes, silently: C0 controls

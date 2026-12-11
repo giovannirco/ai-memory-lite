@@ -58,7 +58,8 @@ _KEPT_CONTROLS = ("\t", "\n")
 _DIFF_UNAVAILABLE = "diff: not available (the proposal or its target cannot be shown)"
 _APPROVE_STOPPED = "pending approve stopped partway"
 _HIDDEN_NOTE = "note: the current text is shown with <U+XXXX> escapes for hidden characters"
-_RECENT_GIT_FAILED = "cannot read the committed pages; see aiml status"
+_NOT_COMMITTED_NOTE = "note: the current file is not the committed copy"
+_RECENT_GIT_FAILED ="cannot read the committed pages; see aiml status"
 _SNIPPET_MAX_CHARS = 400
 
 
@@ -591,14 +592,32 @@ def _field_lines(item: Any) -> List[str]:
     return [f"id: {item.id}", f"target: {item.target}", f"action: {item.action}", f"reason: {item.reason}"]
 
 
-def _proposal_block(proposal: pages.Proposal, diff: str) -> str:
+def _proposal_block(proposal: pages.Proposal, diff: str, not_committed: bool = False) -> str:
     lines = _field_lines(proposal)
     if proposal.session_id is not None:
         lines.append(f"session: {proposal.session_id}")
     lines.append(f"created: {proposal.created}")
     if pages.snapshot_is_escaped(proposal):
         lines.append(_HIDDEN_NOTE)
+    if not_committed:
+        lines.append(_NOT_COMMITTED_NOTE)
     return "\n".join(lines) + "\n\n" + diff
+
+
+def _snapshot_not_committed(paths: MemoryPaths, key: str, proposal: pages.Proposal) -> bool:
+    if proposal.target_snapshot is None:
+        return False
+    repo_root = gitrepo.find_git_root(paths.root)
+    if repo_root is None:
+        return False
+    name = _repo_name(repo_root, paths.project_dir(key) / proposal.target)
+    try:
+        entry = gitrepo.committed_blobs(repo_root, name, HEAD_CHECK_TIMEOUT_SECONDS).get(name)
+    except gitrepo.GitError as error:
+        raise _UserError(f"{proposal.target}: cannot check the committed copy: {error}") from error
+    if entry is None or entry[0] not in _REGULAR_FILE_MODES:
+        return True
+    return _blob_id(proposal.target_snapshot, len(entry[1])) != entry[1]
 
 
 def _count_line(proposal_id: str, diff: str) -> str:
@@ -714,7 +733,7 @@ def _pending_approve(config: Config, paths: MemoryPaths, key: str, parsed: argpa
     shown: List[Tuple[str, str]] = []
     for proposal in chosen:
         diff = _shown_diff(paths, key, proposal)
-        block = _proposal_block(proposal, diff)
+        block = _proposal_block(proposal, diff, _snapshot_not_committed(paths, key, proposal))
         if escape_untrusted(_printable(block)) != block:
             raise _not_shown_exactly(proposal.id)
         shown.append((block, _count_line(proposal.id, diff)))
