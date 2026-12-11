@@ -139,6 +139,16 @@ class PageStoreTests(unittest.TestCase):
             log, "## [2026-12-10T14:03:22Z] create | Use UTC\n## [2026-12-10T15:00:00Z] update | Use UTC\n"
         )
 
+    def test_written_outcome_carries_the_text_written(self) -> None:
+        outcome = self._write("notes/deploy.md", {"title": "Deploy"}, "Use hunter2-ABCDEF.\r\n")
+        target = self.fx.project_dir() / "notes" / "deploy.md"
+        self.assertEqual(outcome.text, target.read_text(encoding="utf-8"))
+        self.assertEqual(outcome.text, "---\ntitle: Deploy\n---\n\nUse " + TEST_MARKER + ".\n")
+        self.assertEqual(self._write("_rules/x.md", {"title": "X"}, "x\n").text, "")
+        deleted = pages.delete_page(self.fx.paths, self.fx.key, "notes/deploy.md", self.fx.redactor, NOW)
+        self.assertEqual(deleted, WriteOutcome("written", "notes/deploy.md"))
+        self.assertEqual(deleted.text, "")
+
     def test_secret_in_title_and_body_is_scrubbed(self) -> None:
         self._write("notes/deploy.md", {"title": "Deploy with hunter2-ABCDEF"}, "Use hunter2-ABCDEF to deploy.\n")
         text = (self.fx.project_dir() / "notes" / "deploy.md").read_text(encoding="utf-8")

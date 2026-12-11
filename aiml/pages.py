@@ -167,6 +167,7 @@ class Proposal:
 class WriteOutcome:
     status: str
     path: str
+    text: str = field(default="", compare=False)
 
 
 def _readable_project(paths: MemoryPaths, project_key: str) -> Optional[Path]:
@@ -505,7 +506,7 @@ def write_page(paths: MemoryPaths, project_key: str, page: Page, redactor: Redac
     action = "update" if on_disk is not None else "create"
     write_atomic(target, text)
     append_log(paths, project_key, now, action, scrubbed.title(), redactor)
-    return WriteOutcome("written", path)
+    return WriteOutcome("written", path, text)
 
 
 def delete_page(paths: MemoryPaths, project_key: str, path: str, redactor: Redactor, now: str) -> WriteOutcome:
