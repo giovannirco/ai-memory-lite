@@ -6,7 +6,9 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Tuple
+from typing import Any, Mapping, Optional, Tuple
+
+from aiml.config import ProjectSettings
 
 MARKER_FILENAME = ".ai-memory-lite.json"
 
@@ -120,17 +122,32 @@ def slugify_key(value: str) -> str:
     return slug or _UNNAMED
 
 
-def resolve_project(cwd: Path) -> ProjectIdentity:
-    """Name the project at cwd from its marker, then its upstream or origin remote, then its folder."""
+def resolve_project(cwd: Path, projects: Optional[Mapping[Path, ProjectSettings]] = None) -> ProjectIdentity:
+    """Name the project at cwd from its config entry, its marker, its upstream or origin remote, then its folder."""
     repo_root = find_repo_root(cwd) or cwd.resolve()
-    marker = read_marker(repo_root)
-    if marker is not None and marker.project is not None:
-        return _identity(marker.project, "marker", repo_root, marker)
+    settings = (projects or {}).get(repo_root)
+    file_marker = read_marker(repo_root)
+    marker = _merge(settings, file_marker)
+    if settings is not None and settings.project is not None:
+        return _identity(settings.project, "config", repo_root, marker)
+    if file_marker is not None and file_marker.project is not None:
+        return _identity(file_marker.project, "marker", repo_root, marker)
     remote = read_remote_url(repo_root)
     normalized = normalize_remote_url(remote) if remote is not None else None
     if normalized is not None:
         return _identity(normalized.split("/", 1)[1], "remote", repo_root, marker)
     return _identity(repo_root.name or _UNNAMED, "folder", repo_root, marker)
+
+
+def _merge(settings: Optional[ProjectSettings], marker: Optional[Marker]) -> Optional[Marker]:
+    if settings is None:
+        return marker
+    if marker is None:
+        return Marker(project=settings.project, capture=settings.capture, ignore_paths=settings.ignore_paths)
+    captures = (settings.capture, marker.capture)
+    capture = False if False in captures else next((value for value in captures if value is not None), None)
+    ignore_paths = tuple(dict.fromkeys(settings.ignore_paths + marker.ignore_paths))
+    return Marker(project=settings.project or marker.project, capture=capture, ignore_paths=ignore_paths)
 
 
 def _identity(name: str, source: str, repo_root: Path, marker: Optional[Marker]) -> ProjectIdentity:

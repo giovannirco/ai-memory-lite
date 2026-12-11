@@ -19,6 +19,7 @@ from aiml.identity import (
     resolve_project,
     slugify_key,
 )
+from aiml.config import ProjectSettings
 from tests.support import isolate_environment, make_git_repo
 
 NORMALIZED = (
@@ -273,6 +274,62 @@ class ResolveProjectTests(unittest.TestCase):
         worktree = self.tmp / "elsewhere" / "feature-x"
         git(repo, "worktree", "add", "-q", "-b", "feature-x", str(worktree))
         self.assertEqual(resolve_project(worktree).key, "api")
+
+    def test_config_project_wins_over_the_marker_and_the_remote(self) -> None:
+        repo = make_repo_with_commit(self.tmp / "repo", remote_url="git@github.com:acme/api.git")
+        (repo / MARKER_FILENAME).write_text('{"project": "Billing API"}', encoding="utf-8")
+        projects = {repo: ProjectSettings(project="Payments", capture=None, ignore_paths=())}
+        identity = resolve_project(repo / ".git" / "..", projects)
+        self.assertEqual((identity.key, identity.name, identity.source), ("payments", "Payments", "config"))
+
+    def test_config_entry_without_project_falls_through_to_the_marker(self) -> None:
+        repo = make_repo_with_commit(self.tmp / "repo", remote_url="git@github.com:acme/api.git")
+        (repo / MARKER_FILENAME).write_text('{"project": "Billing API"}', encoding="utf-8")
+        projects = {repo: ProjectSettings(project=None, capture=False, ignore_paths=())}
+        identity = resolve_project(repo, projects)
+        self.assertEqual((identity.key, identity.source), ("billing-api", "marker"))
+
+    def test_config_settings_merge_with_the_marker(self) -> None:
+        repo = make_repo_with_commit(self.tmp / "repo")
+        (repo / MARKER_FILENAME).write_text('{"capture": true, "ignore_paths": ["*.pem", "secrets/**"]}',
+                                            encoding="utf-8")
+        projects = {repo: ProjectSettings(project=None, capture=False, ignore_paths=("*.key", "*.pem"))}
+        identity = resolve_project(repo, projects)
+        self.assertEqual(identity.marker, Marker(project=None, capture=False,
+                                                 ignore_paths=("*.key", "*.pem", "secrets/**")))
+        marker_off = {repo: ProjectSettings(project=None, capture=True, ignore_paths=())}
+        (repo / MARKER_FILENAME).write_text('{"capture": false}', encoding="utf-8")
+        self.assertIs(resolve_project(repo, marker_off).marker.capture, False)
+
+    def test_config_settings_apply_without_a_marker(self) -> None:
+        repo = make_repo_with_commit(self.tmp / "repo", remote_url="git@github.com:acme/api.git")
+        projects = {repo: ProjectSettings(project=None, capture=False, ignore_paths=("*.pem",))}
+        identity = resolve_project(repo / ".git", projects)
+        self.assertEqual((identity.key, identity.source), ("acme-api", "remote"))
+        self.assertEqual(identity.marker, Marker(project=None, capture=False, ignore_paths=("*.pem",)))
+
+    def test_config_entry_for_another_root_does_not_apply(self) -> None:
+        repo = make_repo_with_commit(self.tmp / "repo")
+        (repo / "sub").mkdir()
+        projects = {repo / "sub": ProjectSettings(project="Sub", capture=False, ignore_paths=()),
+                    self.tmp: ProjectSettings(project="Parent", capture=False, ignore_paths=())}
+        self.assertEqual(resolve_project(repo / "sub", projects),
+                         ProjectIdentity(key="repo", name="repo", source="folder", repo_root=repo, marker=None))
+
+    def test_config_entry_names_a_worktree_by_its_main_repository(self) -> None:
+        repo = make_repo_with_commit(self.tmp / "api")
+        worktree = self.tmp / "elsewhere" / "feature-x"
+        git(repo, "worktree", "add", "-q", "-b", "feature-x", str(worktree))
+        projects = {repo: ProjectSettings(project="Payments", capture=None, ignore_paths=())}
+        self.assertEqual(resolve_project(worktree, projects).source, "config")
+        worktree_only = {worktree: ProjectSettings(project="Payments", capture=None, ignore_paths=())}
+        self.assertEqual(resolve_project(worktree, worktree_only).source, "folder")
+
+    def test_config_entry_applies_to_a_folder_outside_any_repository(self) -> None:
+        folder = self.tmp / "notes"
+        folder.mkdir()
+        projects = {folder: ProjectSettings(project="Journal", capture=None, ignore_paths=())}
+        self.assertEqual(resolve_project(folder, projects).key, "journal")
 
     def test_malformed_marker_stops_resolution(self) -> None:
         repo = make_repo_with_commit(self.tmp / "repo")
