@@ -187,7 +187,7 @@ class BriefPagesFailureTests(unittest.TestCase):
         pending_file = self.fx.project_dir() / "_pending"
         (name,) = [entry.name for entry in pending_file.iterdir()]
         target = pending_file / name
-        target.write_text(target.read_text(encoding="utf-8").replace("Proposed", "Pro​posed"), encoding="utf-8")
+        target.write_text(target.read_text(encoding="utf-8").replace("Proposed", "Pro\u200bposed"), encoding="utf-8")
         self.assertEqual(pages.list_pending(self.fx.paths, self.fx.key), [])
         text = start(self.fx, "startup")
         self.assertIn(self.pending_line(1), text)

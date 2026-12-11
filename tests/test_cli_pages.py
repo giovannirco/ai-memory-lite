@@ -1021,12 +1021,12 @@ class SearchOutputSafetyTests(unittest.TestCase):
         self.assertEqual((code, out), (0, wrap_untrusted(body) + "\n"))
 
     def test_stored_control_characters_are_stripped_in_both_forms(self) -> None:
-        self.fx.put("notes/zebra.md", "---\ntitle: Ze\x1b[2Kbra​\x7f\x85\n---\n\nzebra\x1b[8m stripes​\n")
+        self.fx.put("notes/zebra.md", "---\ntitle: Ze\x1b[2Kbra\u200b\x7f\x85\n---\n\nzebra\x1b[8m stripes\u200b\n")
         for extra in ((), ("--json",)):
             code, out, _ = run_main("search", "zebra", "--project", "shop-api", *extra)
             self.assertEqual(code, 0)
             self.assertTrue(out.startswith(UNTRUSTED_OPEN + "\n"))
-            for forbidden in ("\x1b", "\\u001b", "​", "\\u200b", "\x7f", "\\u007f", "\x85", "\\u0085"):
+            for forbidden in ("\x1b", "\\u001b", "\u200b", "\\u200b", "\x7f", "\\u007f", "\x85", "\\u0085"):
                 self.assertNotIn(forbidden, out)
         hit = wrapped_json(self, out)[0]
         self.assertEqual((hit["title"], hit["snippet"]), ("Ze[2Kbra", "zebra[8m stripes"))

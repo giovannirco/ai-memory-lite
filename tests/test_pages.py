@@ -568,7 +568,7 @@ class PendingRulingTests(unittest.TestCase):
     def test_hidden_characters_are_skipped_by_list_and_refused_by_approve(self) -> None:
         self._propose("notes/good.md", "Good", "g\n")
         self._hand_write("_rules--esc", "_rules/esc.md", "Esc", "visible\x1b[2K\x1b[1Ahidden")
-        self._hand_write("_rules--bidi", "_rules/bidi.md", "Bidi ‮evil", "b")
+        self._hand_write("_rules--bidi", "_rules/bidi.md", "Bidi \u202eevil", "b")
         self.assertEqual([proposal.id for proposal in pages.list_pending(self.fx.paths, self.fx.key)],
                          ["notes--good"])
         for ids in (["_rules--esc"], ["_rules--bidi"], ["notes--good", "_rules--esc"]):
