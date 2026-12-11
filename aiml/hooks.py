@@ -129,9 +129,9 @@ def _record_commit_result(event: Event, result: gitrepo.CommitResult, state_file
         return
     if result.reason not in ("committed", "partial", "nothing"):
         return
-    health.reset_commit_misses(paths)
     if event.kind is not EventKind.SESSION_START and result.reason != "partial":
         update_json(state_file, {"last_commit_ts": event.ts})
+    health.reset_commit_misses(paths)
 
 
 def _excluded_by_marker(cwd: Path) -> bool:

@@ -268,6 +268,16 @@ class FinishEventTests(MemoryCase):
         self.assertEqual(git_commit_count(self.root), 1)
         self.assertEqual(self.state()["last_commit_ts"], "2026-12-10T14:02:00Z")
 
+    def test_a_damaged_health_file_leaves_the_commit_bookkeeping_alone(self) -> None:
+        self.run_event(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="one")
+        self.paths.health_file().write_text("{not json", encoding="utf-8")
+        with mock.patch("aiml.hooks._finish_extra") as extra:
+            self.run_event(EventKind.SESSION_END, "2026-12-10T14:02:00Z", source="logout")
+            self.run_event(EventKind.ASSISTANT_TEXT, "2026-12-10T14:30:00Z", budget=0.5, text="late")
+        self.assertEqual(self.state()["last_commit_ts"], "2026-12-10T14:02:00Z")
+        self.assertEqual(git_commit_count(self.root), 1)
+        self.assertEqual(extra.call_count, 2)
+
     def test_a_malformed_miss_count_is_treated_as_zero(self) -> None:
         timeout = CommitResult(committed=False, reason="timeout")
         self.run_event(EventKind.USER_PROMPT, "2026-12-10T14:01:00Z", text="one")

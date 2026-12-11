@@ -118,13 +118,19 @@ def _add_miss(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def record_commit_miss(paths: MemoryPaths) -> int:
-    ensure_dir(paths.state_dir())
-    return _miss_count(modify_json(paths.health_file(), _add_miss))
+    try:
+        ensure_dir(paths.state_dir())
+        return _miss_count(modify_json(paths.health_file(), _add_miss))
+    except (OSError, ValueError):
+        return 0
 
 
 def reset_commit_misses(paths: MemoryPaths) -> None:
-    ensure_dir(paths.state_dir())
-    update_json(paths.health_file(), {_COMMIT_MISSES: 0})
+    try:
+        ensure_dir(paths.state_dir())
+        update_json(paths.health_file(), {_COMMIT_MISSES: 0})
+    except (OSError, ValueError):
+        return
 
 
 def _skipped_lines(paths: MemoryPaths) -> List[bytes]:
