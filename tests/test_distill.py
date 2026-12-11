@@ -309,6 +309,74 @@ class ClaimTest(DistillTestCase):
         self.assertEqual(handed_out, ["s1", "s2", "s3"])
 
 
+class LeaseTest(DistillTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        store_session(self.paths, KEY, make_events(10, 20))
+        distill.enqueue(self.paths, KEY, "s1", stamp(300))
+
+    def claims(self) -> Dict[str, Any]:
+        return json.loads((self.paths.state_dir() / "distill-claims.json").read_text(encoding="utf-8"))
+
+    def test_each_lease_has_its_own_safe_token(self) -> None:
+        distill.enqueue(self.paths, KEY, "s2", stamp(310))
+        leases = distill.claim_batch(self.paths, self.config, BASE)
+        tokens = [lease.token for lease in leases]
+        self.assertEqual([lease.session_id for lease in leases], ["s1", "s2"])
+        self.assertEqual(len(set(tokens)), 2)
+        for token in tokens:
+            self.assertRegex(token, r"^[A-Za-z0-9._-]{16,}$")
+        self.assertEqual([self.claims()[lease.session_id]["lease"] for lease in leases], tokens)
+
+    def test_a_new_lease_has_a_new_token_and_forgets_the_old_context(self) -> None:
+        first = distill.claim_batch(self.paths, self.config, BASE)[0]
+        distill.leased_context(self.paths, self.config, "s1", first.token)
+        self.assertEqual(distill.context_event_count(self.paths, "s1"), 10)
+        second = distill.claim_batch(self.paths, self.config, BASE + timedelta(minutes=30))[0]
+        self.assertNotEqual(first.token, second.token)
+        self.assertIsNone(distill.context_event_count(self.paths, "s1"))
+
+    def test_context_with_a_token_that_is_not_live_is_refused(self) -> None:
+        distill.claim_batch(self.paths, self.config, BASE)
+        for token in ("not-the-token", ""):
+            with self.assertRaises(distill.DistillError):
+                distill.leased_context(self.paths, self.config, "s1", token)
+        self.assertIsNone(distill.context_event_count(self.paths, "s1"))
+
+    def test_finish_marks_the_count_of_the_context_read_under_the_lease(self) -> None:
+        lease = distill.claim_batch(self.paths, self.config, BASE)[0]
+        self.assertEqual(distill.leased_context(self.paths, self.config, "s1", lease.token)["events_total"], 10)
+        store_session(self.paths, KEY, make_events(9, 1, start=500, label="during the run"))
+        self.assertEqual(distill.finish(self.paths, "s1", lease.token), 10)
+        self.assertEqual(self.queued_ids(), [])
+        self.assertEqual(distill.events_seen(self.paths, "s1"), 10)
+        self.assertNotIn("s1", self.claims())
+
+    def test_finish_is_refused_without_a_context_or_with_another_token(self) -> None:
+        lease = distill.claim_batch(self.paths, self.config, BASE)[0]
+        with self.assertRaisesRegex(distill.DistillError, "nothing was marked"):
+            distill.finish(self.paths, "s1", lease.token)
+        distill.leased_context(self.paths, self.config, "s1", lease.token)
+        with self.assertRaisesRegex(distill.DistillError, "nothing was marked"):
+            distill.finish(self.paths, "s1", "other-token")
+        with self.assertRaisesRegex(distill.DistillError, "not in the distill queue"):
+            distill.finish(self.paths, "s9", lease.token)
+        self.assertEqual(self.queued_ids(), ["s1"])
+        self.assertEqual(distill.events_seen(self.paths, "s1"), 0)
+
+    def test_a_late_finish_from_an_expired_lease_cannot_mark_the_newer_run_s_events(self) -> None:
+        slow = distill.claim_batch(self.paths, self.config, BASE + timedelta(seconds=400))[0]
+        self.assertEqual(distill.leased_context(self.paths, self.config, "s1", slow.token)["events_total"], 10)
+        store_session(self.paths, KEY, make_events(6, 1, start=500, label="resumed"))
+        fresh = distill.claim_batch(self.paths, self.config, BASE + timedelta(seconds=400, minutes=30))[0]
+        self.assertEqual(distill.leased_context(self.paths, self.config, "s1", fresh.token)["events_total"], 16)
+        with self.assertRaises(distill.DistillError):
+            distill.finish(self.paths, "s1", slow.token)
+        self.assertEqual(self.queued_ids(), ["s1"])
+        self.assertEqual(distill.finish(self.paths, "s1", fresh.token), 16)
+        self.assertEqual(distill.events_seen(self.paths, "s1"), 16)
+
+
 class InstructionTest(unittest.TestCase):
     def test_stop_check_text(self) -> None:
         state = {}
@@ -544,7 +612,12 @@ class ContextTest(DistillTestCase):
         self.item = QueueItem(project_key=KEY, session_id="s1", enqueued=stamp(200))
 
     def context(self) -> Dict[str, Any]:
-        return distill.distill_context(self.paths, self.config, self.item)
+        return distill.build_context(self.paths, self.config, self.item)[0]
+
+    def leased(self, offset_seconds: int) -> str:
+        leases = distill.claim_batch(self.paths, self.config, BASE + timedelta(seconds=offset_seconds))
+        self.assertEqual([lease.session_id for lease in leases], ["s1"])
+        return leases[0].token
 
     def test_events_are_redacted_and_trimmed_to_main_session(self) -> None:
         store_session(self.paths, KEY, [
@@ -659,11 +732,11 @@ class ContextTest(DistillTestCase):
         distill.mark_done(self.paths, "s1", 10)
         store_session(self.paths, KEY, make_events(9, 20, start=4000, label="later"))
         distill.enqueue(self.paths, KEY, "s1", stamp(5000))
-        context = self.context()
+        context, covered = distill.build_context(self.paths, self.config, self.item)
         self.assertEqual(context["events_total"], 9)
         self.assertEqual([event["text"] for event in context["events"]], ["later %d" % index for index in range(9)])
         self.assertNotIn("early", distill.render_context(context))
-        self.assertEqual(distill.context_event_count(self.paths, "s1"), 19)
+        self.assertEqual(covered, 19)
 
     def test_context_count_is_none_before_any_context(self) -> None:
         distill.enqueue(self.paths, KEY, "s1", stamp(0))
@@ -675,41 +748,42 @@ class ContextTest(DistillTestCase):
     def test_count_handed_out_is_kept_while_events_arrive(self) -> None:
         store_session(self.paths, KEY, make_events(10, 20))
         distill.enqueue(self.paths, KEY, "s1", stamp(300))
-        distill.claim_batch(self.paths, self.config, BASE + timedelta(seconds=400))
-        self.assertEqual(self.context()["events_total"], 10)
+        token = self.leased(400)
+        self.assertEqual(distill.leased_context(self.paths, self.config, "s1", token)["events_total"], 10)
         store_session(self.paths, KEY, make_events(9, 1, start=500, label="during the run"))
         self.assertEqual(distill.context_event_count(self.paths, "s1"), 10)
         self.assertEqual(distill.waiting_count(self.paths, BASE + timedelta(seconds=600)), 0)
-        distill.mark_done(self.paths, "s1", distill.context_event_count(self.paths, "s1"))
+        self.assertEqual(distill.finish(self.paths, "s1", token), 10)
         self.assertEqual(distill.events_seen(self.paths, "s1"), 10)
         self.assertIsNone(distill.context_event_count(self.paths, "s1"))
         self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=2)), 1)
         self.assertEqual([event["text"] for event in self.context()["events"]],
                          ["during the run %d" % index for index in range(9)])
 
-    def test_new_lease_keeps_the_count_until_context_is_read_again(self) -> None:
+    def test_new_lease_needs_a_new_context_before_done(self) -> None:
         store_session(self.paths, KEY, make_events(10, 20))
         distill.enqueue(self.paths, KEY, "s1", stamp(300))
-        distill.claim_batch(self.paths, self.config, BASE + timedelta(seconds=400))
-        self.context()
+        first = self.leased(400)
+        distill.leased_context(self.paths, self.config, "s1", first)
         store_session(self.paths, KEY, make_events(9, 1, start=500, label="during the run"))
-        again = distill.claim_batch(self.paths, self.config, BASE + timedelta(seconds=400, minutes=30))
-        self.assertEqual([item.session_id for item in again], ["s1"])
-        self.assertEqual(distill.context_event_count(self.paths, "s1"), 10)
-        self.assertEqual(self.context()["events_total"], 19)
+        second = self.leased(400 + 1800)
+        self.assertIsNone(distill.context_event_count(self.paths, "s1"))
+        with self.assertRaises(distill.DistillError):
+            distill.finish(self.paths, "s1", second)
+        self.assertEqual(distill.leased_context(self.paths, self.config, "s1", second)["events_total"], 19)
         self.assertEqual(distill.context_event_count(self.paths, "s1"), 19)
 
     def test_slow_first_run_cannot_mark_events_it_was_not_shown(self) -> None:
         store_session(self.paths, KEY, make_events(10, 20))
         distill.enqueue(self.paths, KEY, "s1", stamp(300))
-        distill.claim_batch(self.paths, self.config, BASE + timedelta(seconds=400))
-        self.context()
+        slow = self.leased(400)
+        distill.leased_context(self.paths, self.config, "s1", slow)
         store_session(self.paths, KEY, make_events(9, 1, start=500, label="during the run"))
-        distill.claim_batch(self.paths, self.config, BASE + timedelta(seconds=400, minutes=30))
-        self.assertTrue(distill.mark_done(self.paths, "s1", distill.context_event_count(self.paths, "s1")))
-        self.assertEqual(distill.events_seen(self.paths, "s1"), 10)
-        self.assertEqual(distill.sweep_idle_sessions(self.paths, self.config, BASE + timedelta(hours=3)), 1)
-        self.assertEqual(self.context()["events_total"], 9)
+        self.leased(400 + 1800)
+        with self.assertRaises(distill.DistillError):
+            distill.finish(self.paths, "s1", slow)
+        self.assertEqual(distill.events_seen(self.paths, "s1"), 0)
+        self.assertEqual(self.queued_ids(), ["s1"])
 
     def worklog_config(self) -> Path:
         worklog_root = self.base / "worklog"

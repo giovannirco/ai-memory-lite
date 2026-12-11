@@ -236,13 +236,16 @@ All commands run as `python3 aiml.py <command>` from the checkout.
   The three `worklog` commands exit 1 when `worklog_root` is not set; `worklog write --file` without a
   terminal exits 2 before that check.
 - `distill next [--json]`: hand out the next sessions waiting in the distill queue (at most
-  `distill_max_sessions_per_run`, oldest first) and lease them for 30 minutes. Used by the
-  `memory-distill` subagent, as `distill next --json`.
-- `distill context --session ID`: the queued session's events not yet distilled, the project's page
-  titles, its task file and Claude Code's built-in memory, redacted, as one JSON object inside the
-  untrusted-history markers and at most 28,000 characters. Used by the `memory-distill` subagent.
-- `distill done --session ID`: mark the queued session as distilled. Used by the `memory-distill`
+  `distill_max_sessions_per_run`, oldest first) and lease them for 30 minutes, each with a lease
+  token. Used by the `memory-distill` subagent, as `distill next --json`.
+- `distill context --session ID --lease TOKEN`: the queued session's events not yet distilled, the
+  project's page titles, its task file and Claude Code's built-in memory, redacted, as one JSON object
+  inside the untrusted-history markers and at most 28,000 characters. Used by the `memory-distill`
   subagent.
+- `distill done --session ID --lease TOKEN`: mark the events of the last `distill context` read under
+  that lease as distilled. Both commands exit 1 and change nothing when the token is not the session's
+  live lease (a newer run has taken it), and `done` also when no context was read under it. Used by the
+  `memory-distill` subagent.
 - `install --agent claude-code [--yes]` and `uninstall --agent claude-code [--yes]`: both need a
   terminal; `--yes` only skips the question. `uninstall` restores `~/.claude/settings.json` to its bytes
   before the install when you have not changed it since, and otherwise removes only the tool's entries.

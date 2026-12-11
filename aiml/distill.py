@@ -42,6 +42,7 @@ CONTEXT_EVENTS_MIN_CHARS = 12000
 
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _SCAN_CHECK_EVERY = 256
+_LEASE_TOKEN_BYTES = 12
 _COUNT_CHUNK_BYTES = 1024 * 1024
 _HEREDOC_DELIMITERS = ("AIML_PAGE", "AIML_TASK")
 _PENDING_PREFIX = "_pending/"
@@ -58,6 +59,14 @@ class QueueItem:
     project_key: str
     session_id: str
     enqueued: str
+
+
+@dataclass(frozen=True)
+class Lease:
+    project_key: str
+    session_id: str
+    enqueued: str
+    token: str
 
 
 @dataclass(frozen=True)
@@ -243,19 +252,48 @@ def enqueue(paths: MemoryPaths, project_key: str, session_id: str, now: str) -> 
         return True
 
 
+def _waiting_item(paths: MemoryPaths, session_id: str) -> Optional[QueueItem]:
+    return next((item for item in read_queue(paths) if item.session_id == session_id), None)
+
+
+def _append_done(paths: MemoryPaths, item: QueueItem, events_seen: int) -> None:
+    done = max(parse_ts(utc_now()), parse_ts(item.enqueued))
+    line = {"done": _format_ts(done), "events_seen": events_seen, "session_id": item.session_id}
+    append_line(_done_file(paths), json.dumps(line, sort_keys=True))
+
+
+def _drop_claim(paths: MemoryPaths, session_id: str) -> None:
+    claims = _read_claims(paths)
+    if session_id in claims:
+        del claims[session_id]
+        write_json_atomic(_claims_file(paths), claims)
+
+
 def mark_done(paths: MemoryPaths, session_id: str, events_seen: int) -> bool:
     with _locked(paths):
-        waiting = [item for item in read_queue(paths) if item.session_id == session_id]
-        if not waiting:
+        item = _waiting_item(paths, session_id)
+        if item is None:
             return False
-        done = max(parse_ts(utc_now()), parse_ts(waiting[0].enqueued))
-        line = {"done": _format_ts(done), "events_seen": events_seen, "session_id": session_id}
-        append_line(_done_file(paths), json.dumps(line, sort_keys=True))
-        claims = _read_claims(paths)
-        if session_id in claims:
-            del claims[session_id]
-            write_json_atomic(_claims_file(paths), claims)
+        _append_done(paths, item, events_seen)
+        _drop_claim(paths, session_id)
         return True
+
+
+def finish(paths: MemoryPaths, session_id: str, lease: str) -> int:
+    with _locked(paths):
+        item = _waiting_item(paths, session_id)
+        if item is None:
+            raise DistillError(f"session {session_id} is not in the distill queue")
+        entry = _read_claims(paths).get(session_id)
+        if not _holds_lease(entry, lease):
+            raise DistillError(f"the lease is not the live one for session {session_id}; nothing was marked")
+        count = _context_count(entry)
+        if count is None:
+            raise DistillError(f"distill context was not read under this lease for session {session_id}; "
+                               "nothing was marked")
+        _append_done(paths, item, count)
+        _drop_claim(paths, session_id)
+        return count
 
 
 def events_seen(paths: MemoryPaths, session_id: str) -> int:
@@ -398,20 +436,25 @@ def _unleased(queue: Sequence[QueueItem], claims: Dict[str, Any], now: datetime)
     return [item for item in queue if not _is_leased(claims.get(item.session_id), now)]
 
 
-def claim_batch(paths: MemoryPaths, config: Config, now: datetime) -> List[QueueItem]:
+def _holds_lease(entry: Any, lease: str) -> bool:
+    return isinstance(entry, dict) and isinstance(entry.get("lease"), str) and bool(lease) and entry["lease"] == lease
+
+
+def claim_batch(paths: MemoryPaths, config: Config, now: datetime) -> List[Lease]:
     with _locked(paths):
         queue = read_queue(paths)
         claims = _read_claims(paths)
         batch = _unleased(queue, claims, now)[:config.distill_max_sessions_per_run]
         queued = {item.session_id for item in queue}
         kept = {session_id: entry for session_id, entry in claims.items() if session_id in queued}
+        leases = []
         for item in batch:
-            previous = kept.get(item.session_id)
-            entry = dict(previous) if isinstance(previous, dict) else {}
-            entry["claimed"] = _format_ts(now)
-            kept[item.session_id] = entry
+            token = os.urandom(_LEASE_TOKEN_BYTES).hex()
+            kept[item.session_id] = {"claimed": _format_ts(now), "lease": token}
+            leases.append(Lease(project_key=item.project_key, session_id=item.session_id, enqueued=item.enqueued,
+                                token=token))
         write_json_atomic(_claims_file(paths), kept)
-        return batch
+        return leases
 
 
 def waiting_count(paths: MemoryPaths, now: datetime) -> int:
@@ -566,17 +609,32 @@ def _fit_events(context: Dict[str, Any], events: List[Dict[str, Any]]) -> List[D
     return [chosen[index] for index in sorted(chosen)]
 
 
-def _record_context_count(paths: MemoryPaths, session_id: str, count: int) -> None:
+def _not_live(session_id: str) -> DistillError:
+    return DistillError(f"the lease is not the live one for session {session_id}")
+
+
+def _record_context_count(paths: MemoryPaths, session_id: str, lease: str, count: int) -> None:
     with _locked(paths):
         claims = _read_claims(paths)
-        previous = claims.get(session_id)
-        entry = dict(previous) if isinstance(previous, dict) else {}
-        entry["context_events"] = count
-        claims[session_id] = entry
+        entry = claims.get(session_id)
+        if not _holds_lease(entry, lease):
+            raise _not_live(session_id)
+        claims[session_id] = dict(entry, context_events=count)
         write_json_atomic(_claims_file(paths), claims)
 
 
-def distill_context(paths: MemoryPaths, config: Config, item: QueueItem) -> Dict[str, Any]:
+def leased_context(paths: MemoryPaths, config: Config, session_id: str, lease: str) -> Dict[str, Any]:
+    item = _waiting_item(paths, session_id)
+    if item is None:
+        raise DistillError(f"session {session_id} is not in the distill queue")
+    if not _holds_lease(_read_claims(paths).get(session_id), lease):
+        raise _not_live(session_id)
+    context, covered = build_context(paths, config, item)
+    _record_context_count(paths, session_id, lease, covered)
+    return context
+
+
+def build_context(paths: MemoryPaths, config: Config, item: QueueItem) -> Tuple[Dict[str, Any], int]:
     redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
     events = capture.read_events(paths, item.project_key, item.session_id)
     main = _main_events(events)
@@ -596,12 +654,14 @@ def distill_context(paths: MemoryPaths, config: Config, item: QueueItem) -> Dict
     shown = [_context_event(event, redactor) for event in new]
     context["existing_pages"] = _fit_pages(context, shown)
     context["events"] = _fit_events(context, shown)
-    _record_context_count(paths, item.session_id, seen + len(new))
-    return context
+    return context, seen + len(new)
 
 
 def context_event_count(paths: MemoryPaths, session_id: str) -> Optional[int]:
-    entry = _read_claims(paths).get(session_id)
+    return _context_count(_read_claims(paths).get(session_id))
+
+
+def _context_count(entry: Any) -> Optional[int]:
     if not isinstance(entry, dict):
         return None
     count = entry.get("context_events")

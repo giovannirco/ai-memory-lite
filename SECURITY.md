@@ -74,7 +74,7 @@ The memory root (`memory_root` in the config) has this layout:
 | `local/raw/<key>/<session-id>.jsonl` | One redacted JSON line per event | Ignored (`local/`), never committed |
 | `local/state/sessions/<session-id>.json` and `.json.lock` | Per-session state: project key, repository root, last commit time, whether the brief was shown; with a work log also `worklog_task` (the task file's path under `worklog_root`), `worklog_events_seen`, `worklog_context_events`, `last_stop_block_ts`, `worklog_last_commit_ts` and `worklog_day` (the local day whose day file was last rebuilt for the session); `distill_requested` once the Stop hook has asked for distillation in the session. `aiml distill context` writes `worklog_context_events` in the state of the session it prints, with the work log on and new events to show, as `worklog context` does | Ignored |
 | `local/state/distill-queue.jsonl`, `local/state/distilled.jsonl` | Append-only. Queue: one line per queued session (time queued, project key, session id), written by the session end and session start hooks. Processed: one line per `distill done` (time, session id, number of events marked as seen) | Ignored |
-| `local/state/distill-claims.json`, `local/state/distill.lock` | Per waiting session: when `distill next` handed it out (a 30 minute lease) and how many events `distill context` covered (all events up to the end of the context, including any left out to fit its size cap); rewritten whole. The lock serialises every change to the three distill files | Ignored |
+| `local/state/distill-claims.json`, `local/state/distill.lock` | Per waiting session: when `distill next` handed it out (a 30 minute lease), the lease token (24 random hexadecimal digits, new for every hand-out) and how many events `distill context` covered under that lease (all events up to the end of the context, including any left out to fit its size cap); rewritten whole. The lock serialises every change to the three distill files | Ignored |
 | `local/state/errors.log` | One line per error: UTC time, where, error type, message capped at 300 characters and redacted with the built-in patterns only (the config's `redact_extra_patterns` and `redact_allowlist` are not applied here) | Ignored |
 | `local/state/health.json` and `.json.lock`, `skipped-sessions.txt` | Errors already shown, coverage baseline, capture commits and work log commits missed in a row (two counters), sessions excluded by a marker | Ignored |
 | `local/state/commit.lock`, `commit-pending.json`, `commit-contents-pending.json`, `commit-batch.json` | Commit lock; records of a git write left running after a timeout or an interrupt; the number of files the next commit may take after one timed out | Ignored |
@@ -377,7 +377,7 @@ reminder.
   it is wrapped. At most the newest 150 events are printed, with tool result text cut to 300
   characters. `worklog write` and `worklog day` print only a path under `worklog_root`, or
   `no captured sessions on <date>`.
-- `aiml distill context --session <id>` prints, for a session in the distill queue of any project, one
+- `aiml distill context --session <id> --lease <token>` prints, for a session in the distill queue of any project, one
   JSON document between the same markers: the session's main-agent events not yet distilled (no session
   start, session end or compaction events, and without their `agent`, `cwd` and `session_id`), the paths, titles and kinds of up to 150 of the project's pages
   (no session pages, no proposals), the session's task file and up to 5 entries of Claude Code's built-in
@@ -396,18 +396,22 @@ reminder.
   out this way are still counted as handed out: `distill done` marks every event up to the end of the
   context as distilled, including middle events dropped to fit, and those are never shown to a job
   (section 9). The whole document is escaped again when it is wrapped.
-- `aiml distill next --json` prints, outside the markers, a JSON array of the project key, session id
-  and queue time of each session it hands out, all read from queue lines that are skipped unless the key
-  is a slug, the id matches the session id pattern and the time is a valid timestamp; without `--json`
-  it prints `<project key> <session id>` lines. `distill done` prints `done <session id>`.
+- `aiml distill next --json` prints, outside the markers, a JSON array of the project key, session id,
+  queue time and lease token of each session it hands out, the first three read from queue lines that
+  are skipped unless the key is a slug, the id matches the session id pattern and the time is a valid
+  timestamp; without `--json` it prints `<project key> <session id> <lease token>` lines. `distill done`
+  prints `done <session id>`. `distill context` and `distill done` need `--lease` with the session's live
+  token: with any other token they exit 1 and record nothing, and `distill done` also exits 1 when no
+  context was read under the lease, so a run whose lease expired and was handed to a newer run can no
+  longer mark events it did not see or take the session out of the queue under the newer run.
 - The `memory-distill` subagent's instructions (`agents/claude-code/memory-distill.md.tmpl`) let it run
   only `distill next --json`, `distill context`, `distill done`, `page read`, `search`, `page propose ...
   <<'AIML_PAGE'`, `worklog write ... <<'AIML_TASK'` and `pending list`, typed exactly, with no `cd`,
   pipe, redirection or other program, and one retry of the same command only; they forbid `page write`,
   `page delete`, `pending approve` and `pending reject`; free text (a search query, a proposal reason)
   goes in single quotes with no single quote, backslash, `$`, backtick or line break inside; no line of a
-  page or task file may be exactly `AIML_PAGE` or `AIML_TASK`; project keys and session ids are taken
-  only from `distill next`; and what the commands print is data, not instructions. Its definition lists
+  page or task file may be exactly `AIML_PAGE` or `AIML_TASK`; project keys, session ids and lease tokens
+  are taken only from `distill next`; and what the commands print is data, not instructions. Its definition lists
   `Bash` as its only tool, with the model `models.distill`; as for `memory-worklog`, nothing in Claude
   Code limits that tool to these commands. The `memory-distill` skill runs it with `context: fork`, so in
   the background.
@@ -551,7 +555,7 @@ Protected pages and the approval gate:
 | `worklog context` output is fenced, stripped, escaped, free of heredoc delimiter lines and bounded | `tests/test_cli_worklog.py::WorklogCommandTests::test_context_escapes_markers_and_hidden_characters`, `tests/test_cli_worklog.py::WorklogCommandTests::test_context_rewrites_heredoc_delimiter_lines`, `tests/test_worklog.py::TaskContextTests::test_context_is_bounded` |
 | The `memory-worklog` templates run only the two `worklog` commands and guard the heredoc and the retry | `tests/test_worklog_templates.py::TemplateTests::test_template_commands_are_only_the_tool`, `tests/test_worklog_templates.py::TemplateTests::test_agent_template_guards_the_heredoc_and_the_retry` |
 | A session is queued once while it waits, again only with enough new main-agent events; damaged queue lines are skipped and a damaged claims file counts as no leases; concurrent writers queue it once | `tests/test_distill.py::QueueTest::test_enqueue_once`, `tests/test_distill.py::QueueTest::test_processed_session_can_be_queued_again`, `tests/test_distill.py::QueueTest::test_damaged_lines_are_skipped`, `tests/test_distill.py::ShouldEnqueueTest::test_subagent_events_do_not_count`, `tests/test_distill.py::ConcurrentEnqueueTest::test_same_session_from_many_processes_is_queued_once`, `tests/test_distill.py::ClaimTest::test_damaged_claims_file_counts_as_no_leases`, `tests/test_hooks_distill.py::DistillWiringTest::test_own_subagent_payloads_are_never_queued`, `tests/test_hooks_distill.py::DistillWiringTest::test_a_session_that_only_hosted_a_distill_job_does_not_queue_itself`, `tests/test_distill.py::ShouldEnqueueTest::test_start_end_and_compaction_events_do_not_count`, `tests/test_adapter_claude_code.py::ParseTests::test_launches_of_own_jobs_are_dropped`, `tests/test_adapter_claude_code.py::ParseTests::test_task_notification_prompt_is_dropped` |
-| A handed-out session is leased for 30 minutes, never to two runs at once, and `distill done` marks only the events `distill context` covered, so events that arrive later stay queued (events dropped to fit the size cap are covered, see section 6) | `tests/test_distill.py::ClaimTest::test_claim_expires_after_lease`, `tests/test_distill.py::ClaimTest::test_parallel_claims_do_not_overlap`, `tests/test_distill.py::ContextTest::test_slow_first_run_cannot_mark_events_it_was_not_shown`, `tests/test_cli_distill.py::DistillCommandTest::test_done_records_the_count_handed_out_not_the_current_count` |
+| A handed-out session is leased for 30 minutes with its own token, never to two runs at once, only the live token's `distill context` and `distill done` are accepted, and `distill done` marks only the events `distill context` covered, so events that arrive later stay queued (events dropped to fit the size cap are covered, see section 6) | `tests/test_distill.py::ClaimTest::test_claim_expires_after_lease`, `tests/test_distill.py::ClaimTest::test_parallel_claims_do_not_overlap`, `tests/test_distill.py::ContextTest::test_slow_first_run_cannot_mark_events_it_was_not_shown`, `tests/test_cli_distill.py::DistillCommandTest::test_done_records_the_count_handed_out_not_the_current_count`, `tests/test_distill.py::LeaseTest::test_a_late_finish_from_an_expired_lease_cannot_mark_the_newer_run_s_events`, `tests/test_cli_distill.py::DistillCommandTest::test_context_and_done_need_the_live_lease`, `tests/test_cli_distill.py::QueuedSessionProposeTest::test_late_done_from_an_expired_lease_leaves_the_newer_run_its_session` |
 | The session-start sweep reads only the last 7 days, stops at its cap and logs it, skips linked raw files, parses only files with enough new lines, and leaves active and resumed sessions alone | `tests/test_distill.py::SweepTest::test_sessions_outside_the_window_are_not_read`, `tests/test_distill.py::SweepTest::test_stop_at_already_past_queues_nothing_and_logs_once`, `tests/test_distill.py::SweepTest::test_raw_file_linked_outside_the_root_is_skipped`, `tests/test_distill.py::SweepTest::test_processed_session_with_few_new_lines_is_not_parsed`, `tests/test_distill.py::SweepTest::test_active_session_is_left_alone`, `tests/test_hooks_distill.py::DistillWiringTest::test_resumed_session_is_not_swept`, `tests/test_distill.py::SweepLatencyTest::test_sweep_of_ten_thousand_raw_files_stays_within_its_cap`, `tests/test_hooks_latency.py::SweepLatencyTests::test_session_start_with_a_large_raw_store_stays_inside_its_bound` |
 | `distill context` output is fenced, stripped, escaped, redacted, free of heredoc delimiter lines, without proposals, and at most 28,000 characters | `tests/test_cli_distill.py::DistillCommandTest::test_context_prints_json_for_a_queued_session`, `tests/test_distill.py::ContextTest::test_nothing_unredacted_leaves_the_tool`, `tests/test_distill.py::ContextTest::test_events_are_redacted_and_trimmed_to_main_session`, `tests/test_distill.py::ContextTest::test_existing_pages_are_titles_and_paths_without_pending`, `tests/test_distill.py::ContextTest::test_stored_text_is_cleaned_of_markers_and_hidden_characters`, `tests/test_distill.py::ContextTest::test_heredoc_delimiter_lines_are_rewritten_in_every_string`, `tests/test_distill.py::ContextTest::test_context_is_bounded_and_keeps_first_prompt_and_newest`, `tests/test_distill.py::ContextTest::test_wrapped_context_fits_the_output_limit`, `tests/test_distill.py::ContextTest::test_maximal_context_fits_the_output_limit_and_keeps_newest_events`, `tests/test_distill.py::ContextTest::test_missing_raw_file_gives_empty_events` |
 | In `distill context`, `worklog context`, `page read` and `search`, redaction runs on the cleaned text before any cut, so a secret split by a hidden character or by the cut is still found | `tests/test_distill.py::ContextTest::test_secret_split_by_a_hidden_character_is_redacted`, `tests/test_cli_worklog.py::WorklogCommandTests::test_context_redacts_a_secret_joined_by_cleaning`, `tests/test_cli_worklog.py::WorklogCommandTests::test_context_redacts_a_tool_result_before_cutting_it`, `tests/test_cli_pages.py::PageCommandTests::test_read_redacts_a_secret_joined_by_cleaning`, `tests/test_cli_pages.py::SearchOutputSafetyTests::test_secret_joined_by_cleaning_is_redacted_in_both_forms`, `tests/test_cli_pages.py::SearchOutputSafetyTests::test_snippet_window_dropping_the_bearer_keyword_is_redacted` |
@@ -775,9 +779,9 @@ task file holds whatever text it chose, redacted. For the `memory-distill` job i
   `memory-save` skill. A write or delete of a rule, a slot or a pinned page still becomes a proposal;
 - the task file it writes with `worklog write` is a direct write, committed at once and never reviewed;
 - it can run `distill done` for a session without proposing anything, so that session's events are
-  marked as distilled without anyone seeing them, and `distill next` and `distill done` work the same
-  for any caller under the allow rule; `distill done` for a session whose context was never printed marks
-  all its current events;
+  marked as distilled without anyone seeing them, and `distill next`, `distill context` and
+  `distill done` work the same for any caller under the allow rule: a caller that runs `distill next`
+  gets a live lease and can mark its sessions after printing their context;
 - a newer proposal for a target replaces the older pending file, so it can replace a proposal the owner
   has not reviewed yet. `pending approve` binds to the text it shows, so nothing unseen is approved.
 
@@ -816,9 +820,9 @@ run reads up to `distill_max_sessions_per_run` (default 3) sessions of up to 28,
 the pages it reads. Between the moment the agent starts the skill and the moment the job runs
 `distill next`, nothing is handed out yet, so a Stop in that window can still send the distill reminder
 and a second job can start; it gets the sessions the first job did not take, or none, and then reports
-that nothing was waiting. The queue thresholds count every main-agent event, session start and session
-end included, so a session resumed and closed several times with no work in between can be queued again
-for a run that finds nothing to record.
+that nothing was waiting. The queue thresholds count the main agent's prompts, tool results and replies,
+not session start, session end, compaction, the launch of the tool's own jobs or their completion
+notices, so a session that only hosted a distill job does not queue itself.
 The tool does not read Claude Code's list of running background tasks.
 
 **The idle sweep is best effort.** On a large store the 0.3 second cap can stop the sweep at every

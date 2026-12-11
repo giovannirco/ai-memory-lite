@@ -4,7 +4,7 @@ import contextlib
 import io
 import json
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Tuple
 from unittest import mock
 
@@ -44,63 +44,91 @@ class DistillCommandTest(CliCase):
         distill.enqueue(self.paths, "acme-api", "s1", "2026-12-10T14:00:00Z")
         distill.enqueue(self.paths, "web", "s2", "2026-12-10T14:05:00Z")
 
+    def leases(self) -> Dict[str, str]:
+        code, out, _ = self.run_cli("distill", "next", "--json")
+        self.assertEqual(code, 0)
+        return {item["session_id"]: item["lease"] for item in json.loads(out)}
+
     def test_next_json_leases_the_batch(self) -> None:
         code, out, _ = self.run_cli("distill", "next", "--json")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out), [
+        listed = json.loads(out)
+        tokens = [item.pop("lease") for item in listed]
+        self.assertEqual(listed, [
             {"enqueued": "2026-12-10T14:00:00Z", "project_key": "acme-api", "session_id": "s1"},
             {"enqueued": "2026-12-10T14:05:00Z", "project_key": "web", "session_id": "s2"},
         ])
+        for token in tokens:
+            self.assertRegex(token, r"^[A-Za-z0-9._-]+$")
         code, out, _ = self.run_cli("distill", "next", "--json")
         self.assertEqual((code, json.loads(out)), (0, []))
 
     def test_next_plain(self) -> None:
         code, out, _ = self.run_cli("distill", "next")
-        self.assertEqual((code, out), (0, "acme-api s1\nweb s2\n"))
+        self.assertEqual(code, 0)
+        lines = [line.split(" ") for line in out.splitlines()]
+        self.assertEqual([line[:2] for line in lines], [["acme-api", "s1"], ["web", "s2"]])
+        self.assertTrue(all(len(line) == 3 and line[2] for line in lines))
         code, out, _ = self.run_cli("distill", "next")
         self.assertEqual((code, out), (0, ""))
 
     def test_context_prints_json_for_a_queued_session(self) -> None:
-        self.run_cli("distill", "next")
-        code, out, _ = self.run_cli("distill", "context", "--session", "s2")
+        lease = self.leases()["s2"]
+        code, out, _ = self.run_cli("distill", "context", "--session", "s2", "--lease", lease)
         self.assertEqual(code, 0)
         self.assertEqual(context_of(out)["project"], "web")
         self.assertEqual(context_of(out)["session_id"], "s2")
         self.assertLessEqual(len(out), 28001)
 
     def test_context_unknown_session(self) -> None:
-        code, out, err = self.run_cli("distill", "context", "--session", "nope")
+        code, out, err = self.run_cli("distill", "context", "--session", "nope", "--lease", "x")
         self.assertEqual((code, out), (1, ""))
         self.assertIn("session nope is not in the distill queue", err)
         self.assertEqual(len(err.strip().splitlines()), 1)
 
-    def test_done_without_a_context_marks_the_current_count(self) -> None:
-        store_session(self.paths, "acme-api", make_events(3, 20) + make_events(2, 20, subagent_id="a1", start=100))
-        code, out, _ = self.run_cli("distill", "done", "--session", "s1")
-        self.assertEqual((code, out), (0, "done s1\n"))
-        self.assertEqual([item.session_id for item in distill.read_queue(self.paths)], ["s2"])
-        self.assertEqual(distill.events_seen(self.paths, "s1"), 3)
-        code, _, err = self.run_cli("distill", "done", "--session", "s1")
-        self.assertEqual(code, 1)
-        self.assertIn("session s1 is not in the distill queue", err)
+    def test_context_and_done_need_the_live_lease(self) -> None:
+        store_session(self.paths, "acme-api", make_events(3, 20))
+        lease = self.leases()["s1"]
+        for argv in (("distill", "context", "--session", "s1"), ("distill", "done", "--session", "s1")):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_cli(*argv)[:2], (1, ""))
+                code, out, err = self.run_cli(*argv, "--lease", lease + "x")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("the lease is not the live one for session s1", err)
+                self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertIsNone(distill.context_event_count(self.paths, "s1"))
+        self.assertEqual([item.session_id for item in distill.read_queue(self.paths)], ["s1", "s2"])
+
+    def test_done_without_a_context_is_refused(self) -> None:
+        store_session(self.paths, "acme-api", make_events(3, 20))
+        lease = self.leases()["s1"]
+        code, out, err = self.run_cli("distill", "done", "--session", "s1", "--lease", lease)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("nothing was marked", err)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertEqual(distill.events_seen(self.paths, "s1"), 0)
 
     def test_done_records_the_count_handed_out_not_the_current_count(self) -> None:
         store_session(self.paths, "acme-api", make_events(10, 20))
-        self.run_cli("distill", "next")
-        code, out, _ = self.run_cli("distill", "context", "--session", "s1")
+        lease = self.leases()["s1"]
+        code, out, _ = self.run_cli("distill", "context", "--session", "s1", "--lease", lease)
         self.assertEqual(context_of(out)["events_total"], 10)
         store_session(self.paths, "acme-api", make_events(9, 1, start=500, label="during the run"))
-        self.assertEqual(self.run_cli("distill", "done", "--session", "s1")[0], 0)
+        self.assertEqual(self.run_cli("distill", "done", "--session", "s1", "--lease", lease)[:2], (0, "done s1\n"))
         self.assertEqual(distill.events_seen(self.paths, "s1"), 10)
+        code, _, err = self.run_cli("distill", "done", "--session", "s1", "--lease", lease)
+        self.assertEqual(code, 1)
+        self.assertIn("session s1 is not in the distill queue", err)
         self.assertTrue(distill.enqueue(self.paths, "acme-api", "s1", stamp(900)))
-        code, out, _ = self.run_cli("distill", "context", "--session", "s1")
+        lease = self.leases()["s1"]
+        code, out, _ = self.run_cli("distill", "context", "--session", "s1", "--lease", lease)
         self.assertEqual(context_of(out)["events_total"], 9)
         self.assertEqual(context_of(out)["events"][0]["text"], "during the run 0")
 
     def test_invalid_session_id_is_refused(self) -> None:
         for action in ("context", "done"):
             with self.subTest(action=action):
-                code, out, err = self.run_cli("distill", action, "--session", "a/b")
+                code, out, err = self.run_cli("distill", action, "--session", "a/b", "--lease", "x")
                 self.assertEqual((code, out), (1, ""))
                 self.assertEqual(err, "aiml: invalid session id 'a/b'\n")
         self.assertEqual([item.session_id for item in distill.read_queue(self.paths)], ["s1", "s2"])
@@ -132,6 +160,34 @@ class QueuedSessionProposeTest(unittest.TestCase):
                 self.assertEqual((code, out), (2, ""))
                 self.assertEqual(err, "aiml: page --file and other projects need a terminal\n")
         self.assertFalse(self.other.exists())
+
+    def propose_for_s9(self) -> Tuple[int, str, str]:
+        return run_main("page", "propose", "notes/y.md", "--reason", "r", "--project", "other-api",
+                        "--session", "s9", stdin=NOTE_TEXT)
+
+    def test_propose_for_a_session_already_marked_done_exits_2(self) -> None:
+        self.assertTrue(distill.mark_done(self.fx.paths, "s9", 3))
+        code, out, err = self.propose_for_s9()
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err, "aiml: page --file and other projects need a terminal\n")
+        self.assertFalse(self.other.exists())
+
+    def test_late_done_from_an_expired_lease_leaves_the_newer_run_its_session(self) -> None:
+        store_session(self.fx.paths, "other-api", make_events(10, 20, session_id="s9"))
+        now = datetime.now(timezone.utc)
+        slow = distill.claim_batch(self.fx.paths, self.fx.config, now - timedelta(minutes=40))[0]
+        distill.leased_context(self.fx.paths, self.fx.config, "s9", slow.token)
+        store_session(self.fx.paths, "other-api", make_events(6, 1, session_id="s9", start=900, label="resumed"))
+        fresh = [lease for lease in distill.claim_batch(self.fx.paths, self.fx.config, now)
+                 if lease.session_id == "s9"][0]
+        code, out, _ = run_main("distill", "context", "--session", "s9", "--lease", fresh.token)
+        self.assertEqual((code, context_of(out)["events_total"]), (0, 16))
+        code, out, err = run_main("distill", "done", "--session", "s9", "--lease", slow.token)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("nothing was marked", err)
+        self.assertEqual(self.propose_for_s9()[0], 0)
+        self.assertEqual(run_main("distill", "done", "--session", "s9", "--lease", fresh.token)[:2], (0, "done s9\n"))
+        self.assertEqual(distill.events_seen(self.fx.paths, "s9"), 16)
 
     def test_write_and_delete_in_another_project_still_exit_2(self) -> None:
         (self.other / "notes").mkdir(parents=True)

@@ -13,7 +13,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from aiml import agent_text, capture, distill, gitrepo, health, pages, worklog
+from aiml import agent_text, distill, gitrepo, health, pages, worklog
 from aiml.adapters.base import ForeignHooksError, InstallChange, InstallError, apply_changes, get_adapter
 from aiml.adapters.claude_code import is_memory_hook_command
 from aiml.brief import escape_untrusted, wrap_untrusted
@@ -1022,41 +1022,28 @@ def _run_worklog(config: Config, parsed: argparse.Namespace) -> int:
     return _worklog_day(parsed, config)
 
 
-def _queued_item(paths: MemoryPaths, session_id: str) -> distill.QueueItem:
-    for item in distill.read_queue(paths):
-        if item.session_id == session_id:
-            return item
-    raise _UserError(f"session {session_id} is not in the distill queue")
-
-
 def _distill_next(args: argparse.Namespace, config: Config) -> int:
-    items = distill.claim_batch(MemoryPaths(config.memory_root), config, datetime.now(timezone.utc))
+    leases = distill.claim_batch(MemoryPaths(config.memory_root), config, datetime.now(timezone.utc))
     if args.json:
-        listed = [{"project_key": item.project_key, "session_id": item.session_id, "enqueued": item.enqueued}
-                  for item in items]
+        listed = [{"project_key": lease.project_key, "session_id": lease.session_id, "enqueued": lease.enqueued,
+                   "lease": lease.token} for lease in leases]
         sys.stdout.write(json.dumps(listed, sort_keys=True) + "\n")
         return 0
-    sys.stdout.write("".join(f"{item.project_key} {item.session_id}\n" for item in items))
+    sys.stdout.write("".join(f"{lease.project_key} {lease.session_id} {lease.token}\n" for lease in leases))
     return 0
 
 
 def _distill_context(args: argparse.Namespace, config: Config) -> int:
     session_id = _session_id(args.session)
     paths = MemoryPaths(config.memory_root)
-    item = _queued_item(paths, session_id)
-    context = distill.distill_context(paths, config, item)
+    context = distill.leased_context(paths, config, session_id, args.lease)
     sys.stdout.write(wrap_untrusted(distill.render_context(context)) + "\n")
     return 0
 
 
 def _distill_done(args: argparse.Namespace, config: Config) -> int:
     session_id = _session_id(args.session)
-    paths = MemoryPaths(config.memory_root)
-    item = _queued_item(paths, session_id)
-    count = distill.context_event_count(paths, session_id)
-    if count is None:
-        count = distill.main_event_count(capture.read_events(paths, item.project_key, session_id))
-    distill.mark_done(paths, session_id, count)
+    distill.finish(MemoryPaths(config.memory_root), session_id, args.lease)
     sys.stdout.write(f"done {session_id}\n")
     return 0
 
@@ -1186,6 +1173,7 @@ def _build_parser() -> argparse.ArgumentParser:
     for name in ("context", "done"):
         distill_action = distill_actions.add_parser(name)
         distill_action.add_argument("--session", required=True)
+        distill_action.add_argument("--lease", required=True)
     for name in ("install", "uninstall"):
         command = commands.add_parser(name)
         command.add_argument("--agent", required=True, choices=[_AGENT])
