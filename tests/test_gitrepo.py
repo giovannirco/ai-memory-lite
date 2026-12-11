@@ -17,6 +17,7 @@ from aiml.gitrepo import (
     SCAN_MAX_BYTES,
     CommitResult,
     GitError,
+    commit_contents,
     commit_paths,
     committed_blobs,
     dirty_paths,
@@ -1278,6 +1279,134 @@ class ReadBlobTests(unittest.TestCase):
             with self.subTest(repo=str(repo), object_id=object_id, timeout=timeout):
                 with self.assertRaises(GitError):
                     read_blob(repo, object_id, timeout)
+
+
+class CommitContentsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = isolate_environment(self)
+        self.repo = make_git_repo(self.tmp / "repo")
+        self.lock = self.tmp / "state" / "commit.lock"
+        self.page = self.repo / "projects" / "a" / "notes" / "x.md"
+        self.page.parent.mkdir(parents=True)
+
+    def commit(self, contents: dict, timeout: float = 10.0) -> CommitResult:
+        return commit_contents(self.repo, contents, MESSAGE, self.lock, Redactor(), timeout=timeout)
+
+    def head_bytes(self, rel: str) -> bytes:
+        return subprocess.run(["git", "-C", str(self.repo), "show", "HEAD:" + rel], check=True,
+                              capture_output=True).stdout
+
+    def test_commits_the_given_bytes_not_the_working_tree(self) -> None:
+        self.page.write_text("---\npinned: true\n---\n\nswapped\n", encoding="utf-8")
+        result = self.commit({self.page: b"tool bytes\n"})
+        self.assertEqual(result, CommitResult(True, "committed"))
+        self.assertEqual(self.head_bytes("projects/a/notes/x.md"), b"tool bytes\n")
+        self.assertEqual(self.page.read_text(encoding="utf-8"), "---\npinned: true\n---\n\nswapped\n")
+        self.assertEqual(git_log(self.repo)[0], MESSAGE)
+        author = git(self.repo, "log", "-1", "--format=%an <%ae>|%cn <%ce>").strip()
+        self.assertEqual(author, "ai-memory-lite <ai-memory-lite@localhost>|ai-memory-lite <ai-memory-lite@localhost>")
+        self.assertEqual(git(self.repo, "ls-files", "-s", "projects/a/notes/x.md").split()[1],
+                         git(self.repo, "rev-parse", "HEAD:projects/a/notes/x.md").strip())
+
+    def test_working_tree_matching_the_bytes_leaves_status_clean(self) -> None:
+        self.page.write_bytes(b"same\n")
+        self.commit({self.page: b"same\n"})
+        self.assertEqual(git(self.repo, "status", "--porcelain", "--untracked-files=all"), "")
+
+    def test_the_owners_staged_work_is_untouched(self) -> None:
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "test: init")
+        own = self.repo / "own.txt"
+        own.write_text("staged\n", encoding="utf-8")
+        git(self.repo, "add", "own.txt")
+        staged_id = git(self.repo, "ls-files", "-s", "own.txt").split()[1]
+        own.write_text("staged, then edited\n", encoding="utf-8")
+        self.page.write_bytes(b"page\n")
+        self.assertTrue(self.commit({self.page: b"page\n"}).committed)
+        self.assertEqual(committed_files(self.repo), ["projects/a/notes/x.md"])
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only").split(), ["own.txt"])
+        self.assertEqual(git(self.repo, "ls-files", "-s", "own.txt").split()[1], staged_id)
+
+    def test_none_deletes_the_path(self) -> None:
+        self.page.write_bytes(b"page\n")
+        self.commit({self.page: b"page\n"})
+        self.page.unlink()
+        self.assertEqual(self.commit({self.page: None}), CommitResult(True, "committed"))
+        self.assertEqual(git(self.repo, "ls-tree", "-r", "--name-only", "HEAD"), "")
+        self.assertEqual(git(self.repo, "ls-files"), "")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_unborn_head_gets_a_root_commit(self) -> None:
+        self.assertEqual(self.commit({self.page: b"first\n"}), CommitResult(True, "committed"))
+        self.assertEqual(git(self.repo, "rev-list", "--count", "HEAD").strip(), "1")
+        self.assertEqual(self.head_bytes("projects/a/notes/x.md"), b"first\n")
+
+    def test_unchanged_content_is_nothing(self) -> None:
+        self.commit({self.page: b"same\n"})
+        head = git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(self.commit({self.page: b"same\n"}), CommitResult(False, "nothing"))
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+
+    def test_a_secret_is_refused_and_other_files_commit(self) -> None:
+        other = self.page.parent / "y.md"
+        result = self.commit({self.page: ("token " + TOKEN + "\n").encode("utf-8"), other: b"fine\n"})
+        self.assertEqual(result, CommitResult(True, "committed", ("projects/a/notes/x.md",)))
+        self.assertEqual(git(self.repo, "ls-tree", "-r", "--name-only", "HEAD").split(), ["projects/a/notes/y.md"])
+        result = self.commit({self.page: b"\xff\xfe", other: b"fine\n"})
+        self.assertEqual(result, CommitResult(False, "nothing", ("projects/a/notes/x.md",)))
+        self.assertEqual(self.commit({self.page: b"a" * (SCAN_MAX_BYTES + 1)}).skipped_files,
+                         ("projects/a/notes/x.md",))
+
+    def test_a_concurrent_head_move_fails_cleanly(self) -> None:
+        self.commit({self.page: b"first\n"})
+        real_run = gitrepo._run_git
+
+        def move_head(repo_root: Path, args: Sequence[str], *rest: object, **kwargs: object) -> str:
+            if args[0] == "update-ref":
+                git(self.repo, "commit", "-q", "--allow-empty", "-m", "test: moved")
+            return real_run(repo_root, args, *rest, **kwargs)
+
+        with mock.patch("aiml.gitrepo._run_git", side_effect=move_head):
+            result = self.commit({self.page: b"second\n"})
+        self.assertEqual(result, CommitResult(False, "moved"))
+        self.assertEqual(git_log(self.repo)[0], "test: moved")
+        self.assertEqual(self.head_bytes("projects/a/notes/x.md"), b"first\n")
+        self.assertEqual([p.name for p in (self.repo / ".git").iterdir() if p.name.startswith("aiml-")], [])
+
+    def test_an_index_lock_taken_after_the_commit_is_reported_as_stale(self) -> None:
+        real_run = gitrepo._run_git
+        index_lock = self.repo / ".git" / "index.lock"
+
+        def lock_after_ref(repo_root: Path, args: Sequence[str], *rest: object, **kwargs: object) -> str:
+            output = real_run(repo_root, args, *rest, **kwargs)
+            if args[0] == "update-ref":
+                index_lock.write_text("", encoding="utf-8")
+            return output
+
+        with mock.patch("aiml.gitrepo._run_git", side_effect=lock_after_ref):
+            result = self.commit({self.page: b"x\n"}, timeout=1.0)
+        index_lock.unlink()
+        self.assertEqual(result, CommitResult(True, "index-stale"))
+        self.assertEqual(self.head_bytes("projects/a/notes/x.md"), b"x\n")
+
+    def test_held_locks_report_locked(self) -> None:
+        index_lock = self.repo / ".git" / "index.lock"
+        index_lock.write_text("", encoding="utf-8")
+        self.assertEqual(self.commit({self.page: b"x\n"}), CommitResult(False, "locked"))
+        index_lock.unlink()
+        self.assertTrue(self.commit({self.page: b"x\n"}).committed)
+
+    def test_paths_are_taken_literally_and_must_be_inside(self) -> None:
+        os.symlink("notes", self.repo / "projects" / "a" / "_rules")
+        self.commit({self.repo / "projects" / "a" / "_rules" / "r.md": b"r\n"})
+        self.assertEqual(git(self.repo, "ls-tree", "-r", "--name-only", "HEAD").split(), ["projects/a/_rules/r.md"])
+        for outside in (self.tmp / "x.md", self.repo / ".." / "x.md", Path("relative.md")):
+            with self.subTest(path=str(outside)):
+                with self.assertRaises(GitError):
+                    self.commit({outside: b"x\n"})
+
+    def test_no_repository(self) -> None:
+        self.assertEqual(commit_contents(self.tmp, {self.tmp / "x.md": b"x"}, MESSAGE, self.lock, Redactor()),
+                         CommitResult(False, "no-repo"))
 
 
 if __name__ == "__main__":
