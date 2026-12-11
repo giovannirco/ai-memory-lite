@@ -203,7 +203,7 @@ def _status_lines(report: Dict[str, Any]) -> List[str]:
 def _run_status(config: Config, as_json: bool) -> int:
     paths = MemoryPaths(config.memory_root)
     report = health.status_report(paths, config)
-    adapter: Any = get_adapter(_AGENT)
+    adapter = get_adapter(_AGENT)
     claude = adapter.status()
     claude["local_settings"] = _local_settings_report(adapter.claude_dir / _LOCAL_SETTINGS_NAME)
     report["claude_code"] = claude
