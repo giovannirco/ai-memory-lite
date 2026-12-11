@@ -10,11 +10,11 @@ import stat
 import sys
 import time
 import unicodedata
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from aiml import gitrepo, health, pages, worklog
+from aiml import capture, distill, gitrepo, health, pages, worklog
 from aiml.adapters.base import ForeignHooksError, InstallChange, InstallError, apply_changes, get_adapter
 from aiml.adapters.claude_code import is_memory_hook_command
 from aiml.brief import IGNORABLE_CODE_POINTS, escape_untrusted, wrap_untrusted
@@ -1020,6 +1020,53 @@ def _run_worklog(config: Config, parsed: argparse.Namespace) -> int:
     return _worklog_day(parsed, config)
 
 
+def _queued_item(paths: MemoryPaths, session_id: str) -> distill.QueueItem:
+    for item in distill.read_queue(paths):
+        if item.session_id == session_id:
+            return item
+    raise _UserError(f"session {session_id} is not in the distill queue")
+
+
+def _distill_next(args: argparse.Namespace, config: Config) -> int:
+    items = distill.claim_batch(MemoryPaths(config.memory_root), config, datetime.now(timezone.utc))
+    if args.json:
+        listed = [{"project_key": item.project_key, "session_id": item.session_id, "enqueued": item.enqueued}
+                  for item in items]
+        sys.stdout.write(json.dumps(listed, sort_keys=True) + "\n")
+        return 0
+    sys.stdout.write("".join(f"{item.project_key} {item.session_id}\n" for item in items))
+    return 0
+
+
+def _distill_context(args: argparse.Namespace, config: Config) -> int:
+    session_id = _session_id(args.session)
+    paths = MemoryPaths(config.memory_root)
+    item = _queued_item(paths, session_id)
+    context = distill.distill_context(paths, config, item)
+    sys.stdout.write(wrap_untrusted(distill.render_context(context)) + "\n")
+    return 0
+
+
+def _distill_done(args: argparse.Namespace, config: Config) -> int:
+    session_id = _session_id(args.session)
+    paths = MemoryPaths(config.memory_root)
+    item = _queued_item(paths, session_id)
+    count = distill.context_event_count(paths, session_id)
+    if count is None:
+        count = distill.main_event_count(capture.read_events(paths, item.project_key, session_id))
+    distill.mark_done(paths, session_id, count)
+    sys.stdout.write(f"done {session_id}\n")
+    return 0
+
+
+def _run_distill(config: Config, parsed: argparse.Namespace) -> int:
+    if parsed.action == "next":
+        return _distill_next(parsed, config)
+    if parsed.action == "context":
+        return _distill_context(parsed, config)
+    return _distill_done(parsed, config)
+
+
 def _print_changes(changes: Sequence[InstallChange]) -> None:
     for change in changes:
         sys.stdout.write(change.description + "\n")
@@ -1130,6 +1177,13 @@ def _build_parser() -> argparse.ArgumentParser:
     worklog_write.add_argument("--date")
     worklog_day = worklog_actions.add_parser("day")
     worklog_day.add_argument("--date")
+    distill_command = commands.add_parser("distill")
+    distill_actions = distill_command.add_subparsers(dest="action", required=True)
+    distill_next = distill_actions.add_parser("next")
+    distill_next.add_argument("--json", action="store_true")
+    for name in ("context", "done"):
+        distill_action = distill_actions.add_parser(name)
+        distill_action.add_argument("--session", required=True)
     for name in ("install", "uninstall"):
         command = commands.add_parser(name)
         command.add_argument("--agent", required=True, choices=[_AGENT])
@@ -1163,9 +1217,11 @@ def _run_command(parsed: argparse.Namespace) -> int:
             return _run_recent(config, parsed)
         if parsed.command == "worklog":
             return _run_worklog(config, parsed)
+        if parsed.command == "distill":
+            return _run_distill(config, parsed)
         return _run_install(config, parsed.command == "uninstall", parsed.yes)
     except (_UserError, HandoffError, InstallError, ConfinementError, PageError, FrontmatterError, WorklogError,
-            OSError) as error:
+            distill.DistillError, OSError) as error:
         return _fail(str(error))
 
 

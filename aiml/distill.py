@@ -51,6 +51,10 @@ _PENDING_PREFIX = "_pending/"
 _EVENT_DROPPED_KEYS = ("agent", "cwd", "session_id")
 
 
+class DistillError(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class QueueItem:
     project_key: str
