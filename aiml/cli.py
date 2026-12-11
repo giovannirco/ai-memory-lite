@@ -817,15 +817,22 @@ def _run_page(config: Config, parsed: argparse.Namespace) -> int:
         raise _UserError(_page_error_message(parsed.path, error)) from error
 
 
+def _proposes_for_queued_session(paths: MemoryPaths, key: str, parsed: argparse.Namespace) -> bool:
+    if parsed.action != "propose" or parsed.session is None:
+        return False
+    return any(item.session_id == parsed.session and item.project_key == key for item in distill.read_queue(paths))
+
+
 def _run_page_action(config: Config, parsed: argparse.Namespace) -> int:
     key = _project_key(parsed.project)
+    paths = MemoryPaths(config.memory_root)
     if parsed.action != "read":
         from_file = getattr(parsed, "file", None) is not None
-        other_project = parsed.project is not None and not _is_current_project(key)
+        other_project = (parsed.project is not None and not _is_current_project(key)
+                         and not _proposes_for_queued_session(paths, key, parsed))
         if (from_file or other_project) and not sys.stdin.isatty():
             sys.stderr.write("aiml: " + _PAGE_NEEDS_TERMINAL + "\n")
             return 2
-    paths = MemoryPaths(config.memory_root)
     if parsed.action == "read":
         redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
         sys.stdout.write(wrap_untrusted(_agent_text(_page_text(paths, key, parsed.path), redactor)) + "\n")

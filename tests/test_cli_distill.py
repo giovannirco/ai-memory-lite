@@ -8,7 +8,9 @@ from typing import Any, Dict, Tuple
 
 from aiml import cli, distill
 from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
+from tests.memory_fixture import MemoryFixture
 from tests.support import isolate_environment, make_config, make_memory_root, write_config_file
+from tests.test_cli_pages import NOTE_TEXT, enter_work, run_main
 from tests.test_distill import make_events, stamp, store_session
 
 
@@ -97,3 +99,42 @@ class DistillCommandTest(CliCase):
                 self.assertEqual((code, out), (1, ""))
                 self.assertEqual(err, "aiml: invalid session id 'a/b'\n")
         self.assertEqual([item.session_id for item in distill.read_queue(self.paths)], ["s1", "s2"])
+
+
+class QueuedSessionProposeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self, with_git=True)
+        enter_work(self, self.fx)
+        self.other = self.fx.paths.project_dir("other-api")
+        distill.enqueue(self.fx.paths, "other-api", "s9", "2026-12-10T14:00:00Z")
+        distill.enqueue(self.fx.paths, "web", "s7", "2026-12-10T14:05:00Z")
+
+    def test_propose_for_a_queued_session_of_another_project_is_allowed(self) -> None:
+        code, out, _ = run_main("page", "propose", "notes/y.md", "--reason", "r", "--project", "other-api",
+                                "--session", "s9", stdin=NOTE_TEXT)
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("proposed notes/y.md as "))
+        self.assertEqual(len(list((self.other / "_pending").glob("*.md"))), 1)
+        self.assertEqual(self.fx.last_subject(), "pending(other-api): propose notes/y.md")
+
+    def test_propose_without_a_matching_queued_session_exits_2(self) -> None:
+        source = self.fx.home / "note.md"
+        source.write_text(NOTE_TEXT, encoding="utf-8")
+        for extra in (("--session", "s8"), ("--session", "s7"), ("--session", "s9", "--file", str(source)), ()):
+            with self.subTest(extra=extra):
+                code, out, err = run_main("page", "propose", "notes/y.md", "--reason", "r", "--project", "other-api",
+                                          *extra, stdin=NOTE_TEXT)
+                self.assertEqual((code, out), (2, ""))
+                self.assertEqual(err, "aiml: page --file and other projects need a terminal\n")
+        self.assertFalse(self.other.exists())
+
+    def test_write_and_delete_in_another_project_still_exit_2(self) -> None:
+        (self.other / "notes").mkdir(parents=True)
+        (self.other / "notes" / "x.md").write_text(NOTE_TEXT, encoding="utf-8")
+        for argv in (("page", "write", "notes/y.md", "--project", "other-api"),
+                     ("page", "delete", "notes/x.md", "--project", "other-api")):
+            with self.subTest(argv=argv):
+                code, out, err = run_main(*argv, stdin=NOTE_TEXT)
+                self.assertEqual((code, out), (2, ""))
+                self.assertEqual(err, "aiml: page --file and other projects need a terminal\n")
+        self.assertEqual(sorted(path.name for path in self.other.rglob("*")), ["notes", "x.md"])
