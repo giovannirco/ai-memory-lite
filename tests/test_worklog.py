@@ -7,8 +7,11 @@ from pathlib import Path
 from unittest import mock
 
 from aiml import worklog
+from aiml.config import RedactPattern
 from aiml.event import EventKind
+from aiml.frontmatter import parse_frontmatter
 from aiml.handoff import build_auto_handoff
+from aiml.storage import ConfinementError, read_json
 from aiml.worklog import DaySession
 from tests import support
 from tests.worklog_fixtures import add_events, make_event, make_paths, make_worklog_config
@@ -214,3 +217,231 @@ class WriteDayFileTests(WorklogCase):
         self.assertIsNone(worklog.write_day_file(self.paths, self.config, date(2026, 3, 9)))
         self.assertEqual((folder / "_day.md").read_text(encoding="utf-8"), "keep\n")
         self.assertFalse((self.base / "worklog" / "2026" / "03" / "08").exists())
+
+
+BODY = "# Fix login timeout\nStatus: in-progress\n\n## Summary\nRaise the timeout.\n"
+NOW = "2026-03-10T15:00:00Z"
+
+
+class SlugTests(unittest.TestCase):
+    def test_slugify_task(self) -> None:
+        self.assertEqual(worklog.slugify_task("Fix the Login Timeout!"), "fix-the-login-timeout")
+        self.assertEqual(worklog.slugify_task("Ação: café"), "acao-cafe")
+        self.assertEqual(worklog.slugify_task("../../etc/passwd"), "etc-passwd")
+        self.assertEqual(worklog.slugify_task("!!!"), "task")
+        self.assertEqual(worklog.slugify_task(""), "task")
+        self.assertEqual(worklog.slugify_task("x" * 59 + " yz"), "x" * 59)
+        self.assertEqual(len(worklog.slugify_task("a" * 100)), 60)
+
+
+class TaskContextTests(WorklogCase):
+    def test_first_context_returns_all_events_and_no_task(self) -> None:
+        add_events(self.paths, "api", api_session())
+        context = worklog.task_context(self.paths, self.config, "api", "s1")
+        self.assertEqual(set(context), {"task_path", "task_text", "events_since", "project", "session_id"})
+        self.assertEqual((context["project"], context["session_id"]), ("api", "s1"))
+        self.assertIsNone(context["task_path"])
+        self.assertEqual(context["task_text"], "")
+        self.assertEqual([e["kind"] for e in context["events_since"]], ["user_prompt", "tool_result", "assistant_text"])
+        self.assertEqual(context["events_since"][0]["text"], "Fix the login timeout")
+        self.assertEqual(read_json(self.paths.session_state_file("s1"), {})["worklog_context_events"], 3)
+
+    def test_context_returns_only_events_after_stored_count(self) -> None:
+        add_events(self.paths, "api", api_session())
+        worklog.task_context(self.paths, self.config, "api", "s1")
+        worklog.write_task(self.paths, self.config, "api", "s1", "fix-login", BODY, NOW)
+        add_events(self.paths, "api", [make_event(EventKind.USER_PROMPT, "2026-03-10T15:05:00Z", text="Add a test")])
+        context = worklog.task_context(self.paths, self.config, "api", "s1")
+        self.assertEqual([e["text"] for e in context["events_since"]], ["Add a test"])
+        self.assertEqual(context["task_path"], "2026/03/10/fix-login.md")
+        self.assertEqual(context["task_text"], BODY)
+
+    def test_events_after_context_are_not_marked_seen(self) -> None:
+        add_events(self.paths, "api", api_session())
+        worklog.task_context(self.paths, self.config, "api", "s1")
+        add_events(self.paths, "api", [make_event(EventKind.USER_PROMPT, "2026-03-10T14:20:00Z", text="One more")])
+        worklog.write_task(self.paths, self.config, "api", "s1", "fix-login", BODY, NOW)
+        state = read_json(self.paths.session_state_file("s1"), {})
+        self.assertEqual(state["worklog_events_seen"], 3)
+        self.assertNotIn("worklog_context_events", state)
+        context = worklog.task_context(self.paths, self.config, "api", "s1")
+        self.assertEqual([e["text"] for e in context["events_since"]], ["One more"])
+
+    def test_context_keeps_other_state_keys(self) -> None:
+        add_events(self.paths, "api", api_session())
+        state_file = self.paths.session_state_file("s1")
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text('{"project_key": "api", "last_commit_ts": "x"}', encoding="utf-8")
+        worklog.task_context(self.paths, self.config, "api", "s1")
+        worklog.write_task(self.paths, self.config, "api", "s1", "fix-login", BODY, NOW)
+        state = read_json(self.paths.session_state_file("s1"), {})
+        self.assertEqual((state["project_key"], state["last_commit_ts"]), ("api", "x"))
+
+    def test_context_is_bounded(self) -> None:
+        events = [make_event(EventKind.TOOL_RESULT, "2026-03-10T14:00:00Z", tool="Bash", tool_ok=True,
+                             text="%03d " % index + "y" * 996) for index in range(160)]
+        add_events(self.paths, "api", events)
+        since = worklog.task_context(self.paths, self.config, "api", "s1")["events_since"]
+        self.assertEqual(len(since), 150)
+        self.assertTrue(since[0]["text"].startswith("010 "))
+        self.assertEqual(len(since[-1]["text"]), 300)
+
+    def test_context_errors(self) -> None:
+        with self.assertRaises(worklog.WorklogError):
+            worklog.task_context(self.paths, self.config, "api", "nope")
+        with self.assertRaises(worklog.WorklogError):
+            worklog.task_context(self.paths, self.config, "api", "../s1")
+        with self.assertRaises(worklog.WorklogError):
+            worklog.task_context(self.paths, self.config, "../api", "s1")
+        unconfigured = make_worklog_config(self.base, worklog_root=None)
+        self.assertEqual(worklog.task_context(self.paths, unconfigured, "api", "s1"), {})
+
+    def test_linked_task_file_is_not_read_through_a_symlink(self) -> None:
+        add_events(self.paths, "api", api_session())
+        month = self.base / "worklog" / "2026" / "03"
+        (month / "09").mkdir(parents=True)
+        (month / "09" / "fix-login.md").write_text("---\nproject: api\n---\n\n# Real day\n", encoding="utf-8")
+        os.symlink(str(month / "09"), str(month / "10"))
+        outside = self.base / "outside.md"
+        outside.write_text("# Outside\n", encoding="utf-8")
+        os.symlink(str(outside), str(month / "09" / "linked.md"))
+        state_file = self.paths.session_state_file("s1")
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        for link in ("2026/03/10/fix-login.md", "2026/03/09/linked.md"):
+            state_file.write_text('{"worklog_task": "%s"}' % link, encoding="utf-8")
+            context = worklog.task_context(self.paths, self.config, "api", "s1")
+            self.assertEqual((context["task_path"], context["task_text"]), (None, ""), link)
+
+    def test_invalid_seen_count_is_treated_as_zero(self) -> None:
+        add_events(self.paths, "api", api_session())
+        state_file = self.paths.session_state_file("s1")
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        for raw in ('"2"', "-1", "4", "true", "1.5"):
+            state_file.write_text('{"worklog_events_seen": %s}' % raw, encoding="utf-8")
+            context = worklog.task_context(self.paths, self.config, "api", "s1")
+            self.assertEqual([e["kind"] for e in context["events_since"]],
+                             ["user_prompt", "tool_result", "assistant_text"], raw)
+
+
+class WriteTaskTests(WorklogCase):
+    def setUp(self) -> None:
+        super().setUp()
+        add_events(self.paths, "api", api_session())
+        self.day_folder = self.base / "worklog" / "2026" / "03" / "10"
+
+    def write(self, slug: str = "fix-login", text: str = BODY, now: str = NOW, session_id: str = "s1") -> Path:
+        return worklog.write_task(self.paths, self.config, "api", session_id, slug, text, now)
+
+    def test_writes_task_file_and_records_state(self) -> None:
+        written = self.write()
+        self.assertEqual(written, self.day_folder / "fix-login.md")
+        meta, body = parse_frontmatter(written.read_text(encoding="utf-8"))
+        self.assertEqual(list(meta), ["project", "sessions", "created", "updated"])
+        self.assertEqual((meta["project"], meta["sessions"], meta["created"], meta["updated"]),
+                         ("api", ["s1"], NOW, NOW))
+        self.assertEqual(body.strip(), BODY.strip())
+        state = read_json(self.paths.session_state_file("s1"), {})
+        self.assertEqual(state["worklog_task"], "2026/03/10/fix-login.md")
+        self.assertEqual(state["worklog_events_seen"], 3)
+
+    def test_second_write_with_other_slug_updates_same_file(self) -> None:
+        first = self.write()
+        second = self.write(slug="something-else", text=BODY + "\n## Next\n- Ship it\n", now="2026-03-10T16:00:00Z")
+        self.assertEqual(second, first)
+        self.assertEqual(sorted(p.name for p in self.day_folder.iterdir()), ["fix-login.md"])
+        meta, body = parse_frontmatter(first.read_text(encoding="utf-8"))
+        self.assertEqual((meta["created"], meta["updated"]), (NOW, "2026-03-10T16:00:00Z"))
+        self.assertIn("- Ship it", body)
+
+    def test_lost_state_still_updates_same_file(self) -> None:
+        first = self.write()
+        self.paths.session_state_file("s1").unlink()
+        self.assertEqual(self.write(slug="something-else"), first)
+        self.assertEqual(sorted(p.name for p in self.day_folder.iterdir()), ["fix-login.md"])
+
+    def test_next_day_starts_a_new_file(self) -> None:
+        first = self.write()
+        second = self.write(now="2026-03-11T10:00:00Z")
+        self.assertEqual(second, self.base / "worklog" / "2026" / "03" / "11" / "fix-login.md")
+        self.assertTrue(first.exists())
+        self.assertEqual(read_json(self.paths.session_state_file("s1"), {})["worklog_task"], "2026/03/11/fix-login.md")
+
+    def test_day_folder_uses_configured_zone(self) -> None:
+        config = make_worklog_config(self.base, timezone=SAO_PAULO)
+        written = worklog.write_task(self.paths, config, "api", "s1", "fix-login", BODY, "2026-03-11T01:30:00Z")
+        self.assertEqual(written.parent, self.day_folder)
+
+    def test_day_argument_overrides_the_day_of_now(self) -> None:
+        written = worklog.write_task(self.paths, self.config, "api", "s1", "fix-login", BODY, "2026-03-12T09:00:00Z",
+                                     day=date(2026, 3, 10))
+        self.assertEqual(written, self.day_folder / "fix-login.md")
+        self.assertFalse((self.base / "worklog" / "2026" / "03" / "12").exists())
+        meta, _ = parse_frontmatter(written.read_text(encoding="utf-8"))
+        self.assertEqual(meta["updated"], "2026-03-12T09:00:00Z")
+        self.assertEqual(read_json(self.paths.session_state_file("s1"), {})["worklog_task"], "2026/03/10/fix-login.md")
+
+    def test_other_session_never_overwrites(self) -> None:
+        first = self.write()
+        add_events(self.paths, "api", [make_event(EventKind.USER_PROMPT, "2026-03-10T14:30:00Z",
+                                                  session_id="s2", text="Other work")])
+        second = self.write(session_id="s2", text="# Other\nStatus: in-progress\n")
+        self.assertEqual(second, self.day_folder / "fix-login-s2.md")
+        self.assertEqual(parse_frontmatter(first.read_text(encoding="utf-8"))[0]["sessions"], ["s1"])
+
+    def test_secret_is_scrubbed(self) -> None:
+        self.config = make_worklog_config(self.base, redact_extra_patterns=(RedactPattern("ticket", r"TKT-\d{6}"),))
+        written = self.write(text=BODY + "Ticket TKT-123456 has the details.\n")
+        text = written.read_text(encoding="utf-8")
+        self.assertNotIn("TKT-123456", text)
+        self.assertIn("[REDACTED:ticket]", text)
+
+    def test_slug_escaping_the_day_folder_is_rejected(self) -> None:
+        for slug in ("../../outside", "a/b", "..", "_day", ".hidden", "UPPER", "", "x" * 61):
+            with self.assertRaises(worklog.WorklogError):
+                self.write(slug=slug)
+        self.assertFalse((self.base / "outside.md").exists())
+        self.assertFalse(self.day_folder.exists())
+
+    def test_symlinked_day_folder_is_rejected(self) -> None:
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        self.day_folder.parent.mkdir(parents=True)
+        os.symlink(str(elsewhere), str(self.day_folder))
+        with self.assertRaises(ConfinementError):
+            self.write()
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_frontmatter_from_the_caller_is_discarded(self) -> None:
+        written = self.write(text="---\nproject: evil\nsessions: [zzz]\n---\n\n" + BODY)
+        meta, body = parse_frontmatter(written.read_text(encoding="utf-8"))
+        self.assertEqual((meta["project"], meta["sessions"]), ("api", ["s1"]))
+        self.assertTrue(body.lstrip().startswith("# Fix login timeout"))
+
+    def test_bad_input_is_rejected(self) -> None:
+        for text in ("", "   \n", "no heading\n", "---\nproject: evil\n# Never closed\n"):
+            with self.assertRaises(worklog.WorklogError):
+                self.write(text=text)
+        with self.assertRaises(worklog.WorklogError):
+            self.write(session_id="../s1")
+        with self.assertRaises(worklog.WorklogError):
+            worklog.write_task(self.paths, self.config, "../api", "s1", "fix-login", BODY, NOW)
+        unconfigured = make_worklog_config(self.base, worklog_root=None)
+        with self.assertRaises(worklog.WorklogError):
+            worklog.write_task(self.paths, unconfigured, "api", "s1", "fix-login", BODY, NOW)
+        self.assertFalse(self.day_folder.exists())
+
+    def test_session_without_captured_events_is_rejected(self) -> None:
+        with self.assertRaises(worklog.WorklogError) as caught:
+            self.write(session_id="s9")
+        self.assertEqual(str(caught.exception), "no captured events for session s9 in project api")
+        self.assertFalse(self.day_folder.exists())
+
+    def test_scan_skips_entries_that_are_not_regular_files(self) -> None:
+        outside = self.base / "outside.md"
+        outside.write_text("---\nproject: api\nsessions: [s1]\n---\n\n# Elsewhere\n", encoding="utf-8")
+        self.day_folder.mkdir(parents=True)
+        os.symlink(str(outside), str(self.day_folder / "aaa.md"))
+        (self.day_folder / "bbb.md").mkdir()
+        self.assertEqual(self.write(), self.day_folder / "fix-login.md")
+        self.assertEqual(outside.read_text(encoding="utf-8"), "---\nproject: api\nsessions: [s1]\n---\n\n# Elsewhere\n")
+        self.assertTrue((self.day_folder / "aaa.md").is_symlink())

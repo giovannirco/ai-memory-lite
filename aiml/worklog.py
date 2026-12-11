@@ -1,23 +1,41 @@
 from __future__ import annotations
 
+import dataclasses
+import json
+import os
 import re
+import stat
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path, PurePath
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from aiml.capture import list_project_keys, list_session_ids, read_events
 from aiml.config import Config
-from aiml.event import Event, EventKind, parse_ts
+from aiml.event import SESSION_ID_PATTERN, Event, EventKind, event_to_json, parse_ts
+from aiml.frontmatter import FrontmatterError, parse_frontmatter, render_frontmatter
 from aiml.handoff import build_auto_handoff
+from aiml.identity import slugify_key
+from aiml.redact import Redactor, redact_and_cap
 from aiml.session_page import session_title
-from aiml.storage import MemoryPaths, confine, ensure_dir, write_atomic
+from aiml.storage import MemoryPaths, confine, ensure_dir, read_json, update_json, write_atomic
 
 _DAY_FILE_NAME = "_day.md"
 _DAY_FILE_NOTICE = "Written by ai-memory-lite from captured sessions on every turn. Edits here are lost."
 _ACTIVITY_KINDS = frozenset({EventKind.USER_PROMPT, EventKind.TOOL_RESULT, EventKind.ASSISTANT_TEXT})
 _WHITESPACE_RUN = re.compile(r"\s+")
+_TASK_SLUG_INVALID_RUN = re.compile(r"[^a-z0-9]+")
+_TASK_SLUG_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,59}")
+_TASK_SLUG_MAX_LENGTH = 60
+_TASK_BODY_MAX_BYTES = 65536
+_CONTEXT_MAX_EVENTS = 150
+_CONTEXT_TOOL_TEXT_MAX_CHARS = 300
+
+
+class WorklogError(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -77,6 +95,185 @@ def write_day_file(paths: MemoryPaths, config: Config, day: date) -> Optional[Pa
     ensure_dir(folder)
     write_atomic(folder / _DAY_FILE_NAME, render_day_file(day, sessions))
     return day_dir(config.worklog_root, day) / _DAY_FILE_NAME
+
+
+def slugify_task(title: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", title)
+    plain = "".join(character for character in decomposed if not unicodedata.combining(character))
+    slug = _TASK_SLUG_INVALID_RUN.sub("-", plain.lower()).strip("-")
+    return slug[:_TASK_SLUG_MAX_LENGTH].strip("-") or "task"
+
+
+def task_context(paths: MemoryPaths, config: Config, project_key: str, session_id: str) -> Dict[str, Any]:
+    if config.worklog_root is None:
+        return {}
+    _validate_ids(project_key, session_id)
+    events = _require_events(paths, project_key, session_id)
+    state_file = paths.session_state_file(session_id)
+    state = read_json(state_file, {})
+    seen = _seen_count(state.get("worklog_events_seen"), len(events))
+    since = [json.loads(event_to_json(_bounded(event))) for event in events[seen:][-_CONTEXT_MAX_EVENTS:]]
+    task_path: Optional[str] = None
+    task_text = ""
+    link = state.get("worklog_task")
+    linked = _read_task_file(config.worklog_root, link) if isinstance(link, str) else None
+    if linked is not None:
+        _, body = parse_frontmatter(linked)
+        task_path = link
+        task_text = body.strip() + "\n"
+    update_json(state_file, {"worklog_context_events": len(events)})
+    return {
+        "project": project_key,
+        "session_id": session_id,
+        "task_path": task_path,
+        "task_text": task_text,
+        "events_since": since,
+    }
+
+
+def write_task(paths: MemoryPaths, config: Config, project_key: str, session_id: str, slug: str, text: str, now: str,
+               day: Optional[date] = None) -> Path:
+    if config.worklog_root is None:
+        raise WorklogError("work log is not configured (set worklog_root)")
+    _validate_ids(project_key, session_id)
+    if _TASK_SLUG_PATTERN.fullmatch(slug) is None:
+        raise WorklogError(f"invalid task slug: {slug!r}")
+    try:
+        _, raw_body = parse_frontmatter(text)
+    except FrontmatterError as error:
+        raise WorklogError(f"task text has a broken frontmatter block: {error}") from error
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    body = redact_and_cap(redactor, raw_body.strip(), _TASK_BODY_MAX_BYTES)
+    if not body.startswith("# "):
+        raise WorklogError("task text must start with a '# ' title line")
+    if not paths.raw_file(project_key, session_id).exists():
+        raise WorklogError(_no_events_message(project_key, session_id))
+    target_day = day if day is not None else local_day(now, config.timezone)
+    folder = confine(config.worklog_root, day_dir(config.worklog_root, target_day))
+    day_link = target_day.strftime("%Y/%m/%d")
+    state_file = paths.session_state_file(session_id)
+    name, meta = _choose_task_file(config.worklog_root, folder, day_link, read_json(state_file, {}), project_key,
+                                   session_id, slug)
+    existing = meta.get("sessions")
+    sessions = [item for item in existing if isinstance(item, str)] if isinstance(existing, list) else []
+    if session_id not in sessions:
+        sessions.append(session_id)
+    created = meta.get("created")
+    new_meta: Dict[str, Any] = {
+        "project": project_key,
+        "sessions": sessions,
+        "created": created if isinstance(created, str) and created else now,
+        "updated": now,
+    }
+    ensure_dir(folder)
+    write_atomic(folder / name, render_frontmatter(new_meta, body + "\n"))
+    pending = read_json(state_file, {}).get("worklog_context_events")
+    total = len(read_events(paths, project_key, session_id))
+    seen = total if pending is None else _seen_count(pending, total)
+    update_json(state_file, {"worklog_task": f"{day_link}/{name}", "worklog_events_seen": seen,
+                             "worklog_context_events": None})
+    return day_dir(config.worklog_root, target_day) / name
+
+
+def _validate_ids(project_key: str, session_id: str) -> None:
+    if re.fullmatch(SESSION_ID_PATTERN, session_id) is None:
+        raise WorklogError(f"invalid session id: {session_id!r}")
+    if project_key != slugify_key(project_key):
+        raise WorklogError(f"invalid project key: {project_key!r}")
+
+
+def _require_events(paths: MemoryPaths, project_key: str, session_id: str) -> List[Event]:
+    if not paths.raw_file(project_key, session_id).exists():
+        raise WorklogError(_no_events_message(project_key, session_id))
+    events = read_events(paths, project_key, session_id)
+    if not events:
+        raise WorklogError(_no_events_message(project_key, session_id))
+    return events
+
+
+def _no_events_message(project_key: str, session_id: str) -> str:
+    return f"no captured events for session {session_id} in project {project_key}"
+
+
+def _seen_count(value: Any, total: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > total:
+        return 0
+    return value
+
+
+def _bounded(event: Event) -> Event:
+    if event.kind is not EventKind.TOOL_RESULT or event.text is None:
+        return event
+    return dataclasses.replace(event, text=event.text[:_CONTEXT_TOOL_TEXT_MAX_CHARS])
+
+
+def _choose_task_file(worklog_root: Path, folder: Path, day_link: str, state: Dict[str, Any], project_key: str,
+                      session_id: str, slug: str) -> Tuple[str, Dict[str, Any]]:
+    link = state.get("worklog_task")
+    if isinstance(link, str) and link.startswith(day_link + "/"):
+        name = link[len(day_link) + 1:]
+        text = _read_task_file(worklog_root, link)
+        if "/" not in name and text is not None:
+            return name, _meta_or_empty(text)
+    for name in _markdown_names(folder):
+        text = _read_task_file(worklog_root, f"{day_link}/{name}")
+        if text is None:
+            continue
+        meta = _meta_or_none(text)
+        if meta is None:
+            continue
+        sessions = meta.get("sessions")
+        if meta.get("project") == project_key and isinstance(sessions, list) and session_id in sessions:
+            return name, meta
+    for name in (f"{slug}.md", f"{slug}-{slugify_task(session_id[:8])}.md"):
+        if not os.path.lexists(str(folder / name)):
+            return name, {}
+    raise WorklogError(f"task files {slug}.md and its session variant already belong to other sessions")
+
+
+def _markdown_names(folder: Path) -> List[str]:
+    try:
+        names = os.listdir(str(folder))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    return sorted(name for name in names if name.endswith(".md") and name != _DAY_FILE_NAME)
+
+
+def _read_task_file(worklog_root: Path, link: str) -> Optional[str]:
+    parts = link.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    current = worklog_root
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            mode = os.lstat(str(current)).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        is_last = index == len(parts) - 1
+        if not (stat.S_ISREG(mode) if is_last else stat.S_ISDIR(mode)):
+            return None
+    try:
+        fd = os.open(str(current), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return None
+        return handle.read().decode("utf-8", errors="replace")
+
+
+def _meta_or_none(text: str) -> Optional[Dict[str, Any]]:
+    try:
+        meta, _ = parse_frontmatter(text)
+    except FrontmatterError:
+        return None
+    return meta
+
+
+def _meta_or_empty(text: str) -> Dict[str, Any]:
+    meta = _meta_or_none(text)
+    return meta if meta is not None else {}
 
 
 def _is_activity(event: Event) -> bool:
