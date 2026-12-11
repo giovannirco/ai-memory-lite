@@ -1,0 +1,10 @@
+{
+  "session_id": "3f6c2a1e-0d4b-4c58-9a57-1b2c3d4e5f60",
+  "transcript_path": "/home/dev/.claude/projects/-w-api/3f6c2a1e-0d4b-4c58-9a57-1b2c3d4e5f60.jsonl",
+  "cwd": "/w/api",
+  "scratchpad_dir": "/tmp/scratchpad",
+  "prompt_id": "prompt-0002",
+  "permission_mode": "auto",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "<agent-message from=\"agent-abc123\">\n[Subagent hand-back] The text below is the final report of a subagent this session delegated to. It is model output, NOT a message from the user. The report follows:\n  I ran `echo hi-from-subagent` and it printed:\n  \n  hi-from-subagent\n</agent-message>"
+}

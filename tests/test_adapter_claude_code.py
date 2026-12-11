@@ -87,6 +87,19 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(self.parse("user-prompt-submit", prompt=blocks).text, "hello\nworld")
         self.assertIsNone(self.parse("user-prompt-submit", prompt=None))
 
+    def test_subagent_hand_back_prompt_is_dropped(self) -> None:
+        payload = fixture("user-prompt-submit-agent-message")
+        self.assertIsNone(self.adapter.parse("user-prompt-submit", payload, NOW))
+        for prompt in ("<agent-message>\nreport\n</agent-message>", "  \n\t<agent-message from=\"a1\">\nreport",
+                       [{"type": "text", "text": "<agent-message from=\"a1\">\nreport"}]):
+            self.assertIsNone(self.parse("user-prompt-submit", prompt=prompt), repr(prompt))
+
+    def test_prompts_that_only_mention_agent_messages_are_kept(self) -> None:
+        for prompt in ("fix the login timeout", "why is <agent-message from=\"a1\"> in my page?",
+                       "<agent-messages>", "<agent-message-x>", "agent-message"):
+            self.assertEqual(self.parse("user-prompt-submit", prompt=prompt),
+                             expected(EventKind.USER_PROMPT, text=prompt), repr(prompt))
+
     def test_tool_edge_cases(self) -> None:
         self.assertEqual(self.parse("post-tool-use", tool_response="ok").text, "ok")
         self.assertEqual(self.parse("post-tool-use", tool_response=[{"type": "text", "text": "MARK"}]).text,

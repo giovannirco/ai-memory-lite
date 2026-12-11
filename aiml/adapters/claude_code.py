@@ -24,6 +24,7 @@ LABEL_MAX_CHARS = 200
 _CLI_NAMES = frozenset(cli for _, cli in HOOK_EVENTS)
 _INJECT_LABELS = {"session-start": "SessionStart", "user-prompt-submit": "UserPromptSubmit"}
 _SOURCE_KEYS = {"session-start": "source", "pre-compact": "trigger", "session-end": "reason"}
+_HAND_BACK_PREFIXES = ("<agent-message ", "<agent-message>")
 SAFE_PATH_PATTERN = r"[A-Za-z0-9_./+@-]+"
 _SAFE_ABSOLUTE_PATTERN = r"/[A-Za-z0-9_./+@-]*"
 COMMAND_PREFIX_PATTERN = rf"{_SAFE_ABSOLUTE_PATTERN} {_SAFE_ABSOLUTE_PATTERN}/aiml\.py"
@@ -389,7 +390,7 @@ class ClaudeCodeAdapter:
                          **fields)
         if event_name == "user-prompt-submit":
             text = _prompt_text(payload.get("prompt"))
-            if text is None:
+            if text is None or text.lstrip().startswith(_HAND_BACK_PREFIXES):
                 return None
             return Event(kind=EventKind.USER_PROMPT, text=text, **fields)
         if event_name == "stop":
