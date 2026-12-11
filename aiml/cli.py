@@ -28,6 +28,7 @@ _EMPTY_RESULT = "{}"
 _AGENT = "claude-code"
 _DEFAULT_SESSION = "manual"
 _NEEDS_TERMINAL = "install and uninstall need a terminal"
+_HANDOFF_NEEDS_TERMINAL = "handoff --file and other projects need a terminal"
 _CONFIRM_PROMPT = "Apply these changes? [y/N] "
 _LOCAL_SETTINGS_NAME = "settings.local.json"
 _HANDOFF_MAX_BYTES = 65536
@@ -270,9 +271,21 @@ def _refuse_existing(paths: MemoryPaths, key: str, handoff_id: str) -> None:
             raise _UserError(f"a handoff named {handoff_id} already exists; try again in a second")
 
 
+def _is_current_project(value: str) -> bool:
+    try:
+        return resolve_project(Path.cwd()).key == value
+    except (MarkerError, OSError):
+        return False
+
+
 def _run_handoff(config: Config, parsed: argparse.Namespace) -> int:
-    paths = MemoryPaths(config.memory_root)
     key = _project_key(parsed.project)
+    from_file = parsed.action == "create" and parsed.file is not None
+    other_project = parsed.project is not None and not _is_current_project(key)
+    if (from_file or other_project) and not sys.stdin.isatty():
+        sys.stderr.write("aiml: " + _HANDOFF_NEEDS_TERMINAL + "\n")
+        return 2
+    paths = MemoryPaths(config.memory_root)
     if parsed.action == "list":
         lines = []
         for handoff in list_open(paths, key):

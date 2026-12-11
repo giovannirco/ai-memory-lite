@@ -178,9 +178,12 @@ starts with `reload context`. Nothing is injected on any other event.
   stored text cannot close the block.
 - The injected text is capped at 9,500 characters (the brief at `brief_max_chars`, default 4,000, at most
   9,500). The adapter refuses to emit anything longer and the hook then prints `{}`.
-- The brief considers only the current project's handoffs. (The `handoff` commands take any project
-  through `--project`; see section 9.) A handoff is never delivered to the session that
-  wrote it, and it is marked delivered only if it actually appeared in the brief.
+- The brief considers only the current project's handoffs. A handoff is never delivered to the session
+  that wrote it, and it is marked delivered only if it actually appeared in the brief.
+- `handoff create --file`, and any `handoff` command whose `--project` is not the project of the current
+  folder, refuse to run unless standard input is a terminal; they exit 2 with
+  `aiml: handoff --file and other projects need a terminal` and read nothing. Text piped on standard
+  input into the current project's handoff needs no terminal.
 - The `handoff list` and `handoff claim` commands print stored text inside the same markers.
 
 ## 7. Properties and the tests that enforce them
@@ -207,6 +210,7 @@ starts with `reload context`. Nothing is injected on any other event.
 | A handoff is delivered once, never to its own session, and only when shown | `tests/test_handoff_store.py::StoreTests::test_many_processes_one_winner`, `tests/test_handoff_store.py::StoreTests::test_resumed_session_never_gets_its_own_handoff`, `tests/test_hooks_handle.py::HandleEventTests::test_handoff_left_out_of_a_small_brief_stays_open` |
 | The tool's own subagents are not captured | `tests/test_adapter_claude_code.py::ParseTests::test_own_jobs_are_dropped` |
 | Transcripts are never opened | `tests/test_adapter_claude_code.py::ParseTests::test_transcript_is_never_opened`, `tests/test_health.py::CoverageTests::test_uncaptured_transcript_is_counted_without_being_read` |
+| `handoff --file` and other projects need a terminal | `tests/test_cli_commands.py::HandoffCommandTests::test_file_needs_a_terminal_and_is_not_opened_without_one`, `tests/test_cli_commands.py::HandoffCommandTests::test_other_projects_need_a_terminal` |
 | Installer prints first, applies on confirmation at a terminal, keeps a backup, restores exactly | `tests/test_installer.py::InstallerTests::test_plan_writes_nothing`, `tests/test_installer.py::InstallerTests::test_install_twice_then_uninstall_restores_the_exact_bytes`, `tests/test_installer.py::InstallerTests::test_merge_keeps_every_other_entry`, `tests/test_cli_commands.py::InstallCommandTests::test_without_terminal_and_without_yes_nothing_is_applied`, `tests/test_cli_commands.py::InstallCommandTests::test_yes_without_terminal_is_refused`, `tests/test_cli_commands.py::InstallCommandTests::test_confirmation` |
 | Installer refuses unsafe paths and a second memory system | `tests/test_installer.py::InstallerTests::test_unsafe_paths_are_refused`, `tests/test_installer.py::InstallerTests::test_ai_memory_hooks_stop_the_install`, `tests/test_installer.py::InstallerTests::test_daily_work_hooks_stop_the_install` |
 | Installer refuses symbolic links, a damaged manifest and targets changed after planning; deletes only files it wrote | `tests/test_installer.py::InstallerTests::test_symlinked_settings_is_refused`, `tests/test_installer.py::InstallerTests::test_symlinked_destination_folder_is_refused`, `tests/test_installer.py::InstallerTests::test_damaged_manifest_stops_uninstall_and_install`, `tests/test_installer.py::InstallerTests::test_changes_made_after_planning_stop_the_apply`, `tests/test_installer.py::InstallerTests::test_tampered_manifest_does_not_delete_the_owners_skill`, `tests/test_installer.py::InstallerTests::test_installed_file_edited_by_the_owner_is_kept` |
@@ -312,18 +316,17 @@ as not being a security boundary, so the deny rules are a second layer and not t
 deny rules also match variant spellings (extra spaces, quotes) has not been verified; the terminal check
 is the gate.
 
-**The `handoff` commands run without a prompt and cross projects.** The allow rule covers
-`aiml handoff create --file PATH --project KEY`. With it the agent can, without a prompt, read any file
-the user can read (up to 64 KiB of UTF-8; there is no capture-root check on `--file`), and write its
-content as an open handoff into any project, which the tool then commits. The text is redacted, but
-nothing else is filtered. The next session start in that project injects it inside the untrusted-history
-markers; a file containing an instruction to run a network command was shown to reach another project's
-brief this way. Likewise `handoff list --project X` prints, and `handoff claim ID --project X` prints and
-consumes, another project's handoffs. Fencing (below) is the only mitigation today.
+**The `handoff` commands run without a prompt in the current project.** The allow rule covers
+`aiml handoff`. Without a terminal, the agent can still pipe text into an open handoff of the project of
+its current folder, and list, claim or cancel that project's handoffs; the text is redacted, but nothing
+else is filtered, and the next session start in that project injects it inside the untrusted-history
+markers. `--file` and another project's `--project` need a terminal, so the agent's Bash tool cannot use
+them; like `install`, they can be reached through a wrapper that provides a pseudo-terminal (below).
 
-**A pseudo-terminal defeats the terminal check.** An agent can run `install --yes` or `uninstall --yes`
-inside a wrapper that provides a terminal, such as `script`. That command line is not covered by the
-allow rule, so Claude Code asks for permission before it runs.
+**A pseudo-terminal defeats the terminal check.** An agent can run `install --yes`, `uninstall --yes`
+or a `handoff` command with `--file` or another project inside a wrapper that provides a terminal, such
+as `script`. That command line is not covered by the allow rule, so Claude Code asks for permission
+before it runs.
 
 **Fencing lowers the risk of prompt injection; it does not remove it.** Marking stored text as history
 lowers the chance that the agent follows instructions hidden in old prompts or tool output. It does not

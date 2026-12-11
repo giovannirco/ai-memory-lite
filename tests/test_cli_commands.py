@@ -25,6 +25,9 @@ class CommandCase(MemoryCase):
         self.tool = self.tmp / "ai-memory-lite"
         self.tool.mkdir()
         self.adapter = ClaudeCodeAdapter(home=self.home, policy_files=[])
+        previous = os.getcwd()
+        os.chdir(str(self.repo))
+        self.addCleanup(os.chdir, previous)
         for target, value in (("aiml.cli.get_adapter", lambda name: self.adapter),
                               ("aiml.cli._tool_dir", lambda: self.tool),
                               ("aiml.cli._python_path", lambda: Path("/usr/bin/python3"))):
@@ -193,12 +196,33 @@ class HandoffCommandTests(CommandCase):
     def test_create_from_file_and_default_project(self) -> None:
         source = self.tmp / "note.md"
         source.write_text("From a file.", encoding="utf-8")
-        previous = os.getcwd()
-        os.chdir(str(self.repo))
-        self.addCleanup(os.chdir, previous)
-        code, _, _ = self.run_cli(["handoff", "create", "--file", str(source)])
+        code, _, _ = self.run_cli(["handoff", "create", "--file", str(source)], tty=True)
         self.assertEqual(code, 0)
         self.assertEqual(list_open(self.paths, "api")[0].summary, "From a file.")
+
+    def test_file_needs_a_terminal_and_is_not_opened_without_one(self) -> None:
+        source = self.tmp / "note.md"
+        source.write_text("From a file.", encoding="utf-8")
+        for argv in (["handoff", "create", "--file", str(source)],
+                     ["handoff", "create", "--file", str(self.tmp / "missing.md")]):
+            code, out, err = self.run_cli(argv)
+            self.assertEqual((code, out, err), (2, "", "aiml: handoff --file and other projects need a terminal\n"))
+        self.assertEqual(list_open(self.paths, "api"), [])
+
+    def test_other_projects_need_a_terminal(self) -> None:
+        handoff_id = self.create()
+        refused = [["handoff", "create", "--project", "web"], ["handoff", "list", "--project", "web"],
+                   ["handoff", "claim", handoff_id, "--project", "web"],
+                   ["handoff", "cancel", handoff_id, "--project", "web"]]
+        for argv in refused:
+            code, out, err = self.run_cli(argv, "Into another project.")
+            self.assertEqual((code, out, err), (2, "", "aiml: handoff --file and other projects need a terminal\n"),
+                             argv)
+        self.assertEqual(list_open(self.paths, "web"), [])
+        self.assertEqual(self.run_cli(["handoff", "create", "--project", "web"], "Into another project.",
+                                      tty=True)[0], 0)
+        self.assertEqual(len(list_open(self.paths, "web")), 1)
+        self.assertEqual(self.run_cli(["handoff", "list"])[0], 0)
 
     def test_list_claim_cancel(self) -> None:
         handoff_id = self.create()
