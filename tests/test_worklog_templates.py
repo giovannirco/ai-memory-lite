@@ -61,6 +61,14 @@ class TemplateTests(unittest.TestCase):
         self.assertNotIn("{{", skill)
         self.assertIn("agent: memory-worklog", skill)
 
+    def test_agent_template_guards_the_heredoc_and_the_retry(self) -> None:
+        text = " ".join(AGENT.read_text(encoding="utf-8").split())
+        self.assertIn("No line of the task file may be exactly `AIML_TASK`", text)
+        self.assertIn("run the same command once more with the corrected task file or slug", text)
+        self.assertIn("never another way of running it", text)
+        self.assertIn("If a value holds anything other than letters, digits, `.`, `_` or `-`", text)
+        self.assertNotIn("fix what its error line names", text)
+
     def test_template_commands_are_only_the_tool(self) -> None:
         for path, heredocs in ((AGENT, 1), (SKILL, 0)):
             text = path.read_text(encoding="utf-8")
