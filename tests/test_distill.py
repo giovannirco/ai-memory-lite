@@ -501,7 +501,7 @@ class InstructionTest(unittest.TestCase):
         self.assertEqual(
             distill.stop_check(state, 2),
             "ai-memory-lite: 2 finished sessions are waiting to be distilled. Run the memory-distill skill now "
-            "in the background, then continue or finish as you were.",
+            "with the Skill tool in the background, then continue or finish as you were.",
         )
         self.assertEqual(state, {})
 
@@ -515,7 +515,7 @@ class InstructionTest(unittest.TestCase):
         self.assertEqual(
             distill.brief_instruction(3),
             "ai-memory-lite: 3 finished sessions are waiting to be distilled. Run the memory-distill skill now "
-            "in the background, then carry on with the user's request.",
+            "with the Skill tool in the background, then carry on with the user's request.",
         )
 
 

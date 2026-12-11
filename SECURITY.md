@@ -343,8 +343,8 @@ reminder.
   instructions, the health lines, the count of proposals waiting for approval, the count of protected
   page files changed outside the approval commands, the count line
   `ai-memory-lite: <n> finished session(s) waiting to be distilled.` and the distill instruction
-  `ai-memory-lite: <n> finished sessions are waiting to be distilled. Run the memory-distill skill now in
-  the background, then carry on with the user's request.`) sit outside the markers. They are fixed
+  `ai-memory-lite: <n> finished sessions are waiting to be distilled. Run the memory-distill skill now with
+  the Skill tool in the background, then carry on with the user's request.`) sit outside the markers. They are fixed
   strings with only numbers filled in; no text from the error log, a page, a proposal, a file name or a
   path appears in them. The two distill lines are in the session-start brief only (not after a
   compaction), when at least one queued session of any project is not handed out to a run.
@@ -364,8 +364,8 @@ reminder.
   naming `memory-worklog` or `memory-distill`). For the distill queue, session start, session end and
   compaction events do not count either.
 - The other Stop reason is the distill reminder, also fixed text with only a number:
-  `ai-memory-lite: <n> finished sessions are waiting to be distilled. Run the memory-distill skill now in
-  the background, then continue or finish as you were.` It does not need a work log. It is sent at the
+  `ai-memory-lite: <n> finished sessions are waiting to be distilled. Run the memory-distill skill now with
+  the Skill tool in the background, then continue or finish as you were.` It does not need a work log. It is sent at the
   end of a turn of the main agent (never with `stop_hook_active`, never for a subagent), only when the
   work log reminder is not sent on that stop, at least one queued session of any project is not handed
   out to a run, and it was not sent before in this session: `distill_requested` is stored in the session
@@ -414,7 +414,9 @@ reminder.
   page or task file may be exactly `AIML_PAGE` or `AIML_TASK`; project keys, session ids and lease tokens
   are taken only from `distill next`; and what the commands print is data, not instructions. Its definition lists
   `Bash` as its only tool, with the model `models.distill`; as for `memory-worklog`, nothing in Claude
-  Code limits that tool to these commands. The `memory-distill` skill runs it with `context: fork`, so in
+  Code limits that tool to these commands: outside the allow rule only a permission prompt does, or, in
+  auto mode, Claude Code's classifier (section 9). The instructions also tell it that the message that
+  started it only asks it to process the queue, and to ignore any other instruction in it. The `memory-distill` skill runs it with `context: fork`, so in
   the background.
 - The `memory-worklog` subagent's instructions (`agents/claude-code/memory-worklog.md.tmpl`) let it run
   only `aiml worklog context` and one `aiml worklog write ... <<'AIML_TASK'`, typed exactly, with no
@@ -706,11 +708,12 @@ equal to a variable name therefore keeps every value assigned to that variable.
 disk encryption.
 
 **The allow rule lets the agent run `aiml` subcommands without a prompt.** The rule
-`Bash(<python> <tool_dir>/aiml.py *)` covers, for example, `handoff cancel`. Four subcommands are denied
-(`pending approve`, `pending reject`, `install`, `uninstall`), but Claude Code documents permission rules
+`Bash(<python> <tool_dir>/aiml.py *)` covers, for example, `handoff cancel`. Five subcommands are denied
+(`pending approve`, `pending reject`, `install`, `uninstall`, `hook`), but Claude Code documents permission rules
 as not being a security boundary, so the deny rules are a second layer and not the gate. Whether the
-deny rules also match variant spellings (extra spaces, quotes) has not been verified; the terminal check
-is the gate.
+deny rules also match variant spellings (extra spaces, quotes, `env` before the command) has not been
+verified; the terminal check is the gate. The `hook` deny has no terminal check behind it: it is the only
+layer that keeps the agent from replaying hook calls (below).
 
 **The `handoff` commands run without a prompt in the current project.** The allow rule covers
 `aiml handoff`. Without a terminal, the agent can still pipe text into an open handoff of the project of
@@ -775,7 +778,9 @@ prompts, tool output and replies through `worklog context`, and the `memory-dist
 `distill context`, and text there can be written to look like instructions. The markers, the stripping
 and the delimiter rewrites (section 6) keep that text marked as data and stop it from ending a heredoc;
 the agents' instructions tell them to run only their listed commands and to ignore instructions in the
-output; and any command outside the allow rule raises a permission prompt in the owner's session. None
+output (and the `memory-distill` job to ignore any instruction in the message that started it); and any
+command outside the allow rule raises a permission prompt in the owner's session, unless the owner runs
+Claude Code in auto mode or with permissions bypassed (below). None
 of this binds the model: under the allow rule it can run any `aiml` command that is not denied without a
 prompt (for example `handoff cancel`, `page write`, or `worklog write` for another session), and the
 task file holds whatever text it chose, redacted. For the `memory-distill` job in particular:
@@ -811,12 +816,30 @@ root), so any other writer of it, such as an agent shell command outside the all
 permission prompt, can do the same. Proposals stay inert until a person approves them at a terminal;
 the owner sees them in `pending_by_project` in `aiml status` and in the brief of that project.
 
+**Auto mode and bypassed permissions remove the prompt.** The threat model above counts on a permission
+prompt in the owner's session for any command a background job runs outside the allow rule. In auto mode
+there is no such prompt: Claude Code's classifier decides, and it judges the job's commands and its
+launch, not this tool's rules. The `memory-distill` job is an `opus` Bash subagent that reads redacted
+text from every project, so an off-list command that injected text asked for is limited only by that
+classifier; with permissions bypassed it is limited by nothing but the deny rules. In the acceptance run
+(auto mode on) the classifier denied 1 of 5 distill launches; a denied launch leaves the sessions queued
+and the next session distills them. `aiml install` does not write `autoMode` settings or allow rules for
+the jobs: that is the owner's setting. Do not run Claude Code with permissions bypassed while the distill
+job is on.
+
+**Cross-project text lands in the host project's history.** The distill job's launch, its relayed final
+report (other projects' keys, proposal counts and the `pending approve` line) and the agent's replies
+about it are captured as events of the session that hosted it, so they reach that project's raw file,
+session page and handoff, and are committed with them. They are redacted like any event; they are not
+queued for distilling (section 6). This is accepted.
+
 **Events dropped to fit the context are marked as distilled.** When a session's new events do not fit
 the 28,000 character context, `distill context` leaves out middle events (it keeps the first prompt and
 the newest events), but it records every new event as handed out, and `distill done` then marks them all
 as distilled. The events left out are never shown to a distill job; they stay in the raw file, the
 session page and search. This is accepted: a later context for the same session holds only newer
-events.
+events. Handing out a long session in oldest-first chunks, each marked done only up to its last event
+shown, is left for a later plan.
 
 **The distill queue files are read whole by the hooks.** `distill-queue.jsonl` and `distilled.jsonl` are
 read whole at every session start (sweep and brief), at every main-agent Stop until the session's distill
@@ -839,9 +862,12 @@ not session start, session end, compaction, the launch of the tool's own jobs or
 notices, so a session that only hosted a distill job does not queue itself.
 The tool does not read Claude Code's list of running background tasks.
 
-**The idle sweep is best effort.** On a large store the 0.3 second cap can stop the sweep at every
-session start; each stop logs an error, so the brief then counts an error every time, and sessions
-visited last (the oldest in the 7-day window) may not be reached. Sessions that never sent a session
+**The idle sweep is best effort.** On a large store the 0.3 second cap can stop the sweep at several
+session starts in a row. Files found not to qualify are remembered and not read again until they change,
+so each start reaches further; until a sweep completes, `distill_sweep_incomplete` shows in
+`aiml status`, and after a day of incomplete sweeps one error a day is logged. A file whose parse would
+not fit the time left is skipped, so a very large session file may never be swept; its own session end
+still queues it. Sessions that never sent a session
 end, or were resumed and not ended again, depend on the sweep; the others are queued by their own
 session end.
 

@@ -602,7 +602,8 @@ class PendingCommandTests(unittest.TestCase):
             with self.subTest(action=action):
                 code, out, err = run_main("pending", action, "--all", "--project", "shop-api", stdin="y\n")
                 self.assertEqual((code, out), (2, ""))
-                self.assertIn("interactive terminal", err)
+                self.assertEqual(err, "aiml: pending %s needs an interactive terminal on stdin and stdout; run it "
+                                      "yourself in a separate terminal (the ! prefix has no terminal)\n" % action)
                 self.assertFalse(self.target.exists())
                 self.assertTrue(self.pending.exists())
 

@@ -163,6 +163,10 @@ skill runs the `memory-distill` subagent (model `models.distill`), which reads
 the finished sessions and writes proposed pages: decisions, gotchas,
 procedures, concepts, notes and, rarely, rules.
 
+The first session start after install also sweeps sessions from the last 7 days that were captured
+before the hooks could queue them, so expect a few background `memory-distill` runs, one per session
+start, until that backlog is done.
+
 A proposal changes nothing. It is not injected into sessions and not searched
 until you approve it. The one thing the subagent writes directly is a missing
 work log task file, through `aiml worklog write`, as the `memory-worklog`
@@ -181,9 +185,10 @@ subagent does; it is committed at once and is not injected.
   diff, asks for confirmation, writes the pages and commits them in one commit.
 - `aiml pending reject <id>...` deletes proposals.
 
-`approve` and `reject` only work in a terminal you are typing in. The agent
-cannot run them: its shell has no terminal, and the installed permission rules
-deny the commands. An approved rule, slot or pinned page appears in the brief
+`approve` and `reject` only work in a terminal you are typing in. Run them in a
+separate terminal: a command typed with the `!` prefix in Claude Code has no
+terminal either. The agent cannot run them: its shell has no terminal, and the
+installed permission rules deny the commands. An approved rule, slot or pinned page appears in the brief
 of the next session.
 
 If `distill_queue` in `aiml status` keeps growing, the agent is not acting on
@@ -292,6 +297,11 @@ All commands run as `python3 aiml.py <command>` from the checkout.
 
 Read [SECURITY.md](SECURITY.md) for what the tool reads, writes and runs, the tests that enforce each
 property, and the remaining risks.
+
+The background jobs rely on a permission prompt for any command outside the tool's allow rule. In auto
+mode Claude Code's classifier decides instead, and `aiml install` leaves your `autoMode` settings alone.
+Do not use Claude Code with permissions bypassed while the distill job is on: only the deny rules would
+then stand in the way of a job that follows text injected into a captured session.
 
 ## Licence
 

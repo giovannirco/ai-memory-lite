@@ -29,9 +29,9 @@ COMPACT_MIN_LINES = 1000
 SWEEP_PARSE_BYTES_PER_SECOND = 20 * 1024 * 1024
 SWEEP_WINDOW_DAYS = 7
 STOP_INSTRUCTION = ("ai-memory-lite: {n} finished sessions are waiting to be distilled. Run the memory-distill "
-                    "skill now in the background, then continue or finish as you were.")
+                    "skill now with the Skill tool in the background, then continue or finish as you were.")
 BRIEF_INSTRUCTION = ("ai-memory-lite: {n} finished sessions are waiting to be distilled. Run the memory-distill "
-                     "skill now in the background, then carry on with the user's request.")
+                     "skill now with the Skill tool in the background, then carry on with the user's request.")
 CONTEXT_MAX_CHARS = 28000
 CONTEXT_PROMPT_CHARS = 2000
 CONTEXT_REPLY_CHARS = 1000

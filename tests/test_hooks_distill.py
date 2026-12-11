@@ -18,9 +18,9 @@ from tests.support import isolate_environment, make_config, make_git_repo, make_
 from tests.test_distill import BASE, stamp
 
 BRIEF_ONE = ("ai-memory-lite: 1 finished sessions are waiting to be distilled. Run the memory-distill skill now "
-             "in the background, then carry on with the user's request.")
+             "with the Skill tool in the background, then carry on with the user's request.")
 STOP_ONE = ("ai-memory-lite: 1 finished sessions are waiting to be distilled. Run the memory-distill skill now "
-            "in the background, then continue or finish as you were.")
+            "with the Skill tool in the background, then continue or finish as you were.")
 
 
 def outside_markers(text: str) -> str:

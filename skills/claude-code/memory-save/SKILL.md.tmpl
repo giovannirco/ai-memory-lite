@@ -59,7 +59,7 @@ The slug uses lowercase letters, digits, `.`, `_` and `-`. Frontmatter is a flat
 
 Pages under `_rules/` and `_slots/`, and any page with `pinned: true`, are shown to every future session. You cannot write or delete them directly. `page write` or `page delete` on one stores a proposal instead, prints `proposed <path> as <id>` and exits with status 2. That status means "queued for approval", not "failed": do not retry, and do not look for another way to write the file.
 
-Tell the user the proposal is waiting and that they review it in their own terminal with `{{AIML}} pending list` and `{{AIML}} pending approve <id>`.
+Tell the user the proposal is waiting and that they review it in a separate terminal of their own (the `!` prefix has no terminal) with `{{AIML}} pending list` and `{{AIML}} pending approve <id>`.
 
 Never run `pending approve` or `pending reject` yourself: they need an interactive terminal and are denied to you. Never create or edit files in the memory folder with file tools: such files are left out of the session brief, and a rule, slot or pinned page changed that way is reported as a health problem.
 
