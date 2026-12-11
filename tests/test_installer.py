@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -206,22 +207,28 @@ class InstallerTests(MemoryCase):
         self.install()
         good = json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
         skill = str(self.claude / "skills" / "memory-demo" / "SKILL.md")
+        digest = "0" * 64
         variants: List[Any] = ['{"command_prefix": "x"', "[]", "null"]
-        for key, value in (("command_prefix", 1), ("command_prefix", "/bin/sh"), ("command_prefix", ""),
+        bad_paths = (str(victim), str(self.claude / ".." / ".claude" / "settings.json"),
+                     str(self.claude / "skills" / ".." / "agents" / "x.md"), str(self.claude / "settings.json"),
+                     "relative/x", "", str(self.claude / "somedir"), str(self.claude / "skills" / "memory-demo"),
+                     str(self.claude / "agents" / "a b.md"), 1)
+        bad_files: List[Any] = [skill, [skill], [{"path": skill}], [{"path": skill, "sha256": "zz"}],
+                                [{"path": skill, "sha256": digest[:-1]}], [{"path": skill, "sha256": "A" * 64}],
+                                [{"path": skill, "sha256": digest, "extra": 1}]]
+        bad_files.extend([{"path": path, "sha256": digest}] for path in bad_paths)
+        for key, value in [("command_prefix", 1), ("command_prefix", "/bin/sh"), ("command_prefix", ""),
                            ("command_prefix", "/usr/bin/python3 /opt/x;id/aiml.py"),
                            ("command_prefix", "python3 /opt/tool/aiml.py"),
-                           ("settings_existed", "yes"), ("settings_existed", None), ("files", skill),
-                           ("files", [str(victim)]), ("files", [str(self.claude / ".." / ".claude" / "settings.json")]),
-                           ("files", [str(self.claude / "skills" / ".." / "agents" / "x.md")]),
-                           ("files", [str(self.claude / "settings.json")]), ("files", ["relative/x"]), ("files", [""]),
-                           ("files", [str(self.claude / "somedir")]),
-                           ("files", [str(self.claude / "skills" / "memory-demo")]),
-                           ("files", [str(self.claude / "agents" / "a b.md")]), ("files", [1])):
+                           ("previous_prefixes", "/usr/bin/python3 /opt/t/aiml.py"), ("previous_prefixes", ["/bin/sh"]),
+                           ("previous_prefixes", [None]), ("settings_existed", "yes"), ("settings_existed", None)] + [
+                               ("files", value) for value in bad_files]:
             manifest = dict(good)
             manifest[key] = value
             variants.append(manifest)
         variants.append(dict(good, extra=1))
-        variants.append({key: good[key] for key in ("command_prefix", "files")})
+        for missing in ("command_prefix", "previous_prefixes", "settings_existed", "files"):
+            variants.append({key: value for key, value in good.items() if key != missing})
         settings_before = self.settings.read_bytes()
         for manifest in variants:
             self.write_manifest(manifest)
@@ -242,7 +249,8 @@ class InstallerTests(MemoryCase):
         (self.claude / "skills").mkdir()
         (self.claude / "skills" / "memory-demo").symlink_to(outside)
         manifest = json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
-        manifest["files"] = [str(self.claude / "skills" / "memory-demo" / "SKILL.md")]
+        manifest["files"] = [{"path": str(self.claude / "skills" / "memory-demo" / "SKILL.md"),
+                              "sha256": hashlib.sha256(b"precious").hexdigest()}]
         self.write_manifest(manifest)
         with self.assertRaises(InstallError):
             self.adapter.plan_uninstall()
@@ -364,6 +372,77 @@ class InstallerTests(MemoryCase):
             with self.assertRaises(InstallError):
                 self.adapter.plan_install(self.tool, PYTHON, self.config)
             self.assertEqual(self.settings.read_text(encoding="utf-8"), text)
+
+    def interrupt_reinstall(self, other: Path) -> None:
+        plan = self.adapter.plan_install(other, PYTHON, self.config)
+        cut = [change.path for change in plan].index(self.adapter.manifest_path)
+        apply_changes(plan[:cut + 1])
+
+    def test_interrupted_reinstall_then_uninstall_strands_nothing(self) -> None:
+        self.write_settings(ORIGINAL)
+        self.install()
+        other = self.tmp / "other-tool"
+        other.mkdir()
+        self.interrupt_reinstall(other)
+        self.uninstall()
+        self.assertEqual(self.settings.read_bytes(), ORIGINAL.encode("utf-8"))
+        self.assertFalse((self.claude / "ai-memory-lite").exists())
+
+    def test_interrupted_reinstall_then_reinstall_strands_nothing(self) -> None:
+        self.write_settings(ORIGINAL)
+        self.install()
+        other = self.tmp / "other-tool"
+        other.mkdir()
+        self.interrupt_reinstall(other)
+        apply_changes(self.adapter.plan_install(other, PYTHON, self.config))
+        self.assertNotIn(self.prefix, self.settings.read_text(encoding="utf-8"))
+        apply_changes(self.adapter.plan_install(other, PYTHON, self.config))
+        manifest = json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["previous_prefixes"], [])
+        self.uninstall()
+        self.assertEqual(self.settings.read_bytes(), ORIGINAL.encode("utf-8"))
+
+    def test_manifest_records_a_hash_for_each_file(self) -> None:
+        self.write_template("skills/claude-code/memory-demo/SKILL.md.tmpl", "hello")
+        self.install()
+        manifest = json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["files"], [{"path": str(self.claude / "skills" / "memory-demo" / "SKILL.md"),
+                                              "sha256": hashlib.sha256(b"hello").hexdigest()}])
+
+    def test_tampered_manifest_does_not_delete_the_owners_skill(self) -> None:
+        self.install()
+        mine = self.claude / "skills" / "mine" / "SKILL.md"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("user", encoding="utf-8")
+        manifest = json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
+        manifest["files"].append({"path": str(mine), "sha256": hashlib.sha256(b"other").hexdigest()})
+        self.write_manifest(manifest)
+        plan = self.adapter.plan_uninstall()
+        self.assertTrue(any(str(mine) in change.description and "changed" in change.description for change in plan))
+        apply_changes(plan)
+        self.assertEqual(mine.read_text(encoding="utf-8"), "user")
+        self.assertFalse(self.adapter.manifest_path.exists())
+
+    def test_installed_file_edited_by_the_owner_is_kept(self) -> None:
+        self.write_template("skills/claude-code/memory-demo/SKILL.md.tmpl")
+        self.write_template("skills/claude-code/memory-gone/SKILL.md.tmpl")
+        self.install()
+        demo = self.claude / "skills" / "memory-demo" / "SKILL.md"
+        gone = self.claude / "skills" / "memory-gone" / "SKILL.md"
+        demo.write_text("edited", encoding="utf-8")
+        gone.write_text("edited", encoding="utf-8")
+        os.chmod(gone, 0o644)
+        with self.assertRaises(InstallError):
+            self.adapter.plan_install(self.tool, PYTHON, self.config)
+        demo.write_text("x", encoding="utf-8")
+        (self.tool / "skills" / "claude-code" / "memory-gone" / "SKILL.md.tmpl").unlink()
+        self.install()
+        self.assertEqual((gone.read_text(encoding="utf-8"), stat.S_IMODE(gone.stat().st_mode)), ("edited", 0o644))
+        manifest = json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual([item["path"] for item in manifest["files"]], [str(demo)])
+        demo.write_text("edited", encoding="utf-8")
+        self.uninstall()
+        self.assertEqual(demo.read_text(encoding="utf-8"), "edited")
 
 
 class ManagedPolicyTests(MemoryCase):

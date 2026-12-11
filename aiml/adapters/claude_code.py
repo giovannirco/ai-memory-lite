@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shlex
@@ -27,7 +28,9 @@ SAFE_PATH_PATTERN = r"[A-Za-z0-9_./+@-]+"
 _SAFE_ABSOLUTE_PATTERN = r"/[A-Za-z0-9_./+@-]*"
 COMMAND_PREFIX_PATTERN = rf"{_SAFE_ABSOLUTE_PATTERN} {_SAFE_ABSOLUTE_PATTERN}/aiml\.py"
 INSTALLED_NAME_PATTERN = r"[A-Za-z0-9_.-]+"
-MANIFEST_KEYS = frozenset({"command_prefix", "settings_existed", "files"})
+MANIFEST_KEYS = frozenset({"command_prefix", "previous_prefixes", "settings_existed", "files"})
+MANIFEST_FILE_KEYS = frozenset({"path", "sha256"})
+SHA256_PATTERN = r"[0-9a-f]{64}"
 DEFAULT_POLICY_FILES = (
     Path("/Library/Application Support/ClaudeCode/managed-settings.json"),
     Path("/etc/claude-code/managed-settings.json"),
@@ -95,6 +98,14 @@ def _read_json_text(path: Path) -> Optional[str]:
     except UnicodeEncodeError as error:
         raise InstallError(f"{path} is not a JSON object; nothing was changed") from error
     return text
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).hexdigest()
+
+
+def _is_command_prefix(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(COMMAND_PREFIX_PATTERN, value) is not None
 
 
 def _is_installed_name(name: str) -> bool:
@@ -191,6 +202,21 @@ def _remove_own_permissions(data: Dict[str, Any], prefix: str) -> None:
             del permissions[key]
     if removed_any and not permissions:
         del data["permissions"]
+
+
+def _prefix_in_settings(data: Dict[str, Any], prefix: str) -> bool:
+    hooks = data.get("hooks")
+    if isinstance(hooks, dict) and any(_is_owned(entry, [prefix]) for entry in _hook_entries(hooks)):
+        return True
+    permissions = data.get("permissions")
+    if not isinstance(permissions, dict):
+        return False
+    allow, deny = _permission_rules(prefix)
+    for key, rules in (("allow", allow), ("deny", deny)):
+        current = permissions.get(key)
+        if isinstance(current, list) and any(rule in current for rule in rules):
+            return True
+    return False
 
 
 def _without_empty_containers(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -445,13 +471,25 @@ class ClaudeCodeAdapter:
             raise InstallError(damaged) from error
         if not isinstance(manifest, dict) or set(manifest) != MANIFEST_KEYS:
             raise InstallError(damaged)
-        prefix = manifest["command_prefix"]
+        previous = manifest["previous_prefixes"]
         files = manifest["files"]
-        if (not isinstance(prefix, str) or re.fullmatch(COMMAND_PREFIX_PATTERN, prefix) is None
+        if (not _is_command_prefix(manifest["command_prefix"])
+                or not isinstance(previous, list) or not all(_is_command_prefix(item) for item in previous)
                 or not isinstance(manifest["settings_existed"], bool)
-                or not isinstance(files, list) or not all(self._is_manifest_file(item) for item in files)):
+                or not isinstance(files, list) or not all(self._is_manifest_entry(item) for item in files)):
             raise InstallError(damaged)
         return manifest
+
+    def _is_manifest_entry(self, item: Any) -> bool:
+        return (isinstance(item, dict) and set(item) == MANIFEST_FILE_KEYS and isinstance(item["sha256"], str)
+                and re.fullmatch(SHA256_PATTERN, item["sha256"]) is not None and self._is_manifest_file(item["path"]))
+
+    def _file_removal(self, entry: Dict[str, str], reason: str) -> InstallChange:
+        path = Path(entry["path"])
+        current = read_current_text(path)
+        if current is not None and _sha256(current) != entry["sha256"]:
+            return InstallChange(path, f"keep {path}: it changed since it was installed", current, current)
+        return InstallChange(path, f"delete {path}{reason}", None, current)
 
     def _templates(self, tool_dir: Path) -> List[Tuple[Path, Path, str]]:
         found: List[Tuple[Path, Path, str]] = []
@@ -467,13 +505,15 @@ class ClaudeCodeAdapter:
         return found
 
     def _template_changes(self, tool_dir: Path, prefix: str, config: Config,
-                          installed: Sequence[str]) -> List[InstallChange]:
+                          installed: Dict[str, str]) -> List[InstallChange]:
         changes: List[InstallChange] = []
         for template, destination, kind in self._templates(tool_dir):
             self._check_destination(destination)
             old_text = read_current_text(destination)
             if old_text is not None and str(destination) not in installed:
                 raise InstallError(f"refusing to overwrite {destination}")
+            if old_text is not None and _sha256(old_text) != installed[str(destination)]:
+                raise InstallError(f"refusing to overwrite {destination}: it changed since it was installed")
             text = (template.read_text(encoding="utf-8").replace("{{AIML}}", prefix)
                     .replace("{{MODEL_WORKLOG}}", config.models.worklog)
                     .replace("{{MODEL_DISTILL}}", config.models.distill))
@@ -489,11 +529,12 @@ class ClaudeCodeAdapter:
             self._check_destination(path)
         settings_text = _read_json_text(self.settings_path)
         data = {} if settings_text is None else _parse_object(self.settings_path, settings_text)
-        old_prefix = None if manifest is None else manifest["command_prefix"]
-        _remove_own_hooks(data, [prefix] if old_prefix in (None, prefix) else [old_prefix, prefix],
-                          self.settings_path)
-        if old_prefix is not None and old_prefix != prefix:
-            _remove_own_permissions(data, old_prefix)
+        earlier = [] if manifest is None else [*manifest["previous_prefixes"], manifest["command_prefix"]]
+        stale_prefixes = [item for item in dict.fromkeys(earlier) if item != prefix]
+        previous_prefixes = [item for item in stale_prefixes if _prefix_in_settings(data, item)]
+        _remove_own_hooks(data, [prefix, *stale_prefixes], self.settings_path)
+        for item in stale_prefixes:
+            _remove_own_permissions(data, item)
         hooks = _object_member(data, "hooks", self.settings_path)
         foreign = [entry["command"] for entry in _hook_entries(hooks)
                    if isinstance(entry.get("command"), str) and _is_foreign(entry["command"])]
@@ -510,7 +551,7 @@ class ClaudeCodeAdapter:
         for key, rules in (("allow", allow), ("deny", deny)):
             current = _list_member(permissions, key, self.settings_path)
             current.extend(rule for rule in rules if rule not in current)
-        installed: List[str] = [] if manifest is None else manifest["files"]
+        installed = {} if manifest is None else {entry["path"]: entry["sha256"] for entry in manifest["files"]}
         templates = self._template_changes(tool_dir, prefix, config, installed)
         produced = {str(change.path) for change in templates}
         changes: List[InstallChange] = []
@@ -518,11 +559,13 @@ class ClaudeCodeAdapter:
             changes.append(InstallChange(self.backup_path, f"back up {self.settings_path}", settings_text,
                                          read_current_text(self.backup_path)))
         for item in sorted(set(installed) - produced):
-            changes.append(InstallChange(Path(item), f"delete {item}, which this version no longer installs", None,
-                                         read_current_text(Path(item))))
+            changes.append(self._file_removal({"path": item, "sha256": installed[item]},
+                                              ", which this version no longer installs"))
         settings_existed = settings_text is not None if manifest is None else manifest["settings_existed"]
-        new_manifest = {"command_prefix": prefix, "settings_existed": settings_existed,
-                        "files": [str(change.path) for change in templates]}
+        new_manifest = {"command_prefix": prefix, "previous_prefixes": previous_prefixes,
+                        "settings_existed": settings_existed,
+                        "files": [{"path": str(change.path), "sha256": _sha256(change.new_text or "")}
+                                  for change in templates]}
         changes.append(InstallChange(self.manifest_path, f"write install manifest {self.manifest_path}",
                                      _json_text(new_manifest), read_current_text(self.manifest_path)))
         changes.extend(templates)
@@ -540,8 +583,8 @@ class ClaudeCodeAdapter:
         settings_text = _read_json_text(self.settings_path)
         if settings_text is not None:
             changes.append(self._restore_settings(manifest, settings_text))
-        for item in manifest["files"]:
-            changes.append(InstallChange(Path(item), f"delete {item}", None, read_current_text(Path(item))))
+        for entry in manifest["files"]:
+            changes.append(self._file_removal(entry, ""))
         backup_text = read_current_text(self.backup_path)
         if backup_text is not None:
             changes.append(InstallChange(self.backup_path, f"delete {self.backup_path}", None, backup_text))
@@ -551,9 +594,10 @@ class ClaudeCodeAdapter:
 
     def _restore_settings(self, manifest: Dict[str, Any], settings_text: str) -> InstallChange:
         data = _parse_object(self.settings_path, settings_text)
-        prefix = manifest["command_prefix"]
-        _remove_own_hooks(data, [prefix], self.settings_path)
-        _remove_own_permissions(data, prefix)
+        prefixes = [manifest["command_prefix"], *manifest["previous_prefixes"]]
+        _remove_own_hooks(data, prefixes, self.settings_path)
+        for prefix in prefixes:
+            _remove_own_permissions(data, prefix)
         backup_text = _read_json_text(self.backup_path)
         if backup_text is not None and _without_empty_containers(data) == _without_empty_containers(
                 _parse_object(self.backup_path, backup_text)):

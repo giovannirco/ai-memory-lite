@@ -57,11 +57,13 @@ def read_current_text(path: Path) -> Optional[str]:
 
 
 def apply_changes(changes: Sequence[InstallChange]) -> None:
-    """Check that no target changed since planning, then write or delete each in order."""
+    """Check that no target changed since planning, then write or delete each in order; equal text is left as is."""
     for change in changes:
         if read_current_text(change.path) != change.old_text:
             raise InstallError(f"{change.path} changed after the plan was made; nothing was changed")
     for change in changes:
+        if change.new_text is not None and change.new_text == change.old_text:
+            continue
         if change.new_text is not None:
             ensure_dir(change.path.parent)
             write_atomic(change.path, change.new_text)
