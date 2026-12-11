@@ -439,6 +439,18 @@ class PendingTests(unittest.TestCase):
             "## [2026-12-10T17:00:00Z] create | Always UTC\n",
         )
 
+    def test_pending_entries_include_well_formed_files_list_pending_skips(self) -> None:
+        self._propose("notes/a.md", "A", "a\n")
+        self.fx.put("_pending/_rules--f.md", "---\npending_target: _rules/f.md\npending_action: write\n"
+                    "pending_reason: r\x1b[2K\npending_created: 2026-12-10T14:03:22Z\n---\n\nx\x1b[8m\n")
+        self.fx.put("_pending/garbage.md", MALFORMED)
+        self.assertEqual([proposal.id for proposal in pages.list_pending(self.fx.paths, self.fx.key)], ["notes--a"])
+        self.assertEqual(pages.pending_entries(self.fx.paths, self.fx.key), [
+            pages.PendingEntry("_rules--f", "_rules/f.md", "write", "r\x1b[2K"),
+            pages.PendingEntry("notes--a", "notes/a.md", "write", "from session"),
+        ])
+        self.assertEqual(pages.pending_entries(self.fx.paths, "no-such-project"), [])
+
     def test_approved_text_is_what_approve_writes(self) -> None:
         self._propose("_rules/crlf.md", "Crlf", "zeta\r\nomega\n")
         self.fx.put("decisions/core.md", "---\ntitle: Core\npinned: true\n---\n\nKeep.\n")

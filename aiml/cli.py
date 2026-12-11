@@ -10,12 +10,12 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from aiml import gitrepo, health, pages
 from aiml.adapters.base import ForeignHooksError, InstallChange, InstallError, apply_changes, get_adapter
 from aiml.adapters.claude_code import is_memory_hook_command
-from aiml.brief import wrap_untrusted
+from aiml.brief import escape_untrusted, wrap_untrusted
 from aiml.config import Config, ConfigError, load_config
 from aiml.event import SESSION_ID_PATTERN, Event, utc_now
 from aiml.frontmatter import FrontmatterError, parse_frontmatter
@@ -50,8 +50,9 @@ HEAD_CHECK_TIMEOUT_SECONDS = 10.0
 _PENDING_NEEDS_TERMINAL = "pending {} needs an interactive terminal on stdin and stdout; run it yourself in a terminal"
 _PENDING_REFUSED = "refused, nothing changed"
 _PENDING_PROMPTS = {"approve": "Approve", "reject": "Reject"}
-_PENDING_DONE = {"approve": "approved", "reject": "rejected"}
 _HIDDEN_CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f]")
+_DIFF_UNAVAILABLE = "diff: not available (the proposal or its target cannot be shown)"
+_APPROVE_STOPPED = "pending approve stopped partway"
 
 
 class _Deadline(BaseException):
@@ -565,32 +566,73 @@ def _print_untrusted(text: str) -> None:
     sys.stdout.write(wrap_untrusted(_printable(text)) + "\n")
 
 
-def _proposal_block(paths: MemoryPaths, key: str, proposal: pages.Proposal) -> str:
-    lines = [f"id: {proposal.id}", f"target: {proposal.target}", f"action: {proposal.action}",
-             f"reason: {proposal.reason}"]
+def _field_lines(item: Any) -> List[str]:
+    return [f"id: {item.id}", f"target: {item.target}", f"action: {item.action}", f"reason: {item.reason}"]
+
+
+def _proposal_block(proposal: pages.Proposal, diff: str) -> str:
+    lines = _field_lines(proposal)
     if proposal.session_id is not None:
         lines.append(f"session: {proposal.session_id}")
     lines.append(f"created: {proposal.created}")
-    return "\n".join(lines) + "\n\n" + pages.proposal_diff(paths, key, proposal)
+    return "\n".join(lines) + "\n\n" + diff
+
+
+def _count_line(proposal_id: str, diff: str) -> str:
+    lines = diff.splitlines()
+    added = sum(1 for line in lines if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
+    return f"{proposal_id}: +{added} -{removed} lines"
+
+
+def _rendered_diff(paths: MemoryPaths, key: str, proposal: Optional[pages.Proposal]) -> Optional[str]:
+    if proposal is None:
+        return None
+    try:
+        return pages.proposal_diff(paths, key, proposal)
+    except PageError:
+        return None
+
+
+def _entry_block(paths: MemoryPaths, key: str, entry: pages.PendingEntry,
+                 loaded: Mapping[str, pages.Proposal]) -> Tuple[str, str]:
+    proposal = loaded.get(entry.id)
+    diff = _rendered_diff(paths, key, proposal)
+    if proposal is None or diff is None:
+        return "\n".join(_field_lines(entry)) + "\n\n" + _DIFF_UNAVAILABLE, f"{entry.id}: diff not available"
+    return _proposal_block(proposal, diff), _count_line(entry.id, diff)
 
 
 def _no_proposal(key: str, proposal_id: str) -> _UserError:
     return _UserError(f"no pending proposal {proposal_id!r} in project {key}")
 
 
-def _selected(key: str, listed: Sequence[pages.Proposal], ids: Sequence[str],
-              select_all: bool) -> List[pages.Proposal]:
+def _not_shown_exactly(proposal_id: str) -> _UserError:
+    return _UserError(f"pending approve: proposal {proposal_id} cannot be shown exactly; "
+                      f"reject it with aiml pending reject {proposal_id}")
+
+
+def _selected_ids(key: str, available: Sequence[str], ids: Sequence[str], select_all: bool) -> List[str]:
     if select_all == bool(ids):
         raise _UserError("give the proposal ids or --all")
-    if not listed:
+    if not available:
         raise _UserError(f"nothing is pending in project {key}")
     if select_all:
-        return list(listed)
-    by_id = {proposal.id: proposal for proposal in listed}
+        return list(available)
     for proposal_id in ids:
-        if proposal_id not in by_id:
+        if proposal_id not in available:
             raise _no_proposal(key, proposal_id)
-    return [by_id[proposal_id] for proposal_id in dict.fromkeys(ids)]
+    return list(dict.fromkeys(ids))
+
+
+def _show_and_ask(action: str, shown: Sequence[Tuple[str, str]]) -> bool:
+    for block, count_line in shown:
+        _print_untrusted(block)
+        sys.stdout.write(count_line + "\n")
+    if _answered_yes(f"{_PENDING_PROMPTS[action]} {len(shown)} proposal(s)? [y/N] "):
+        return True
+    sys.stderr.write("aiml: " + _PENDING_REFUSED + "\n")
+    return False
 
 
 def _approved_contents(paths: MemoryPaths, key: str, changed: Sequence[str], written: Mapping[str, Optional[str]],
@@ -608,25 +650,48 @@ def _approved_contents(paths: MemoryPaths, key: str, changed: Sequence[str], wri
     return contents
 
 
-def _decide(config: Config, paths: MemoryPaths, key: str, action: str,
-            chosen: Sequence[pages.Proposal]) -> int:
-    _print_untrusted("\n\n".join(_proposal_block(paths, key, proposal) for proposal in chosen))
-    count = len(chosen)
-    if not _answered_yes(f"{_PENDING_PROMPTS[action]} {count} proposal(s)? [y/N] "):
-        sys.stderr.write("aiml: " + _PENDING_REFUSED + "\n")
+def _pending_approve(config: Config, paths: MemoryPaths, key: str, parsed: argparse.Namespace) -> int:
+    listed = {proposal.id: proposal for proposal in pages.list_pending(paths, key)}
+    entries = [entry.id for entry in pages.pending_entries(paths, key)]
+    for proposal_id in parsed.ids:
+        if proposal_id in entries and proposal_id not in listed:
+            raise _not_shown_exactly(proposal_id)
+    chosen = [listed[proposal_id] for proposal_id in _selected_ids(key, list(listed), parsed.ids, parsed.all)]
+    shown: List[Tuple[str, str]] = []
+    for proposal in chosen:
+        diff = pages.proposal_diff(paths, key, proposal)
+        block = _proposal_block(proposal, diff)
+        if escape_untrusted(_printable(block)) != block:
+            raise _not_shown_exactly(proposal.id)
+        shown.append((block, _count_line(proposal.id, diff)))
+    if not _show_and_ask("approve", shown):
         return 2
-    ids = [proposal.id for proposal in chosen]
-    if action == "approve":
-        written = {proposal.target: pages.approved_text(proposal) for proposal in chosen}
-        now = utc_now()
-        redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
-        changed = pages.approve(paths, key, ids, {proposal.id: proposal.digest for proposal in chosen}, redactor, now)
-        contents = _approved_contents(paths, key, changed, written, now)
-    else:
-        changed = pages.reject(paths, key, ids)
-        contents = {paths.project_dir(key) / name: None for name in changed}
-    _commit_files(config, paths, contents, f"pending({key}): {action} {count}")
-    sys.stdout.write(f"{_PENDING_DONE[action]} {count}\n")
+    written = {proposal.target: pages.approved_text(proposal) for proposal in chosen}
+    now = utc_now()
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    try:
+        changed = pages.approve(paths, key, [proposal.id for proposal in chosen],
+                                {proposal.id: proposal.digest for proposal in chosen}, redactor, now)
+    except OSError as error:
+        health.log_error(paths, "cli:pending", RuntimeError(_APPROVE_STOPPED))
+        raise _UserError(_APPROVE_STOPPED + "; some files may have changed and nothing was committed; "
+                         "see aiml status") from error
+    _commit_files(config, paths, _approved_contents(paths, key, changed, written, now),
+                  f"pending({key}): approve {len(chosen)}")
+    sys.stdout.write(f"approved {len(chosen)}\n")
+    return 0
+
+
+def _pending_reject(config: Config, paths: MemoryPaths, key: str, parsed: argparse.Namespace) -> int:
+    loaded = {proposal.id: proposal for proposal in pages.list_pending(paths, key)}
+    entries = {entry.id: entry for entry in pages.pending_entries(paths, key)}
+    ids = _selected_ids(key, list(entries), parsed.ids, parsed.all)
+    if not _show_and_ask("reject", [_entry_block(paths, key, entries[proposal_id], loaded) for proposal_id in ids]):
+        return 2
+    removed = pages.reject(paths, key, ids)
+    _commit_files(config, paths, {paths.project_dir(key) / name: None for name in removed},
+                  f"pending({key}): reject {len(ids)}")
+    sys.stdout.write(f"rejected {len(ids)}\n")
     return 0
 
 
@@ -641,19 +706,22 @@ def _run_pending(config: Config, parsed: argparse.Namespace) -> int:
 def _run_pending_action(config: Config, parsed: argparse.Namespace) -> int:
     key = _project_key(parsed.project)
     paths = MemoryPaths(config.memory_root)
-    listed = pages.list_pending(paths, key)
     if parsed.action == "list":
+        listed = pages.list_pending(paths, key)
         if listed:
             _print_untrusted("\n".join(f"{proposal.id}\t{proposal.action}\t{proposal.target}\t{proposal.reason}"
                                        for proposal in listed))
         return 0
     if parsed.action == "show":
-        found = [proposal for proposal in listed if proposal.id == parsed.id]
+        found = [entry for entry in pages.pending_entries(paths, key) if entry.id == parsed.id]
         if not found:
             raise _no_proposal(key, parsed.id)
-        _print_untrusted(_proposal_block(paths, key, found[0]))
+        loaded = {proposal.id: proposal for proposal in pages.list_pending(paths, key)}
+        _print_untrusted(_entry_block(paths, key, found[0], loaded)[0])
         return 0
-    return _decide(config, paths, key, parsed.action, _selected(key, listed, parsed.ids, parsed.all))
+    if parsed.action == "approve":
+        return _pending_approve(config, paths, key, parsed)
+    return _pending_reject(config, paths, key, parsed)
 
 
 def _run_page(config: Config, parsed: argparse.Namespace) -> int:

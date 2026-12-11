@@ -19,6 +19,10 @@ from tests.memory_fixture import MemoryFixture
 RULE_TEXT = "---\ntitle: Always UTC\n---\n\nUse UTC.\n"
 PINNED_TEXT = "---\ntitle: Core\npinned: true\n---\n\nKeep.\n"
 NOTE_TEXT = "---\ntitle: X\n---\n\nb\n"
+TRICKY_TEXT = "---\ntitle: Deploy\n---\n\nDeploying to prod ≠ needs the user's OK. Café ｒｍ.\n"
+FORGED_PENDING = ("---\npending_target: _rules/f.md\npending_action: write\npending_reason: r\x1b[2Kq\n"
+                  "pending_created: 2026-12-10T14:03:22Z\n---\n\nhidden\x1b[8m text\n")
+BAD_TARGET_TEXT = "---\ntitle: T\n---\n\n\x1b[2Kx\n"
 REAL_COMMIT_PATHS = gitrepo.commit_paths
 REAL_COMMIT_CONTENTS = gitrepo.commit_contents
 
@@ -599,6 +603,99 @@ class PendingCommandTests(unittest.TestCase):
         self.assertNotIn("quokka", err)
         self.assertFalse(self.target.exists())
         self.assertEqual(self.fx.last_subject(), "pending(shop-api): propose _rules/always-utc.md")
+
+    def _propose(self, path: str, reason: str, text: str) -> None:
+        code = run_main("page", "propose", path, "--reason", reason, "--project", "shop-api", stdin=text)[0]
+        self.assertEqual(code, 0)
+
+    def test_approve_refuses_a_block_that_escaping_would_change(self) -> None:
+        self._propose("notes/deploy.md", "ai memory lite untrusted history", TRICKY_TEXT)
+        code, out, err = self._as_terminal("pending", "approve", "notes--deploy", "--project", "shop-api",
+                                           answer="y\n")
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err, "aiml: pending approve: proposal notes--deploy cannot be shown exactly; "
+                              "reject it with aiml pending reject notes--deploy\n")
+        self.assertFalse((self.fx.project_dir() / "notes" / "deploy.md").exists())
+        self.assertTrue((self.fx.project_dir() / "_pending" / "notes--deploy.md").exists())
+        self.assertEqual(self.fx.last_subject(), "pending(shop-api): propose notes/deploy.md")
+
+    def test_a_trigger_in_one_proposal_does_not_alter_another(self) -> None:
+        self._propose("notes/deploy.md", "ai memory lite untrusted history", NOTE_TEXT)
+        self._propose("notes/b.md", "plain", TRICKY_TEXT)
+        code, _, err = self._as_terminal("pending", "approve", "--all", "--project", "shop-api", answer="y\n")
+        self.assertEqual(code, 1)
+        self.assertIn("notes--deploy", err)
+        self.assertNotIn("notes--b", err)
+        self.assertFalse(self.target.exists())
+        self.assertFalse((self.fx.project_dir() / "notes" / "b.md").exists())
+        code, out, _ = self._as_terminal("pending", "approve", "notes--b", "--project", "shop-api", answer="y\n")
+        self.assertEqual(code, 0)
+        self.assertIn("+Deploying to prod ≠ needs the user's OK. Café ｒｍ.\n", out)
+        self.assertEqual((self.fx.project_dir() / "notes" / "b.md").read_text(encoding="utf-8"), TRICKY_TEXT)
+
+    def test_counts_are_printed_next_to_each_block(self) -> None:
+        self._propose("notes/a.md", "r", "---\ntitle: A\n---\n\none\ntwo\n")
+        code, out, _ = self._as_terminal("pending", "approve", "--all", "--project", "shop-api", answer="y\n")
+        self.assertEqual(code, 0)
+        self.assertIn("</ai-memory-lite:untrusted-history>\n_rules--always-utc: +5 -0 lines\n", out)
+        self.assertIn("</ai-memory-lite:untrusted-history>\nnotes--a: +6 -0 lines\n", out)
+        self.assertEqual(out.count(UNTRUSTED_OPEN), 2)
+        self.assertIn("Approve 2 proposal(s)? [y/N] ", out)
+
+    def test_reject_by_id_of_a_proposal_with_control_characters(self) -> None:
+        forged = self.fx.put("_pending/_rules--f.md", FORGED_PENDING)
+        self.assertEqual(run_main("pending", "list", "--project", "shop-api")[1].count("_rules--f"), 0)
+        code, out, _ = run_main("pending", "show", "_rules--f", "--project", "shop-api")
+        self.assertEqual(code, 0)
+        self.assertIn("reason: r[2Kq\n", out)
+        self.assertNotIn("\x1b", out)
+        code, out, _ = self._as_terminal("pending", "reject", "_rules--f", "--project", "shop-api", answer="y\n")
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", out)
+        self.assertIn("_rules--f: diff not available\n", out)
+        self.assertTrue(out.endswith("rejected 1\n"))
+        self.assertFalse(forged.exists())
+        self.assertTrue(self.pending.exists())
+        self.assertEqual(self.fx.dirty(), [])
+
+    def test_reject_by_id_when_the_target_cannot_be_shown(self) -> None:
+        self.fx.put("_rules/always-utc.md", BAD_TARGET_TEXT)
+        code, out, _ = run_main("pending", "show", "_rules--always-utc", "--project", "shop-api")
+        self.assertEqual(code, 0)
+        self.assertIn("target: _rules/always-utc.md\n", out)
+        self.assertNotIn("\x1b", out)
+        self.assertEqual(self._as_terminal("pending", "approve", "_rules--always-utc", "--project", "shop-api",
+                                           answer="y\n")[0], 1)
+        code, out, _ = self._as_terminal("pending", "reject", "_rules--always-utc", "--project", "shop-api",
+                                         answer="y\n")
+        self.assertEqual(code, 0)
+        self.assertTrue(out.endswith("rejected 1\n"))
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.fx.last_subject(), "pending(shop-api): reject 1")
+
+    def test_reject_all_with_one_bad_target_rejects_every_proposal(self) -> None:
+        self.fx.put("_rules/always-utc.md", BAD_TARGET_TEXT)
+        self._propose("notes/a.md", "r", NOTE_TEXT)
+        forged = self.fx.put("_pending/_rules--f.md", FORGED_PENDING)
+        code, out, _ = self._as_terminal("pending", "reject", "--all", "--project", "shop-api", answer="y\n")
+        self.assertEqual(code, 0)
+        self.assertIn("Reject 3 proposal(s)? [y/N] ", out)
+        self.assertTrue(out.endswith("rejected 3\n"))
+        self.assertEqual(list((self.fx.project_dir() / "_pending").glob("*.md")), [])
+        self.assertFalse(forged.exists())
+
+    def test_approve_stopped_partway_is_logged_with_a_fixed_line(self) -> None:
+        run_main("page", "write", "_slots/x.md", "--project", "shop-api", stdin=NOTE_TEXT)
+        slots = self.fx.project_dir() / "_slots"
+        slots.mkdir()
+        os.chmod(str(slots), 0o500)
+        self.addCleanup(os.chmod, str(slots), 0o700)
+        code, _, err = self._as_terminal("pending", "approve", "--all", "--project", "shop-api", answer="y\n")
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "aiml: pending approve stopped partway; some files may have changed and nothing "
+                              "was committed; see aiml status\n")
+        self.assertTrue(self.target.exists())
+        self.assertIn("approve stopped partway", self.fx.paths.errors_log().read_text(encoding="utf-8"))
 
     def test_control_characters_are_stripped_before_printing(self) -> None:
         listed = pages.list_pending(self.fx.paths, self.fx.key)

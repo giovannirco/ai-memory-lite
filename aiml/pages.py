@@ -684,7 +684,15 @@ def _load_proposal(paths: MemoryPaths, project_key: str, proposal_id: str) -> Pr
                     meta["pending_created"], page, _digest(pending.text, current), current, pending.text)
 
 
-def list_pending(paths: MemoryPaths, project_key: str) -> List[Proposal]:
+@dataclass(frozen=True)
+class PendingEntry:
+    id: str
+    target: str
+    action: str
+    reason: str
+
+
+def _pending_ids(paths: MemoryPaths, project_key: str) -> List[str]:
     project = _readable_project(paths, project_key)
     if project is None:
         return []
@@ -695,15 +703,28 @@ def list_pending(paths: MemoryPaths, project_key: str) -> List[Proposal]:
         names = sorted(entry.name for entry in directory.iterdir())
     except OSError:
         return []
+    return [name[: -len(".md")] for name in names if name.endswith(".md")]
+
+
+def list_pending(paths: MemoryPaths, project_key: str) -> List[Proposal]:
     found: List[Proposal] = []
-    for name in names:
-        if not name.endswith(".md"):
-            continue
+    for proposal_id in _pending_ids(paths, project_key):
         try:
-            found.append(_load_proposal(paths, project_key, name[: -len(".md")]))
+            found.append(_load_proposal(paths, project_key, proposal_id))
         except (PageError, OSError):
             continue
     return sorted(found, key=lambda proposal: proposal.id)
+
+
+def pending_entries(paths: MemoryPaths, project_key: str) -> List[PendingEntry]:
+    found: List[PendingEntry] = []
+    for proposal_id in _pending_ids(paths, project_key):
+        try:
+            pending = _read_pending(paths, project_key, proposal_id)
+        except (PageError, OSError):
+            continue
+        found.append(PendingEntry(proposal_id, pending.target, pending.action, pending.meta["pending_reason"]))
+    return found
 
 
 def _unique(ids: Sequence[str]) -> List[str]:
