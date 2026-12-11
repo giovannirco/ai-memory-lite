@@ -475,6 +475,7 @@ class PoisonTest(DistillTestCase):
         self.assertEqual(len([line for line in self.error_lines() if "distill.context" in line]), 1)
 
     def test_an_unreadable_native_memory_gives_no_entries_and_is_logged(self) -> None:
+        bind_session(self.paths, self.base, KEY)
         lease = distill.claim_batch(self.paths, self.config, BASE)[0]
         with mock.patch("aiml.distill.read_native_entries", side_effect=PermissionError("denied")), \
                 mock.patch("aiml.distill.find_native_memory_dir", return_value=self.base):
@@ -760,6 +761,16 @@ class SweepLatencyTest(DistillTestCase):
         self.assertLess(elapsed, 1.0)
 
 
+def bind_session(paths: MemoryPaths, base: Path, folder: str, project_key: str = KEY,
+                 session_id: str = "s1") -> Path:
+    repo_root = base / "repos" / folder
+    repo_root.mkdir(parents=True, exist_ok=True)
+    state_file = paths.session_state_file(session_id)
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps({"project_key": project_key, "repo_root": str(repo_root)}), encoding="utf-8")
+    return repo_root
+
+
 def one_event(kind: EventKind, offset: int, **fields: Any) -> Event:
     return Event(kind=kind, agent="claude-code", session_id="s1", cwd="/w/api", ts=stamp(offset), **fields)
 
@@ -785,6 +796,7 @@ class ContextTest(DistillTestCase):
             native_memory_dir=self.native,
         )
         self.item = QueueItem(project_key=KEY, session_id="s1", enqueued=stamp(200))
+        self.repo_root = bind_session(self.paths, self.base, KEY)
 
     def context(self) -> Dict[str, Any]:
         return distill.build_context(self.paths, self.config, self.item)[0]
@@ -873,6 +885,35 @@ class ContextTest(DistillTestCase):
         self.assertEqual(context["events_total"], 2)
         self.assertEqual(context["events"], [{"kind": "user_prompt", "ts": stamp(10), "text": "fix login"},
                                              {"kind": "assistant_text", "ts": stamp(20), "text": "done"}])
+
+    def native_with_one_entry(self) -> List[Dict[str, str]]:
+        store_session(self.paths, KEY, [one_event(EventKind.USER_PROMPT, 0, text="fix login")])
+        (self.native / "prefs.md").write_text("# Prefs\n\nuse tabs\n", encoding="utf-8")
+        return self.context()["native_memory"]
+
+    def test_native_memory_is_read_for_the_session_bound_to_its_project(self) -> None:
+        self.assertEqual([entry["title"] for entry in self.native_with_one_entry()], ["Prefs"])
+
+    def test_native_memory_is_left_out_without_a_session_state(self) -> None:
+        self.paths.session_state_file("s1").unlink()
+        self.assertEqual(self.native_with_one_entry(), [])
+
+    def test_native_memory_is_left_out_when_the_state_names_another_project(self) -> None:
+        bind_session(self.paths, self.base, KEY, project_key="other-api")
+        self.assertEqual(self.native_with_one_entry(), [])
+
+    def test_native_memory_is_left_out_when_the_repo_root_resolves_to_another_project(self) -> None:
+        other = bind_session(self.paths, self.base, "other-api")
+        self.paths.session_state_file("s1").write_text(
+            json.dumps({"project_key": KEY, "repo_root": str(other)}), encoding="utf-8")
+        self.assertEqual(self.native_with_one_entry(), [])
+
+    def test_native_memory_follows_the_state_repo_root_not_the_event_cwd(self) -> None:
+        store_session(self.paths, KEY, [Event(kind=EventKind.USER_PROMPT, agent="claude-code", session_id="s1",
+                                              cwd="/w/elsewhere", ts=stamp(0), text="x")])
+        with mock.patch("aiml.distill.find_native_memory_dir", return_value=None) as find:
+            self.context()
+        find.assert_called_once_with(self.repo_root, self.config)
 
     def test_missing_raw_file_gives_empty_events(self) -> None:
         context = self.context()

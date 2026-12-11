@@ -172,6 +172,13 @@ class QueuedSessionProposeTest(unittest.TestCase):
                 self.assertEqual(err, "aiml: page --file and other projects need a terminal\n")
         self.assertFalse(self.other.exists())
 
+    def test_propose_at_a_terminal_does_not_read_the_queue(self) -> None:
+        with mock.patch.object(distill, "read_queue", side_effect=AssertionError("queue read")):
+            code, out, _ = run_main("page", "propose", "notes/y.md", "--reason", "r", "--project", "other-api",
+                                    "--session", "s9", stdin=NOTE_TEXT, tty=True)
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("proposed notes/y.md as "))
+
     def propose_for_s9(self) -> Tuple[int, str, str]:
         return run_main("page", "propose", "notes/y.md", "--reason", "r", "--project", "other-api",
                         "--session", "s9", stdin=NOTE_TEXT)

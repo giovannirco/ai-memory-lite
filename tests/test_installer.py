@@ -67,9 +67,14 @@ class InstallerTests(MemoryCase):
         self.assertEqual(data["permissions"], {
             "allow": ["Bash(%s *)" % self.prefix],
             "deny": ["Bash(%s pending approve*)" % self.prefix, "Bash(%s pending reject*)" % self.prefix,
-                     "Bash(%s install*)" % self.prefix, "Bash(%s uninstall*)" % self.prefix]})
+                     "Bash(%s install*)" % self.prefix, "Bash(%s uninstall*)" % self.prefix,
+                     "Bash(%s hook*)" % self.prefix]})
         self.assertEqual(stat.S_IMODE(self.settings.stat().st_mode), 0o600)
         self.assertTrue(self.adapter.status()["installed"])
+
+    def test_the_deny_list_holds_the_hook_command(self) -> None:
+        self.install()
+        self.assertIn("Bash(%s hook*)" % self.prefix, self.data()["permissions"]["deny"])
 
     def test_merge_keeps_every_other_entry(self) -> None:
         self.write_settings(ORIGINAL)
@@ -88,7 +93,7 @@ class InstallerTests(MemoryCase):
         self.install()
         self.assertEqual(len(self.commands("Stop")), 2)
         self.assertEqual(self.data()["permissions"]["allow"], ["Bash(%s *)" % self.prefix])
-        self.assertEqual(len(self.data()["permissions"]["deny"]), 4)
+        self.assertEqual(len(self.data()["permissions"]["deny"]), 5)
         self.uninstall()
         self.assertEqual(self.settings.read_bytes(), ORIGINAL.encode("utf-8"))
         self.assertFalse((self.claude / "ai-memory-lite").exists())

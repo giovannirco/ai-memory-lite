@@ -824,11 +824,11 @@ def _proposes_for_queued_session(paths: MemoryPaths, key: str, parsed: argparse.
 def _run_page_action(config: Config, parsed: argparse.Namespace) -> int:
     key = _project_key(parsed.project)
     paths = MemoryPaths(config.memory_root)
-    if parsed.action != "read":
+    if parsed.action != "read" and not sys.stdin.isatty():
         from_file = getattr(parsed, "file", None) is not None
         other_project = (parsed.project is not None and not _is_current_project(key)
                          and not _proposes_for_queued_session(paths, key, parsed))
-        if (from_file or other_project) and not sys.stdin.isatty():
+        if from_file or other_project:
             sys.stderr.write("aiml: " + _PAGE_NEEDS_TERMINAL + "\n")
             return 2
     if parsed.action == "read":

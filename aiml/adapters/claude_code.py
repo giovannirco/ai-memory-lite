@@ -47,7 +47,7 @@ DEFAULT_POLICY_FILES = (
     Path("/etc/claude-code/managed-settings.json"),
 )
 SESSION_END_TIMEOUT_SECONDS = 5
-_DENIED_SUBCOMMANDS = ("pending approve", "pending reject", "install", "uninstall")
+_DENIED_SUBCOMMANDS = ("pending approve", "pending reject", "install", "uninstall", "hook")
 _FOREIGN_MARKERS = ("DAILY_WORK_DIR", "/engine/hooks/")
 _SHELL_SEPARATORS = r"[;&|()]+"
 _MAX_SPLIT_DEPTH = 4

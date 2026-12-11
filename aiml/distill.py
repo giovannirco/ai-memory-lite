@@ -16,7 +16,7 @@ from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
 from aiml.config import Config
 from aiml.event import SESSION_ID_PATTERN, Event, EventKind, event_to_json, parse_ts, utc_now
 from aiml.frontmatter import FrontmatterError
-from aiml.identity import find_repo_root, slugify_key
+from aiml.identity import MarkerError, resolve_project, slugify_key
 from aiml.native_memory import find_native_memory_dir, read_native_entries
 from aiml.redact import Redactor
 from aiml.storage import (FILE_MODE, MemoryPaths, append_line, confine, ensure_dir, read_json, write_atomic,
@@ -680,12 +680,25 @@ def _worklog_part(paths: MemoryPaths, config: Config, item: QueueItem, main: Seq
     return part
 
 
-def _native_part(config: Config, events: Sequence[Event], redactor: Redactor) -> List[Dict[str, str]]:
-    if not events:
+def _session_repo_root(paths: MemoryPaths, item: QueueItem) -> Optional[Path]:
+    try:
+        state = read_json(paths.session_state_file(item.session_id), {})
+    except ValueError:
+        return None
+    repo_root = state.get("repo_root")
+    if state.get("project_key") != item.project_key or not isinstance(repo_root, str):
+        return None
+    root = Path(repo_root)
+    if not root.is_absolute() or resolve_project(root).key != item.project_key:
+        return None
+    return root
+
+
+def _native_part(paths: MemoryPaths, config: Config, item: QueueItem, redactor: Redactor) -> List[Dict[str, str]]:
+    repo_root = _session_repo_root(paths, item)
+    if repo_root is None:
         return []
-    cwd = Path(events[0].cwd)
-    repo_root = find_repo_root(cwd)
-    memory_dir = find_native_memory_dir(repo_root if repo_root is not None else cwd, config)
+    memory_dir = find_native_memory_dir(repo_root, config)
     if memory_dir is None:
         return []
     return [
@@ -695,11 +708,11 @@ def _native_part(config: Config, events: Sequence[Event], redactor: Redactor) ->
     ]
 
 
-def _guarded_native_part(paths: MemoryPaths, config: Config, events: Sequence[Event],
+def _guarded_native_part(paths: MemoryPaths, config: Config, item: QueueItem,
                          redactor: Redactor) -> List[Dict[str, str]]:
     try:
-        return _native_part(config, events, redactor)
-    except (OSError, ValueError) as error:
+        return _native_part(paths, config, item, redactor)
+    except (OSError, ValueError, MarkerError) as error:
         health.log_error(paths, "distill.context", error)
         return []
 
@@ -807,7 +820,7 @@ def build_context(paths: MemoryPaths, config: Config, item: QueueItem) -> Tuple[
         "existing_pages_total": pages_total,
         "existing_pages": existing,
         "worklog": _worklog_part(paths, config, item, main, bool(new), redactor),
-        "native_memory": _guarded_native_part(paths, config, events, redactor),
+        "native_memory": _guarded_native_part(paths, config, item, redactor),
     }
     shown = [_context_event(event, redactor) for event in new]
     context["existing_pages"] = _fit_pages(context, shown)

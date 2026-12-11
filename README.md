@@ -67,7 +67,9 @@ Built so far (plans 01 to 05), for Claude Code:
    `{"name": ..., "regex": ...}`), `redact_allowlist` (strings of 8 characters or more that are never
    redacted), `git_sign_commits` (default `false`) and `native_memory_dir` (where search and
    `distill context` find Claude Code's built-in memory, when not in the default place; when set,
-   `distill context` reads that one folder for the queued sessions of every project).
+   `distill context` reads that one folder for the queued sessions of every project). `distill context`
+   reads built-in memory only when the session's state names the queued project and its recorded
+   repository folder still resolves to that project.
 
 3. Create the memory folder and make it a git repository:
 
