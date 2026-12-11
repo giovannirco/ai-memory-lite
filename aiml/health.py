@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from aiml import capture, gitrepo
 from aiml.config import Config
 from aiml.event import parse_ts, utc_now
+from aiml.identity import unmatched_project_roots
 from aiml.redact import Redactor
 from aiml.storage import (ConfinementError, MemoryPaths, append_bytes, append_line, ensure_dir, modify_json, read_json,
                           update_json, write_json_atomic)
@@ -393,7 +394,16 @@ def health_lines(paths: MemoryPaths, config: Config, memory_has_remote: bool, wo
             "ai-memory-lite: %d Claude Code session(s) from the last %d days in captured folders have no captured "
             "events. Run aiml status." % (uncaptured, COVERAGE_WINDOW_DAYS)
         )
+    unmatched = unmatched_project_roots(config.projects)
+    if unmatched:
+        more = " (and %d more)" % (len(unmatched) - 1) if len(unmatched) > 1 else ""
+        lines.append("ai-memory-lite: a projects entry in config.json matches no repository: %s%s. Run aiml status."
+                     % (escaped_path(unmatched[0]), more))
     return lines
+
+
+def escaped_path(path: Path) -> str:
+    return str(path).encode("unicode_escape").decode("ascii")
 
 
 def _repo_has_remote(git_root: Optional[Path]) -> bool:
@@ -493,4 +503,5 @@ def status_report(paths: MemoryPaths, config: Config) -> Dict[str, Any]:
     pending = _pending_by_project(paths)
     report["pending_proposals"] = sum(pending.values())
     report["pending_by_project"] = pending
+    report["projects_unmatched"] = [str(root) for root in unmatched_project_roots(config.projects)]
     return report

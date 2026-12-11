@@ -67,6 +67,19 @@ class StatusTests(CommandCase):
         self.init_memory_git()
         self.assertIn("memory_git_repo: yes\n", self.run_cli(["status"])[1])
 
+    def test_status_warns_about_projects_entries_that_match_no_repository(self) -> None:
+        settings = ProjectSettings(project=None, capture=False, ignore_paths=())
+        self.config = self.make_config(projects={self.repo: settings, self.tmp / "gone": settings,
+                                                 self.repo / "src": settings})
+        self.write_config_file()
+        code, out, _ = self.run_cli(["status"])
+        self.assertEqual(code, 0)
+        self.assertIn("projects_unmatched: 2\n", out)
+        for path in (self.tmp / "gone", self.repo / "src"):
+            self.assertIn("warning: the projects entry %s in config.json matches no repository root\n" % path, out)
+        report = json.loads(self.run_cli(["status", "--json"])[1])
+        self.assertEqual(report["projects_unmatched"], [str(self.tmp / "gone"), str(self.repo / "src")])
+
     def test_missing_config_is_a_user_error(self) -> None:
         self.config_file.unlink()
         code, out, err = self.run_cli(["status"])

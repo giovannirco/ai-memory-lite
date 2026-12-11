@@ -212,6 +212,9 @@ def _status_lines(report: Dict[str, Any]) -> List[str]:
                 shown = project_key.encode("unicode_escape").decode("ascii")
                 lines.append(f"pending_by_project.{shown}: {report[key][project_key]}")
             continue
+        if key == "projects_unmatched":
+            lines.append(f"{key}: {len(report[key])}")
+            continue
         if key != "claude_code":
             lines.append(f"{key}: {_status_value(report[key])}")
             continue
@@ -231,6 +234,9 @@ def _status_lines(report: Dict[str, Any]) -> List[str]:
     if report["memory_git_folder_open_to_others"]:
         lines.append("warning: other users can read the git folder %s of the memory repository; run chmod 700 on it"
                      % report["memory_git_folder"])
+    for root in report["projects_unmatched"]:
+        lines.append("warning: the projects entry %s in config.json matches no repository root"
+                     % health.escaped_path(Path(root)))
     claude = report["claude_code"]
     if claude["settings_unreadable"]:
         lines.append("warning: %s cannot be parsed; Claude Code may not run the memory hooks" % claude["settings_path"])
