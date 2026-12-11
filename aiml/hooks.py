@@ -8,13 +8,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from aiml import capture, gitrepo, health
+from aiml import capture, gitrepo, health, pages
 from aiml.brief import INJECTION_HARD_CAP, BriefInputs, brief_includes_handoff, compose_brief
 from aiml.config import Config
 from aiml.event import Event, EventKind, parse_ts
 from aiml.frontmatter import render_frontmatter
 from aiml.handoff import Handoff, HandoffError, build_auto_handoff, claim, select_for_session, write_open
 from aiml.identity import ProjectIdentity, find_repo_root, read_marker, resolve_project
+from aiml.pages import PageError
 from aiml.recap import compose_recap
 from aiml.redact import Redactor
 from aiml.session_page import render_session_page, session_page_path
@@ -24,6 +25,10 @@ RECAP_MAX_CHARS = 8000
 COMMIT_STOP_MARGIN_SECONDS = 0.7
 COMMIT_MIN_SECONDS = 0.6
 COMMIT_MISSES_REPORTED_AT = 3
+PAGES_GIT_TIMEOUT_SECONDS = 0.8
+RECENT_TITLES_SHOWN = 10
+
+Committed = Dict[str, Tuple[str, str]]
 
 _RELOAD_CONTEXT = re.compile(r"^\s*reload context(?!\w)", re.IGNORECASE)
 
@@ -245,13 +250,20 @@ def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], st
     except (OSError, ValueError, HandoffError) as error:
         health.log_error(paths, "hook:handoff", error)
         candidate = None
+    committed = _committed_pages(paths, key)
+    unapproved = _unapproved_lines(paths, key, committed)
+    pinned = _pinned_pages(paths, key, now, committed)
+    titles = _recent_titles(paths, key, now, committed)
+    pending_count = _pending_count(paths, key)
     lines = tuple(health.health_lines(paths, config, _has_remote(config.memory_root),
-                                      _has_remote(config.worklog_root)))
-    text = compose_brief(_brief_inputs(paths, key, state, lines, candidate, now), config.brief_max_chars)
+                                      _has_remote(config.worklog_root))) + unapproved
+    inputs = BriefInputs(lines, candidate, pinned, titles, _distill_queue_len(paths), pending_count,
+                         _brief_instructions(paths, state))
+    text = compose_brief(inputs, config.brief_max_chars)
     health.mark_errors_seen(paths)
     update_json(state_file, {"brief_shown": True})
     if candidate is not None and brief_includes_handoff(text) and not _claim(paths, candidate):
-        text = compose_brief(_brief_inputs(paths, key, state, lines, None, now), config.brief_max_chars)
+        text = compose_brief(dataclasses.replace(inputs, handoff=None), config.brief_max_chars)
     return text
 
 
@@ -263,19 +275,16 @@ def _claim(paths: MemoryPaths, handoff: Handoff) -> bool:
         return False
 
 
-def _brief_inputs(paths: MemoryPaths, key: str, state: Dict[str, Any], lines: Tuple[str, ...],
-                  handoff: Optional[Handoff], now: datetime) -> BriefInputs:
-    return BriefInputs(lines, handoff, _pinned_pages(paths, key, now), _recent_titles(paths, key),
-                       _distill_queue_len(paths), _pending_count(paths, key), _brief_instructions(paths, state))
-
-
 def _compact_text(paths: MemoryPaths, key: str, event: Event, now: datetime) -> str:
     events = capture.read_events(paths, key, event.session_id)
-    pages = _pinned_pages(paths, key, now)
-    recap = compose_recap(events, RECAP_MAX_CHARS if not pages else INJECTION_HARD_CAP // 2)
-    if not pages:
+    committed = _committed_pages(paths, key)
+    pinned = _pinned_pages(paths, key, now, committed)
+    lines = _unapproved_lines(paths, key, committed)
+    recap = compose_recap(events, RECAP_MAX_CHARS if not pinned else INJECTION_HARD_CAP // 2)
+    if not pinned and not lines:
         return recap
-    inputs = BriefInputs((), None, pages, (), 0, 0, ())
+    inputs = BriefInputs(health_lines=lines, handoff=None, pinned_pages=pinned, recent_titles=(), distill_queue_len=0,
+                         pending_count=0, instructions=())
     return recap + "\n" + compose_brief(inputs, INJECTION_HARD_CAP - len(recap) - 1)
 
 
@@ -288,16 +297,55 @@ def _has_remote(path: Optional[Path]) -> bool:
     return gitrepo.has_remote(root)
 
 
-def _pinned_pages(paths: MemoryPaths, project_key: str, now: datetime) -> Tuple[Tuple[str, str], ...]:
-    return ()
+def _committed_pages(paths: MemoryPaths, project_key: str) -> Optional[Committed]:
+    repo_root = gitrepo.find_git_root(paths.root)
+    if repo_root is None:
+        return None
+    try:
+        toplevel = repo_root.resolve()
+        prefix = paths.project_dir(project_key).relative_to(toplevel).as_posix() + "/"
+        blobs = gitrepo.committed_blobs(toplevel, prefix, PAGES_GIT_TIMEOUT_SECONDS)
+    except (OSError, ValueError, gitrepo.GitError) as error:
+        health.log_error(paths, "hooks.pages", error)
+        return None
+    return {name[len(prefix):]: entry for name, entry in blobs.items() if name.startswith(prefix)}
 
 
-def _recent_titles(paths: MemoryPaths, project_key: str) -> Tuple[str, ...]:
-    return ()
+def _unapproved_lines(paths: MemoryPaths, project_key: str, committed: Optional[Committed]) -> Tuple[str, ...]:
+    if committed is None:
+        return ()
+    try:
+        line = health.unapproved_line(pages.count_unapproved(paths, project_key, committed))
+    except (OSError, ValueError, PageError) as error:
+        health.log_error(paths, "hooks.pages", error)
+        return ()
+    return (line,) if line is not None else ()
+
+
+def _pinned_pages(paths: MemoryPaths, project_key: str, now: datetime,
+                  committed: Optional[Committed]) -> Tuple[Tuple[str, str], ...]:
+    try:
+        return tuple((page.path, page.body) for page in pages.brief_pages(paths, project_key, now, committed))
+    except (OSError, ValueError, PageError) as error:
+        health.log_error(paths, "hooks.pages", error)
+        return ()
+
+
+def _recent_titles(paths: MemoryPaths, project_key: str, now: datetime,
+                   committed: Optional[Committed]) -> Tuple[str, ...]:
+    try:
+        return tuple(pages.recent_titles(paths, project_key, committed, RECENT_TITLES_SHOWN, now))
+    except (OSError, ValueError, PageError) as error:
+        health.log_error(paths, "hooks.pages", error)
+        return ()
 
 
 def _pending_count(paths: MemoryPaths, project_key: str) -> int:
-    return 0
+    try:
+        return len(pages.pending_entries(paths, project_key))
+    except (OSError, ValueError, PageError) as error:
+        health.log_error(paths, "hooks.pages", error)
+        return 0
 
 
 def _distill_queue_len(paths: MemoryPaths) -> int:

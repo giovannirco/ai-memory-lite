@@ -29,6 +29,8 @@ _OPEN_GIT_FOLDER_LINE = ("ai-memory-lite: the git folder of the memory repositor
                          "Run chmod 700 on it.")
 _GROUP_AND_OTHER_BITS = 0o077
 _COMMIT_MISSES = "commit_misses"
+_UNAPPROVED_LINE = ("ai-memory-lite: %d protected page file(s) changed outside the approval commands and not injected. "
+                    "Check git status in the memory folder.")
 
 
 class HealthStateError(ValueError):
@@ -286,6 +288,12 @@ def _outer_git_folder(paths: MemoryPaths) -> Optional[Path]:
         return gitrepo.find_git_dir(git_root)
     except OSError:
         return None
+
+
+def unapproved_line(count: int) -> Optional[str]:
+    if count <= 0:
+        return None
+    return _UNAPPROVED_LINE % count
 
 
 def health_lines(paths: MemoryPaths, config: Config, memory_has_remote: bool, worklog_has_remote: bool) -> List[str]:

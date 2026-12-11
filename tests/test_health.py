@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -325,3 +326,13 @@ class DamageTests(MemoryCase):
         report = health.status_report(self.paths, self.config)
         self.assertFalse(report["health_state_damaged"])
         self.assertEqual(report["uncaptured_transcripts"], 1)
+
+
+class UnapprovedLineTests(unittest.TestCase):
+    def test_line_text(self) -> None:
+        self.assertIsNone(health.unapproved_line(0))
+        self.assertEqual(
+            health.unapproved_line(3),
+            "ai-memory-lite: 3 protected page file(s) changed outside the approval commands and not injected. "
+            "Check git status in the memory folder.",
+        )

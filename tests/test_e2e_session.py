@@ -65,13 +65,13 @@ class EndToEndTests(MemoryCase):
         self.assertEqual(git_commit_count(self.root), 3)
         self.assertTrue(all(path.startswith("projects/api/") for path in git_tracked(self.root)))
 
-        self.assertEqual(self.hook("session-start", SESSION_B, source="startup"), {})
+        self.assertNotIn("## Pending handoff", json.dumps(self.hook("session-start", SESSION_B, source="startup")))
         self.assertTrue(handoff_file.is_file())
 
         text = handoff_file.read_text(encoding="utf-8")
         handoff_file.write_text(re.sub(r"(?m)^updated: .*$", "updated: 2020-01-01T00:00:00Z", text), encoding="utf-8")
 
-        self.assertEqual(self.hook("session-start", SESSION_A, source="resume"), {})
+        self.assertNotIn("## Pending handoff", json.dumps(self.hook("session-start", SESSION_A, source="resume")))
         self.assertTrue(handoff_file.is_file())
 
         envelope = self.hook("session-start", SESSION_B, source="clear")["hookSpecificOutput"]
@@ -84,7 +84,8 @@ class EndToEndTests(MemoryCase):
         self.assertFalse(handoff_file.exists())
         self.assertTrue((self.paths.handoffs_claimed_dir("api") / handoff_file.name).is_file())
 
-        self.assertEqual(self.hook("session-start", SESSION_C, source="startup"), {})
+        self.assertNotIn("## Pending handoff", json.dumps(self.hook("session-start", SESSION_C, source="startup")))
+        self.assertTrue((self.paths.handoffs_claimed_dir("api") / handoff_file.name).is_file())
 
         recap = self.hook("user-prompt-submit", SESSION_A, prompt="reload context")["hookSpecificOutput"]
         self.assertEqual(recap["hookEventName"], "UserPromptSubmit")

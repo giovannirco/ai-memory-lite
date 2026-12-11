@@ -123,6 +123,10 @@ The git subcommands it runs are:
 
 - `status --porcelain -z --untracked-files=all -- <paths>` (read only);
 - `rev-parse -q --verify HEAD` (read only);
+- `ls-tree -r -z HEAD -- <project folder>/` (read only), with `symbolic-ref -q HEAD` and
+  `show-ref --exists <ref>` (read only) to tell a repository with no commit yet; the session-start hook
+  runs it before it prints the brief, with a 0.8 second limit, to check which pages are committed and
+  unmodified. When it fails or overruns, the brief goes out without pages and the error is logged;
 - `add -- <files>`;
 - `commit -q -m <message> -- <files>`;
 - `reset -q -- <files>` and `rm --cached --ignore-unmatch -q -- <files>`, only to unstage the tool's
@@ -216,6 +220,7 @@ starts with `reload context`. Nothing is injected on any other event.
 | A hook never blocks or fails the agent | `tests/test_cli_hook.py::HookCommandTests::test_missing_config_prints_empty_and_exits_zero`, `tests/test_cli_hook.py::HookCommandTests::test_handler_exception`, `tests/test_cli_hook.py::HookCommandTests::test_deadline_during_handling_prints_empty`, `tests/test_cli_hook.py::HookCommandTests::test_handler_code_cannot_swallow_the_deadline`, `tests/test_cli_hook.py::HookCommandTests::test_session_start_prints_the_brief_before_the_commit_step`, `tests/test_hooks_finish.py::FinishEventTests::test_commit_is_skipped_when_too_little_time_is_left`, `tests/test_e2e_session.py::EndToEndTests::test_failures_print_empty_and_exit_zero` |
 | Failures are visible | `tests/test_hooks_handle.py::HandleEventTests::test_hook_error_shows_in_the_next_brief_once`, `tests/test_hooks_finish.py::FinishEventTests::test_skipped_files_are_logged`, `tests/test_cli_commands.py::StatusTests::test_status_reports_missing_git_repo`, `tests/test_cli_commands.py::StatusTests::test_error_log_path_and_unseen_count`, `tests/test_cli_commands.py::StatusTests::test_damaged_health_state_is_reported`, `tests/test_handoff_store.py::StoreTests::test_unreadable_entries_are_skipped_and_logged_once_each`, `tests/test_hooks_handle.py::HandleEventTests::test_broken_entries_in_open_handoffs_do_not_stop_the_brief`, `tests/test_hooks_handle.py::HandleEventTests::test_a_failed_handoff_selection_still_sends_the_health_lines`, `tests/test_hooks_finish.py::FinishEventTests::test_skips_and_timeouts_of_different_sessions_add_up_and_nothing_resets` |
 | A remote is detected without running git and reported | `tests/test_gitrepo.py::RepositoryTests::test_has_remote_reads_the_repository_config`, `tests/test_gitrepo.py::RepositoryTests::test_find_git_root_and_has_remote_start_no_process`, `tests/test_health.py::LinesTests::test_lines` |
+| Only committed, unmodified pages are injected | `tests/test_hooks_pages.py::BriefPagesWiringTests::test_brief_injects_committed_pages_only_and_reports_the_rest`, `tests/test_hooks_pages.py::BriefPagesWiringTests::test_a_committed_page_edited_by_hand_drops_out_again`, `tests/test_hooks_pages.py::BriefPagesWiringTests::test_without_a_git_repository_no_page_is_injected` |
 | A handoff is delivered once, never to its own session, and only when shown | `tests/test_handoff_store.py::StoreTests::test_many_processes_one_winner`, `tests/test_handoff_store.py::StoreTests::test_resumed_session_never_gets_its_own_handoff`, `tests/test_hooks_handle.py::HandleEventTests::test_handoff_left_out_of_a_small_brief_stays_open`, `tests/test_hooks_handle.py::HandleEventTests::test_the_claim_comes_after_errors_are_marked_seen_and_the_brief_is_recorded` |
 | The tool's own subagents are not captured | `tests/test_adapter_claude_code.py::ParseTests::test_own_jobs_are_dropped` |
 | Transcripts are never opened | `tests/test_adapter_claude_code.py::ParseTests::test_transcript_is_never_opened`, `tests/test_health.py::CoverageTests::test_uncaptured_transcript_is_counted_without_being_read` |
@@ -305,6 +310,18 @@ this. It never configures a remote, and when the memory repository or the work l
 (as seen in its `config` file; a remote added through `include.path` or `includeIf`, or a config file
 that cannot be read, is not detected) it
 says so in a health line of the brief and as `memory_has_remote: yes` in `aiml status`.
+
+**"Committed" is what the session brief treats as approved.** A page counts as committed and unmodified
+when `HEAD` holds that exact path as a regular file and the file's content equals that blob. The page
+commands and the terminal check stop the agent from approving a rule through `aiml`, and a rule file
+that is written but not committed, or changed after its commit, is never injected and is reported in the
+brief. But an agent with shell access can run `git add` and `git commit` inside the memory repository
+itself after writing a file under `_rules/` or `_slots/`; that page is then injected into later
+sessions. The tool cannot prevent this. The permission deny rules are a second layer and not a security
+boundary. Mitigation: commits made by the tool carry the author `ai-memory-lite` and the subjects
+`pending(<project>): approve <n>` or `page(<project>): …`; review
+`git log -- 'projects/*/_rules' 'projects/*/_slots'` in the memory folder and treat any other commit there
+as unapproved.
 
 **Redaction is best effort.** It matches known secret shapes (cloud and service tokens, private key
 blocks, keyed assignments such as `token=`, URLs with credentials, and the patterns you add in the
