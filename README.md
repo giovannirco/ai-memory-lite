@@ -3,14 +3,15 @@
 A Python tool, `aiml`, run as short-lived processes from AI coding agent hooks. It captures each
 session's events into redacted local files, writes a session page and a handoff after every turn, and
 injects a brief at session start. Durable pages (decisions, gotchas, rules and more) can be saved and
-searched from the command line; rules and pinned pages change only with a human's approval. Later plans
-add a daily work log and a queue of finished sessions for an agent to distill into proposed pages. All state is
+searched from the command line; rules and pinned pages change only with a human's approval. A daily work
+log keeps a day file and one task file per session in a second folder. A later plan adds a queue of
+finished sessions for an agent to distill into proposed pages. All state is
 plain files in local git folders. There is no server, no database, no network code and no
 third-party runtime dependency.
 
 ## What works now and what comes later
 
-Built so far (plans 01 to 03), for Claude Code:
+Built so far (plans 01 to 04), for Claude Code:
 
 - every prompt, tool result and reply in a captured repository is redacted and stored;
 - after every turn the session page and the session's handoff are rewritten, with no model call;
@@ -18,12 +19,16 @@ Built so far (plans 01 to 03), for Claude Code:
   committed rules, slots and pinned pages, and recently changed page titles;
 - after a compaction, and when you type `reload context`, the agent gets a recap of the session;
 - durable pages, with proposals for rules, slots and pinned pages that only you approve, at a terminal;
-- ranked full-text search over pages, captured sessions and Claude Code's built-in memory;
-- three skills for the agent: `memory-search`, `memory-save` and `memory-handoff`;
-- `aiml status`, `handoff`, `page`, `pending`, `search`, `recent`, `install` and `uninstall`.
+- ranked full-text search over pages, captured sessions, work log task files and Claude Code's
+  built-in memory;
+- the daily work log: a day file rewritten by code after every turn, one task file per session and day,
+  and a reminder on Stop that asks Claude Code to update the task file with the `memory-worklog` skill,
+  in the background;
+- four skills for the agent: `memory-search`, `memory-save`, `memory-handoff` and `memory-worklog`, and
+  the `memory-worklog` subagent;
+- `aiml status`, `handoff`, `page`, `pending`, `search`, `recent`, `worklog`, `install` and `uninstall`.
 
-Later plans add the daily work log (plan 04) and distillation of finished sessions into proposed pages
-that you approve (plan 05).
+A later plan adds distillation of finished sessions into proposed pages that you approve (plan 05).
 
 ## Requirements
 
@@ -50,8 +55,10 @@ that you approve (plan 05).
    ```
 
    Only repositories under a folder listed in `capture_roots` are captured. With no capture roots,
-   nothing is captured. `worklog_root` and `models` are used from plan 04 on. Other keys, all optional:
+   nothing is captured. Without `worklog_root` there is no work log. `models.worklog` is the model of the
+   `memory-worklog` subagent (1 to 100 letters, digits or `._:[]-`). Other keys, all optional:
    `brief_max_chars` (1500 to 9500, default 4000), `commit_interval_minutes` (default 10),
+   `worklog_min_new_events` (default 8) and `worklog_interval_minutes` (default 20) for the Stop reminder,
    `raw_retention_days` (default 0, keep forever), `redact_extra_patterns` (a list of
    `{"name": ..., "regex": ...}`), `redact_allowlist` (strings of 8 characters or more that are never
    redacted), `git_sign_commits` (default `false`) and `native_memory_dir` (where search finds Claude
@@ -71,17 +78,31 @@ that you approve (plan 05).
    in the brief and in `aiml status` when a remote exists. No git identity is needed: the tool commits as
    `ai-memory-lite <ai-memory-lite@localhost>`.
 
-4. Install the hooks, from a terminal:
+4. If you set `worklog_root`, make it a git repository that you control:
+
+   ```sh
+   mkdir -m 700 ~/work-log
+   git -C ~/work-log init
+   ```
+
+   The tool commits there with exact paths: the hooks name the day folders `YYYY/MM/DD` of today and
+   yesterday, and the `worklog` commands name the one file they wrote. What you have staged elsewhere in
+   that repository is never committed. If `worklog_root` has no git repository, the files are written
+   and nothing is committed. `worklog_root` may also lie inside the memory root's repository: the two
+   then share one commit lock, so their commits wait for each other, and nothing else is needed. Do
+   not put it under the memory root's `local/` folder, which is gitignored.
+
+5. Install the hooks, from a terminal:
 
    ```sh
    python3 aiml.py install --agent claude-code
    ```
 
-   It prints every change to `~/.claude/settings.json` and the three skills it writes under
-   `~/.claude/skills/`, and asks before applying anything. The hook commands use the absolute path of
-   the Python that ran `install`.
+   It prints every change to `~/.claude/settings.json`, the four skills it writes under
+   `~/.claude/skills/` and the `memory-worklog` subagent it writes under `~/.claude/agents/`, and asks
+   before applying anything. The hook commands use the absolute path of the Python that ran `install`.
 
-5. Check the result:
+6. Check the result:
 
    ```sh
    python3 aiml.py status
@@ -100,6 +121,18 @@ that you approve (plan 05).
   health lines when something needs attention. A delivered handoff moves to `handoffs/claimed/`.
 - **`reload context`.** Start a prompt with `reload context` to get a recap of the session so far. The
   same recap is injected automatically after a compaction.
+- **Day file.** With `worklog_root` set, `YYYY/MM/DD/_day.md` in the work log lists every captured
+  session of that local day (in `timezone`), by project: title, time, files touched and next steps. It
+  is rewritten by code in the finish step of every reply that ends a turn, after the hook has printed
+  its output, and at session end. The day folders of today and yesterday are committed at session start,
+  at session end and at most every `commit_interval_minutes` after a turn.
+- **Task file.** On Stop, when the session has at least `worklog_min_new_events` new prompts, tool
+  results and replies since its task file was last written, Claude Code is asked once to run the
+  `memory-worklog` skill in the background. It is asked again at most every `worklog_interval_minutes`.
+  The skill runs the `memory-worklog` subagent (model `models.worklog`), which runs
+  `aiml worklog context` and then `aiml worklog write` with the whole task file in a heredoc. The
+  tool redacts the text, sets the frontmatter and writes `YYYY/MM/DD/<slug>.md`, one file per session
+  and day, and commits it.
 
 ## The per-repository marker
 
@@ -134,11 +167,21 @@ All commands run as `python3 aiml.py <command>` from the checkout.
 - `pending list`, `pending show ID`, and `pending approve ID... | --all` and `pending reject ID... | --all`,
   each with `[--project KEY]`: review proposals. Approve and reject need a terminal and ask first.
 - `search QUERY [--kind KIND]... [--limit N] [--json] [--project KEY]`: ranked search over pages,
-  captured sessions and Claude Code's built-in memory.
+  captured sessions, the project's work log task files (kind `worklog`) and Claude Code's built-in
+  memory.
 - `recent [--limit N] [--project KEY]`: the most recently changed committed pages.
+- `worklog context --session ID [--project KEY]`: the session's task file and the events since it was
+  last written, as JSON inside the untrusted-history markers. Used by the `memory-worklog` subagent.
+- `worklog write --session ID --slug SLUG [--project KEY] [--date YYYY-MM-DD] [--file PATH]`: write the
+  session's task file from standard input, or from `--file PATH` at a terminal, and commit it. Used by
+  the `memory-worklog` subagent.
+- `worklog day [--date YYYY-MM-DD]`: rewrite and commit the day file of that day (default today).
+  The three `worklog` commands exit 1 when `worklog_root` is not set.
 - `install --agent claude-code [--yes]` and `uninstall --agent claude-code [--yes]`: both need a
   terminal; `--yes` only skips the question. `uninstall` restores `~/.claude/settings.json` to its bytes
   before the install when you have not changed it since, and otherwise removes only the tool's entries.
+  It also removes the skills and the `memory-worklog` subagent it wrote, and then the folders
+  `~/.claude/skills` and `~/.claude/agents` if nothing else is left in them.
 - `hook --agent claude-code --event EVENT`: called by Claude Code, not by you.
 
 ## Troubleshooting
@@ -146,8 +189,17 @@ All commands run as `python3 aiml.py <command>` from the checkout.
 - **Errors.** Hooks never fail the agent: on any error they print `{}`, exit 0 and append a line to
   `local/state/errors.log` in the memory root. The next brief says how many errors happened since the
   last one, and `aiml status` prints the log's path.
-- **Health lines.** The brief can also say that the memory repository has a remote, that the health
-  state is unreadable, or that recent Claude Code sessions in captured folders left no captured events.
+- **Work log commits.** When the hooks' work log commit times out or is skipped for lack of time three
+  times in a row, `local/state/errors.log` gets the line
+  `the work log commit has not run 3 times in a row`, and the next brief counts it as an error. A
+  commit by `worklog write` or `worklog day` that does not land is reported on one line of standard
+  error and logged; the file stays written.
+- **Too many work log reminders.** There is no separate switch. Raise `worklog_interval_minutes` (the
+  least time between two reminders) or `worklog_min_new_events` in the config, or remove `worklog_root`
+  to turn the whole work log off.
+- **Health lines.** The brief can also say that the memory or work log repository has a remote, that
+  the health state is unreadable, or that recent Claude Code sessions in captured folders left no
+  captured events.
   Run `aiml status` for details.
 - **Nothing is captured.** Check that the repository is under a capture root and has no marker with
   `"capture": false`, and that the config file is valid: without a valid config, hooks report the
