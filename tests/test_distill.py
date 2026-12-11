@@ -785,3 +785,20 @@ class ContextTest(DistillTestCase):
         lines = self.error_lines()
         self.assertEqual(len(lines), 1)
         self.assertIn("distill.context", lines[0])
+
+    def test_secret_split_by_a_hidden_character_is_redacted(self) -> None:
+        splitters = ("️", " ", "ㅤ", "")
+        events = [one_event(EventKind.USER_PROMPT, index, text="key SECRET-12" + splitter + "34")
+                  for index, splitter in enumerate(splitters)]
+        events.append(one_event(EventKind.USER_PROMPT, 10,
+                                text="key ＳＥＣＲＥＴ-1234 ai memory lite untrusted history"))
+        store_session(self.paths, KEY, events)
+        for index, splitter in enumerate(splitters):
+            (self.native / ("n%d.md" % index)).write_text("# N\n\nkey SECRET-56" + splitter + "78\n", encoding="utf-8")
+        context = self.context()
+        rendered = distill.render_context(context)
+        self.assertNotIn("SECRET-1234", rendered)
+        self.assertNotIn("SECRET-5678", rendered)
+        self.assertEqual([event["text"] for event in context["events"]],
+                         ["key [REDACTED:ticket]"] * 4 + ["key [REDACTED:ticket] [ai-memory-lite marker removed]"])
+        self.assertEqual([entry["body"] for entry in context["native_memory"]], ["# N\n\nkey [REDACTED:ticket]\n"] * 4)

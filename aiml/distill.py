@@ -441,7 +441,7 @@ def _cut(text: str, limit: int) -> str:
 
 
 def _clean(redactor: Redactor, text: str, limit: Optional[int] = None) -> str:
-    cleaned = _without_heredoc_delimiters(escape_untrusted(_printable(redactor.scrub(text))))
+    cleaned = _without_heredoc_delimiters(redactor.scrub(escape_untrusted(_printable(text))))
     return cleaned if limit is None else _cut(cleaned, limit)
 
 
