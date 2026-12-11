@@ -34,6 +34,11 @@ class InstallChange:
     old_text: Optional[str]
 
 
+@dataclass(frozen=True)
+class FolderRemoval(InstallChange):
+    pass
+
+
 class Adapter(Protocol):
     name: str
 
@@ -64,9 +69,14 @@ def read_current_text(path: Path) -> Optional[str]:
 def apply_changes(changes: Sequence[InstallChange]) -> None:
     """Check that no target changed since planning, then write or delete each in order; equal text is left as is."""
     for change in changes:
+        if isinstance(change, FolderRemoval):
+            continue
         if read_current_text(change.path) != change.old_text:
             raise InstallError(f"{change.path} changed after the plan was made; nothing was changed")
     for change in changes:
+        if isinstance(change, FolderRemoval):
+            _remove_empty_folder(change.path)
+            continue
         if change.new_text is not None and change.new_text == change.old_text:
             continue
         if change.new_text is not None:
@@ -80,6 +90,12 @@ def apply_changes(changes: Sequence[InstallChange]) -> None:
         parent = change.path.parent
         if parent.is_dir() and not any(parent.iterdir()):
             parent.rmdir()
+
+
+def _remove_empty_folder(path: Path) -> None:
+    if path.is_symlink() or not path.is_dir() or any(path.iterdir()):
+        return
+    path.rmdir()
 
 
 def get_adapter(name: str) -> Adapter:

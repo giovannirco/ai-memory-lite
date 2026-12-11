@@ -5,9 +5,16 @@ import json
 import re
 import shlex
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from aiml.adapters.base import AdapterError, ForeignHooksError, InstallChange, InstallError, read_current_text
+from aiml.adapters.base import (
+    AdapterError,
+    FolderRemoval,
+    ForeignHooksError,
+    InstallChange,
+    InstallError,
+    read_current_text,
+)
 from aiml.brief import INJECTION_HARD_CAP
 from aiml.event import SESSION_ID_PATTERN, Event, EventKind
 
@@ -115,6 +122,18 @@ def _accepted_hashes(change: InstallChange) -> List[str]:
 
 def _is_command_prefix(value: Any) -> bool:
     return isinstance(value, str) and re.fullmatch(COMMAND_PREFIX_PATTERN, value) is not None
+
+
+def _left_empty(folder: Path, deleted: Set[Path]) -> bool:
+    for entry in folder.iterdir():
+        if entry in deleted:
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            return False
+        contents = list(entry.iterdir())
+        if not contents or not all(item in deleted for item in contents):
+            return False
+    return True
 
 
 def _is_installed_name(name: str) -> bool:
@@ -607,6 +626,10 @@ class ClaudeCodeAdapter:
             changes.append(self._restore_settings(manifest, settings_text))
         for entry in manifest["files"]:
             changes.append(self._file_removal(Path(entry["path"]), entry["sha256"], ""))
+        deleted = {change.path for change in changes if change.new_text is None}
+        for folder in (self.claude_dir / "skills", self.claude_dir / "agents"):
+            if self._symlink_below_claude(folder) is None and folder.is_dir() and _left_empty(folder, deleted):
+                changes.append(FolderRemoval(folder, f"delete the empty folder {folder}", None, None))
         backup_text = read_current_text(self.backup_path)
         if backup_text is not None:
             changes.append(InstallChange(self.backup_path, f"delete {self.backup_path}", None, backup_text))

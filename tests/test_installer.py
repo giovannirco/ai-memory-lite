@@ -173,6 +173,23 @@ class InstallerTests(MemoryCase):
         self.uninstall()
         self.assertFalse((self.claude / "skills" / "memory-demo").exists())
         self.assertFalse((self.claude / "agents" / "memory-worklog.md").exists())
+        self.assertFalse((self.claude / "skills").exists())
+        self.assertFalse((self.claude / "agents").exists())
+        self.assertTrue(self.claude.is_dir())
+
+    def test_uninstall_keeps_skills_and_agents_folders_that_hold_other_files(self) -> None:
+        self.write_template("skills/claude-code/memory-demo/SKILL.md.tmpl")
+        self.write_template("agents/claude-code/memory-worklog.md.tmpl")
+        self.install()
+        theirs = self.claude / "skills" / "theirs" / "SKILL.md"
+        theirs.parent.mkdir()
+        theirs.write_text("theirs", encoding="utf-8")
+        (self.claude / "agents" / "theirs").mkdir()
+        self.uninstall()
+        self.assertEqual(theirs.read_text(encoding="utf-8"), "theirs")
+        self.assertTrue((self.claude / "agents" / "theirs").is_dir())
+        self.assertFalse((self.claude / "skills" / "memory-demo").exists())
+        self.assertFalse((self.claude / "agents" / "memory-worklog.md").exists())
 
     def test_someone_elses_skill_is_not_overwritten(self) -> None:
         template = self.tool / "skills" / "claude-code" / "memory-demo" / "SKILL.md.tmpl"
