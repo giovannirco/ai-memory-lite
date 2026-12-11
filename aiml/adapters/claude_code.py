@@ -278,6 +278,13 @@ def _is_foreign(command: str) -> bool:
     return "hook" in words and any(word.rsplit("/", 1)[-1] == "ai-memory" for word in words)
 
 
+def is_memory_hook_command(command: str) -> bool:
+    """True when a hook command runs another memory system or any copy of this tool's aiml.py."""
+    if _is_foreign(command):
+        return True
+    return any(word.rsplit("/", 1)[-1].lower() == "aiml.py" for word in _command_words(command))
+
+
 def _object_member(container: Dict[str, Any], key: str, path: Path) -> Dict[str, Any]:
     value = container.setdefault(key, {})
     if not isinstance(value, dict):

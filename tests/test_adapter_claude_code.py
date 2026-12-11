@@ -7,7 +7,7 @@ from typing import Any, Dict
 from unittest import mock
 
 from aiml.adapters.base import AdapterError, get_adapter
-from aiml.adapters.claude_code import HOOK_EVENTS, ClaudeCodeAdapter
+from aiml.adapters.claude_code import HOOK_EVENTS, ClaudeCodeAdapter, is_memory_hook_command
 from aiml.event import Event, EventKind, event_from_json, event_to_json
 from aiml.hooks import HookResult
 
@@ -165,6 +165,20 @@ class ParseTests(unittest.TestCase):
                        [{"type": "text", "text": 7}], ["hello"]):
             self.assertIsNone(self.parse("user-prompt-submit", prompt=prompt), repr(prompt))
         self.assert_round_trips(self.parse("user-prompt-submit", prompt=[{"type": "text", "text": "hello"}, "junk"]))
+
+
+class MemoryHookCommandTests(unittest.TestCase):
+    def test_memory_hook_commands(self) -> None:
+        for command in ("/opt/bin/ai-memory hook --event stop", '"/opt/x/ai-memory" hook', "ai-memory  hook",
+                        "ai-memory\thook", "bash -c '/opt/bin/ai-memory hook --event stop'",
+                        "/usr/bin/python3 /x/AIML.PY hook --event stop", "/usr/bin/python3 '/opt/a b/aiml.py' hook",
+                        "export DAILY_WORK_DIR=/w; /w/stop.sh"):
+            self.assertTrue(is_memory_hook_command(command), command)
+
+    def test_other_commands(self) -> None:
+        for command in ("echo done", "/opt/ai-memory-tools/notify hook", "/opt/bin/ai-memory status",
+                        "/usr/bin/python3 /x/aiml.pyc hook", "cat notes-aiml.py.txt"):
+            self.assertFalse(is_memory_hook_command(command), command)
 
 
 class RenderTests(unittest.TestCase):
