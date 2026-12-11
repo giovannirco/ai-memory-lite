@@ -71,6 +71,8 @@ class RenderTests(unittest.TestCase):
              "rate_limits": None, "pr": {"number": None}, "thinking": None, "session_id": None},
             {"model": "x", "context_window": {"used_percentage": "50"}, "cost": {"total_cost_usd": "3"},
              "pr": {"number": True}, "rate_limits": {"five_hour": 5}, "effort": {"level": 3}},
+            {"context_window": {"used_percentage": 10 ** 400, "total_input_tokens": float("nan")},
+             "cost": {"total_cost_usd": 10 ** 400}, "rate_limits": {"five_hour": {"resets_at": -10 ** 400}}},
             None, [], "text",
         )
         for payload in payloads:

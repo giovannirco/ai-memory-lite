@@ -14,6 +14,7 @@ from aiml.adapters.base import apply_changes
 from aiml.adapters.claude_code import ClaudeCodeAdapter
 from aiml.config import ProjectSettings
 from aiml.event import event_to_json
+from aiml.hooks import handle_event
 from aiml.storage import ensure_memory_root, write_json_atomic
 from tests import support
 from tests.builders import SID, MemoryCase, prompt, reply, tool
@@ -149,6 +150,19 @@ class SegmentTests(MemoryCase):
         handoffs.mkdir(parents=True)
         (handoffs / "h.md").write_text("x", encoding="utf-8")
         self.assertEqual(self.segment(), "◆api ●6 now ✓ ⌕2 ⇄1 ⚠1")
+
+    def test_a_memory_read_captured_by_the_hooks_is_counted(self) -> None:
+        adapter = ClaudeCodeAdapter(home=self.home, policy_files=[])
+        payloads = (("session-start", {"source": "startup"}),
+                    ("post-tool-use", {"tool_name": "Bash", "tool_input": {"command": "aiml search x"},
+                                       "tool_response": {"stdout": MARKER + "\n1. hit", "stderr": "",
+                                                         "interrupted": False, "isImage": False}}),
+                    ("post-tool-use", {"tool_name": "Bash", "tool_input": {"command": "ls"},
+                                       "tool_response": {"stdout": "a.txt", "stderr": ""}}))
+        for name, fields in payloads:
+            event = adapter.parse(name, dict({"session_id": SID, "cwd": str(self.repo)}, **fields), STAMP)
+            handle_event(event, self.config)
+        self.assertEqual(self.segment(), "◆api ●3 now ✓ ⌕1")
 
     def test_a_failing_part_is_left_out(self) -> None:
         self.write_state(brief_shown=True)
