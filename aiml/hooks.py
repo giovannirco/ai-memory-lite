@@ -272,15 +272,19 @@ def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], st
     lines += unapproved + _unreadable_pending_lines(paths, key)
     inputs = BriefInputs(lines, None, pinned, titles, _distill_queue_len(paths), pending_count,
                          _brief_instructions(paths, state))
-    with_handoff = [(candidate, compose_brief(dataclasses.replace(inputs, handoff=candidate), config.brief_max_chars))
-                    for candidate in candidates]
+    first = _with_handoff(inputs, candidates[0], config) if candidates else ""
     without_handoff = compose_brief(inputs, config.brief_max_chars)
     health.mark_errors_seen(paths)
     update_json(state_file, {"brief_shown": True})
-    for candidate, text in with_handoff:
+    for index, candidate in enumerate(candidates):
+        text = first if index == 0 else _with_handoff(inputs, candidate, config)
         if brief_includes_handoff(text) and _claim(paths, candidate):
             return text
     return without_handoff
+
+
+def _with_handoff(inputs: BriefInputs, handoff: Handoff, config: Config) -> str:
+    return compose_brief(dataclasses.replace(inputs, handoff=handoff), config.brief_max_chars)
 
 
 def _tool_lines_only(paths: MemoryPaths, config: Config) -> str:
