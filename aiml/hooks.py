@@ -6,9 +6,9 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
-from aiml import capture, gitrepo, health, pages, worklog
+from aiml import capture, distill, gitrepo, health, pages, worklog
 from aiml.brief import INJECTION_HARD_CAP, BriefInputs, brief_includes_handoff, compose_brief
 from aiml.config import Config
 from aiml.event import Event, EventKind, parse_ts
@@ -30,8 +30,10 @@ PAGES_GIT_TIMEOUT_SECONDS = 0.8
 RECENT_TITLES_SHOWN = 10
 HANDOFF_ATTEMPTS = 3
 PAGES_MIN_SECONDS = 0.6
+SWEEP_MAX_SECONDS = 0.3
 
 Committed = Dict[str, Tuple[str, str]]
+T = TypeVar("T")
 
 _RELOAD_CONTEXT = re.compile(r"^\s*reload context(?!\w)", re.IGNORECASE)
 
@@ -198,6 +200,8 @@ def _route(event: Event, ignored: bool, identity: ProjectIdentity, state: Dict[s
     if event.kind is EventKind.SESSION_START:
         capture.append_event(paths, key, event)
         _prune(paths, config, now)
+        stop_at = time.monotonic() + SWEEP_MAX_SECONDS
+        _guard(paths, "distill.sweep", lambda: distill.sweep_idle_sessions(paths, config, now, stop_at=stop_at), 0)
         if event.source == "compact":
             return HookResult(inject=_compact_text(paths, key, event, now, deadline))
         return HookResult(inject=_brief(paths, key, event, state, state_file, config, now, deadline))
@@ -267,11 +271,11 @@ def _brief(paths: MemoryPaths, key: str, event: Event, state: Dict[str, Any], st
     titles = _recent_titles(paths, key, now, committed) if _page_time(deadline, skipped, "titles") else ()
     pending_count, unreadable = _pending_counts(paths, key, deadline, skipped)
     _log_skipped(paths, skipped)
+    waiting = _distill_queue_len(paths, now)
     lines = tuple(health.health_lines(paths, config, _has_remote(config.memory_root),
                                       _has_remote(config.worklog_root)))
     lines += unapproved + unreadable
-    inputs = BriefInputs(lines, None, pinned, titles, _distill_queue_len(paths), pending_count,
-                         _brief_instructions(paths, state))
+    inputs = BriefInputs(lines, None, pinned, titles, waiting, pending_count, _brief_instructions(waiting))
     first = _with_handoff(inputs, candidates[0], config) if candidates else ""
     without_handoff = compose_brief(inputs, config.brief_max_chars)
     health.mark_errors_seen(paths)
@@ -403,22 +407,55 @@ def _pending_counts(paths: MemoryPaths, project_key: str, deadline: Optional[flo
     return readable, (line,) if line is not None else ()
 
 
-def _distill_queue_len(paths: MemoryPaths) -> int:
-    return 0
+def _guard(paths: MemoryPaths, where: str, action: Callable[[], T], fallback: T) -> T:
+    try:
+        return action()
+    except Exception as error:
+        health.log_error(paths, where, error)
+        return fallback
 
 
-def _brief_instructions(paths: MemoryPaths, state: Dict[str, Any]) -> Tuple[str, ...]:
-    return ()
+def _distill_queue_len(paths: MemoryPaths, now: datetime) -> int:
+    return _guard(paths, "distill.count", lambda: distill.waiting_count(paths, now), 0)
+
+
+def _brief_instructions(queue_len: int) -> Tuple[str, ...]:
+    text = distill.brief_instruction(queue_len)
+    return (text,) if text is not None else ()
+
+
+def _enqueue_for_distill(event: Event, state: Dict[str, Any], events: Sequence[Event], config: Config,
+                         paths: MemoryPaths) -> bool:
+    already = distill.events_seen(paths, event.session_id)
+    if not distill.should_enqueue(events, config, already):
+        return False
+    return distill.enqueue(paths, state["project_key"], event.session_id, event.ts)
+
+
+def _distill_stop_reason(event: Event, state: Dict[str, Any], paths: MemoryPaths) -> Optional[str]:
+    if event.stop_hook_active or event.subagent_id is not None:
+        return None
+    state_file = paths.session_state_file(event.session_id)
+    fresh = read_json(state_file, {})
+    if fresh.get("distill_requested") is True:
+        return None
+    reason = distill.stop_check(fresh, distill.waiting_count(paths, parse_ts(event.ts)))
+    if reason is not None:
+        update_json(state_file, {"distill_requested": True})
+    return reason
 
 
 def _after_turn(event: Event, state: Dict[str, Any], events: List[Event], config: Config,
                 paths: MemoryPaths) -> Optional[str]:
-    return _worklog_stop_reason(event, state, events, config, paths)
+    reason = _worklog_stop_reason(event, state, events, config, paths)
+    if reason is not None:
+        return reason
+    return _guard(paths, "distill.stop", lambda: _distill_stop_reason(event, state, paths), None)
 
 
 def _after_session_end(event: Event, state: Dict[str, Any], events: List[Event], config: Config,
                        paths: MemoryPaths) -> None:
-    return None
+    _guard(paths, "distill.enqueue", lambda: _enqueue_for_distill(event, state, events, config, paths), False)
 
 
 def _finish_extra(event: Event, state: Dict[str, Any], config: Config, paths: MemoryPaths, deadline: float) -> None:
