@@ -8,7 +8,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
-from typing import List, Sequence
+from typing import List, Optional, Sequence
 from unittest import mock
 
 from aiml import gitrepo
@@ -67,6 +67,10 @@ for arg in "$@"; do
 done
 exec "$AIML_REAL_GIT" "$@"
 """
+
+
+class HookDeadline(BaseException):
+    pass
 
 
 def real_git() -> str:
@@ -1164,6 +1168,62 @@ class CommitPathsTests(unittest.TestCase):
         self.assertFalse(self.pending_record().exists())
         self.assertTrue(self.commit().committed)
 
+    def test_an_add_interrupted_by_the_hook_deadline_is_recorded_and_unstaged_by_the_next_call(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        before = self.head()
+        real_wait = subprocess.Popen.wait
+
+        def interrupted(process: "subprocess.Popen[bytes]", timeout: Optional[float] = None) -> int:
+            if "add" in process.args:
+                raise HookDeadline()
+            return real_wait(process, timeout)
+
+        with mock.patch.object(gitrepo, "_LEFT_RUNNING", []) as left_running:
+            with mock.patch.object(subprocess.Popen, "wait", interrupted), self.assertRaises(HookDeadline):
+                self.commit()
+            self.assertEqual(len(left_running), 1)
+            self.assertIn("add", left_running[0].args)
+            self.assertEqual(left_running[0].wait(), 0)
+            self.assertEqual(json.loads(self.pending_record().read_text(encoding="utf-8")),
+                             {"clean_before": ["projects/acme-api/sessions/a.md"], "head_before": before,
+                              "paths": ["projects/acme-api/sessions/a.md"]})
+            self.assertEqual(self.staged(self.repo), ["projects/acme-api/sessions/a.md"])
+
+            class FlagEverything(Redactor):
+                def find(self, text: str) -> list:
+                    return ["finding"]
+
+            result = self.commit(redactor=FlagEverything())
+            self.assertEqual(result.unstaged_files, ("projects/acme-api/sessions/a.md",))
+            self.assertEqual(self.staged(self.repo), [])
+            self.assertFalse(self.pending_record().exists())
+            self.assertEqual(left_running, [])
+
+    def test_a_commit_interrupted_by_the_hook_deadline_is_recorded_and_unstaged_by_the_next_call(self) -> None:
+        write_atomic(self.sessions / "a.md", "v1")
+        before = self.head()
+        real_run_git = gitrepo._run_git
+
+        def interrupted(repo_root: Path, args: Sequence[str], timeout: float, sign: bool = False) -> str:
+            if args[0] == "commit":
+                raise HookDeadline()
+            return real_run_git(repo_root, args, timeout, sign)
+
+        with mock.patch("aiml.gitrepo._run_git", interrupted), self.assertRaises(HookDeadline):
+            self.commit()
+        self.assertEqual(json.loads(self.pending_record().read_text(encoding="utf-8")),
+                         {"clean_before": ["projects/acme-api/sessions/a.md"], "head_before": before,
+                          "paths": ["projects/acme-api/sessions/a.md"]})
+        self.assertEqual(self.staged(self.repo), ["projects/acme-api/sessions/a.md"])
+
+        class FlagEverything(Redactor):
+            def find(self, text: str) -> list:
+                return ["finding"]
+
+        self.assertEqual(self.commit(redactor=FlagEverything()).unstaged_files, ("projects/acme-api/sessions/a.md",))
+        self.assertEqual(self.staged(self.repo), [])
+        self.assertFalse(self.pending_record().exists())
+
 
 class CommittedBlobsTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1466,6 +1526,31 @@ class CommitContentsRecoveryTests(unittest.TestCase):
         with mock.patch("aiml.gitrepo._run_git", side_effect=slow_ref):
             self.assertEqual(self.commit({self.page: b"v2\n"}), CommitResult(False, "timeout"))
         self.assertTrue(self.record().exists())
+        self.assertEqual(self.cached_diff().split(), ["projects/a/notes/x.md"])
+        other = self.page.parent / "y.md"
+        other.write_bytes(b"y\n")
+        self.assertEqual(self.commit({other: b"y\n"}), CommitResult(True, "committed"))
+        self.assertFalse(self.record().exists())
+        self.assertEqual(self.cached_diff(), "")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_an_update_ref_interrupted_by_the_hook_deadline_is_recorded_and_reconciled(self) -> None:
+        self.page.write_bytes(b"v1\n")
+        self.commit({self.page: b"v1\n"})
+        before = git(self.repo, "rev-parse", "HEAD").strip()
+        real_run = gitrepo._run_git
+
+        def interrupted(repo_root: Path, args: Sequence[str], *rest: object, **kwargs: object) -> str:
+            output = real_run(repo_root, args, *rest, **kwargs)
+            if args[0] == "update-ref":
+                raise HookDeadline()
+            return output
+
+        self.page.write_bytes(b"v2\n")
+        with mock.patch("aiml.gitrepo._run_git", side_effect=interrupted), self.assertRaises(HookDeadline):
+            self.commit({self.page: b"v2\n"})
+        self.assertEqual(json.loads(self.record().read_text(encoding="utf-8")),
+                         {"head_before": before, "paths": ["projects/a/notes/x.md"]})
         self.assertEqual(self.cached_diff().split(), ["projects/a/notes/x.md"])
         other = self.page.parent / "y.md"
         other.write_bytes(b"y\n")

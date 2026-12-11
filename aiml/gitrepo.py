@@ -156,6 +156,9 @@ def _wait_for_write(process: "subprocess.Popen[bytes]", errors: IO[bytes], timeo
     except subprocess.TimeoutExpired as err:
         _LEFT_RUNNING.append(process)
         raise _GitStillRunning("git " + name + " is still running and is left to finish") from err
+    except BaseException:
+        _LEFT_RUNNING.append(process)
+        raise
     if returncode != 0:
         errors.seek(0)
         raise GitError("git " + name + " failed: " + errors.read().decode("utf-8", errors="replace").strip())
@@ -535,6 +538,11 @@ def _commit_contents_locked(root: Path, git_dir: Path, contents: Mapping[str, Op
         except _GitStillRunning:
             _record_contents_left_running(record_file, head, sorted(kept))
             return CommitResult(False, "timeout", skipped)
+        except GitError:
+            raise
+        except BaseException:
+            _record_contents_left_running(record_file, head, sorted(kept))
+            raise
     except _GitTimeout:
         return CommitResult(False, "timeout", skipped)
     except GitError:
@@ -732,6 +740,11 @@ def _commit_locked(root: Path, pathspecs: Sequence[Path], message: str, redactor
         return CommitResult(False, "timeout", skipped)
     except _GitTimeout:
         return CommitResult(False, "timeout", skipped)
+    except GitError:
+        raise
+    except BaseException:
+        _record_left_running(record_file, head_before, staged, clean_before)
+        raise
     tracked = [rel for rel in files if codes[rel] not in ("AD", "RD", "CD")]
     if not tracked:
         return CommitResult(False, "nothing", skipped)
@@ -748,6 +761,9 @@ def _commit_locked(root: Path, pathspecs: Sequence[Path], message: str, redactor
         return CommitResult(False, "timeout", skipped)
     except GitError:
         _unstage(root, clean_before, head_before, deadline)
+        raise
+    except BaseException:
+        _record_left_running(record_file, head_before, tracked, clean_before)
         raise
     if not complete:
         return CommitResult(True, "partial", skipped)
