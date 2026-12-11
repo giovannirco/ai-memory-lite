@@ -326,7 +326,7 @@ def propose(paths: MemoryPaths, project_key: str, target: str, action: str, page
         raise PageError("a proposal needs a reason")
     if session_id is not None and re.fullmatch(SESSION_ID_PATTERN, session_id) is None:
         raise PageError(f"invalid session id: {session_id}")
-    scrubbed = _scrub_page(page, redactor) if page is not None else None
+    scrubbed = _normalised_line_endings(_scrub_page(page, redactor)) if page is not None else None
     meta: Dict[str, Any] = dict(scrubbed.meta) if scrubbed is not None else {}
     meta.update({"pending_target": target, "pending_action": action, "pending_reason": clean_reason,
                  "pending_created": now})
@@ -337,6 +337,10 @@ def propose(paths: MemoryPaths, project_key: str, target: str, action: str, page
     pending_file = _guarded_file(paths.project_dir(project_key), _PENDING_FOLDER, f"{proposal_id}.md")
     write_atomic(pending_file, text)
     return Proposal(proposal_id, target, action, clean_reason, session_id, now, scrubbed)
+
+
+def _normalised_line_endings(page: Page) -> Page:
+    return Page(page.path, page.meta, page.body.replace("\r\n", "\n").replace("\r", "\n"))
 
 
 def append_log(paths: MemoryPaths, project_key: str, ts: str, action: str, title: str) -> None:

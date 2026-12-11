@@ -560,3 +560,13 @@ class PendingRulingTests(unittest.TestCase):
             (self.fx.project_dir() / "log-2026-12.md").read_text(encoding="utf-8"),
             "## [2026-12-10T14:03:22Z] create | B\n## [2026-12-10T14:03:22Z] create | A\n",
         )
+
+    def test_propose_normalises_line_endings(self) -> None:
+        proposal = self._propose("_rules/crlf.md", "Crlf", "one\r\ntwo\rthree\n")
+        pending_file = self.fx.project_dir() / "_pending" / "_rules--crlf.md"
+        self.assertNotIn(b"\r", pending_file.read_bytes())
+        self.assertEqual(proposal.page, Page("_rules/crlf.md", {"title": "Crlf"}, "one\ntwo\nthree\n"))
+        self.assertEqual([item.id for item in pages.list_pending(self.fx.paths, self.fx.key)], ["_rules--crlf"])
+        pages.approve(self.fx.paths, self.fx.key, ["_rules--crlf"], NOW)
+        self.assertEqual((self.fx.project_dir() / "_rules" / "crlf.md").read_bytes(),
+                         b"---\ntitle: Crlf\n---\n\none\ntwo\nthree\n")
