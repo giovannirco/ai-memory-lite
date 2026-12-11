@@ -25,6 +25,7 @@ _CLI_NAMES = frozenset(cli for _, cli in HOOK_EVENTS)
 _INJECT_LABELS = {"session-start": "SessionStart", "user-prompt-submit": "UserPromptSubmit"}
 _SOURCE_KEYS = {"session-start": "source", "pre-compact": "trigger", "session-end": "reason"}
 _HAND_BACK_PREFIXES = ("<agent-message ", "<agent-message>")
+_HAND_BACK_TOOL = "SubagentHandback"
 SAFE_PATH_PATTERN = r"[A-Za-z0-9_./+@-]+"
 _SAFE_ABSOLUTE_PATTERN = r"/[A-Za-z0-9_./+@-]*"
 COMMAND_PREFIX_PATTERN = rf"{_SAFE_ABSOLUTE_PATTERN} {_SAFE_ABSOLUTE_PATTERN}/aiml\.py"
@@ -406,6 +407,9 @@ class ClaudeCodeAdapter:
         file_path = _string_or_none(tool_input.get("file_path")) if isinstance(tool_input, dict) else None
         succeeded = event_name == "post-tool-use"
         text = _tool_text(payload.get("tool_response") if succeeded else payload.get("error"))
+        report = tool_input.get("message") if isinstance(tool_input, dict) else None
+        if tool == _HAND_BACK_TOOL and isinstance(report, str):
+            text = report
         return Event(kind=EventKind.TOOL_RESULT, tool=tool[:LABEL_MAX_CHARS], tool_ok=succeeded, file_path=file_path,
                      text=text, **fields)
 

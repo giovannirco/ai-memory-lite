@@ -64,6 +64,23 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(self.parse("post-tool-use-subagent"), expected(
             EventKind.TOOL_RESULT, tool="Grep", tool_ok=True, text="src/login.py:12", subagent_id="agent-abc123"))
 
+    def handback(self, **changes: Any) -> Any:
+        return self.adapter.parse("post-tool-use", fixture("post-tool-use-subagent-handback", **changes), NOW)
+
+    def test_subagent_handback_keeps_the_report(self) -> None:
+        self.assertEqual(self.handback(), expected(
+            EventKind.TOOL_RESULT, tool="SubagentHandback", tool_ok=True, subagent_id="agent-abc123",
+            text="I ran `echo hi-from-subagent` and it printed:\n\nhi-from-subagent"))
+
+    def test_subagent_handback_without_a_string_message_uses_the_response(self) -> None:
+        for tool_input in ({}, {"message": 7}, {"message": None}, "not a dict"):
+            self.assertEqual(self.handback(tool_input=tool_input).text,
+                             '{"message":"Report delivered to your caller.","success":true}', repr(tool_input))
+
+    def test_message_input_of_other_tools_is_not_the_text(self) -> None:
+        self.assertEqual(self.parse("post-tool-use", tool_input={"message": "MARK"}).text,
+                         '{"filePath":"/w/api/src/login.py","success":true}')
+
     def test_own_jobs_are_dropped(self) -> None:
         self.assertIsNone(self.parse("stop-own-job"))
         self.assertIsNone(self.parse("post-tool-use-subagent", agent_type="memory-distill"))
