@@ -62,7 +62,7 @@ class PageCommandTests(unittest.TestCase):
     def test_read_strips_control_and_bidi_characters(self) -> None:
         self.fx.put("notes/raw.md", "---\ntitle: Raw\n---\n\nBefore\x1b[2Jafter \u202eevil\x07 end\n")
         code, out, _ = run_main("page", "read", "notes/raw.md")
-        self.assertEqual((code, out), (0, wrap_untrusted("---\ntitle: Raw\n---\n\nBefore[2Jafter evil end\n") + "\n"))
+        self.assertEqual((code, out), (0, wrap_untrusted("---\ntitle: Raw\n---\n\nBeforeafter evil end\n") + "\n"))
 
     def test_read_redacts_a_secret_joined_by_cleaning(self) -> None:
         self.fx.put("notes/split.md", "---\ntitle: Split\n---\n\nkey hun\ufe0fter2-ABCD\n")
@@ -1056,7 +1056,7 @@ class SearchOutputSafetyTests(unittest.TestCase):
             for forbidden in ("\x1b", "\\u001b", "\u200b", "\\u200b", "\x7f", "\\u007f", "\x85", "\\u0085"):
                 self.assertNotIn(forbidden, out)
         hit = wrapped_json(self, out)[0]
-        self.assertEqual((hit["title"], hit["snippet"]), ("Ze[2Kbra", "zebra[8m stripes"))
+        self.assertEqual((hit["title"], hit["snippet"]), ("Zebra", "zebra stripes"))
 
     def test_secret_joined_by_cleaning_is_redacted_in_both_forms(self) -> None:
         self.fx.put("notes/split.md", "---\ntitle: zebra hun\u2028ter2-ABCD\n---\n\nzebra hun\ufe0fter2-WXYZ\n")

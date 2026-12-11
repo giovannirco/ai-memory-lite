@@ -9,15 +9,14 @@ import signal
 import stat
 import sys
 import time
-import unicodedata
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from aiml import capture, distill, gitrepo, health, pages, worklog
+from aiml import agent_text, capture, distill, gitrepo, health, pages, worklog
 from aiml.adapters.base import ForeignHooksError, InstallChange, InstallError, apply_changes, get_adapter
 from aiml.adapters.claude_code import is_memory_hook_command
-from aiml.brief import IGNORABLE_CODE_POINTS, escape_untrusted, wrap_untrusted
+from aiml.brief import escape_untrusted, wrap_untrusted
 from aiml.config import Config, ConfigError, load_config
 from aiml.event import SESSION_ID_PATTERN, Event, parse_ts, utc_now
 from aiml.frontmatter import FrontmatterError, parse_frontmatter
@@ -45,8 +44,6 @@ _PAGE_NEEDS_TERMINAL = "page --file and other projects need a terminal"
 _WORKLOG_NEEDS_TERMINAL = "worklog --file needs a terminal"
 _WORKLOG_NOT_CONFIGURED = "work log is not configured (set worklog_root)"
 _HEREDOC_DELIMITER = "AIML_TASK"
-_DELIMITER_REPLACEMENT = "[AIML_TASK]"
-_HIDDEN_OR_SURROGATE = pages.HIDDEN_CATEGORIES + ("Cs",)
 _FRONTMATTER_LINE = re.compile(r"^line (\d+):")
 COMMIT_TIMEOUT_SECONDS = 10.0
 LOCK_RETRY_SECONDS = 5.0
@@ -590,17 +587,8 @@ def _is_interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def _printable(text: str) -> str:
-    return "".join(character for character in text if character in pages.ALLOWED_CONTROLS or (
-        ord(character) not in IGNORABLE_CODE_POINTS and unicodedata.category(character) not in _HIDDEN_OR_SURROGATE))
-
-
-def _agent_text(text: str, redactor: Redactor) -> str:
-    return redactor.scrub(escape_untrusted(_printable(text)))
-
-
 def _print_untrusted(text: str) -> None:
-    sys.stdout.write(wrap_untrusted(_printable(text)) + "\n")
+    sys.stdout.write(wrap_untrusted(agent_text.printable(text)) + "\n")
 
 
 def _field_lines(item: Any) -> List[str]:
@@ -749,7 +737,7 @@ def _pending_approve(config: Config, paths: MemoryPaths, key: str, parsed: argpa
     for proposal in chosen:
         diff = _shown_diff(paths, key, proposal)
         block = _proposal_block(proposal, diff, _snapshot_not_committed(paths, key, proposal))
-        if escape_untrusted(_printable(block)) != block:
+        if escape_untrusted(agent_text.printable(block)) != block:
             raise _not_shown_exactly(proposal.id)
         shown.append((block, _count_line(proposal.id, diff)))
     if not _show_and_ask("approve", shown):
@@ -840,7 +828,7 @@ def _run_page_action(config: Config, parsed: argparse.Namespace) -> int:
             return 2
     if parsed.action == "read":
         redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
-        sys.stdout.write(wrap_untrusted(_agent_text(_page_text(paths, key, parsed.path), redactor)) + "\n")
+        sys.stdout.write(wrap_untrusted(agent_text.for_agent(_page_text(paths, key, parsed.path), redactor)) + "\n")
         return 0
     if parsed.action == "write":
         return _page_write(config, paths, key, parsed)
@@ -868,9 +856,9 @@ def _single_line(text: str) -> str:
 
 
 def _clean_hit(hit: SearchHit, redactor: Redactor) -> Dict[str, Any]:
-    return {"source": _agent_text(hit.source, redactor), "path": _agent_text(hit.path, redactor),
-            "title": _agent_text(hit.title, redactor), "kind": _agent_text(hit.kind, redactor),
-            "score": hit.score, "snippet": _agent_text(hit.snippet, redactor)[:_SNIPPET_MAX_CHARS]}
+    return {"source": agent_text.for_agent(hit.source, redactor), "path": agent_text.for_agent(hit.path, redactor),
+            "title": agent_text.for_agent(hit.title, redactor), "kind": agent_text.for_agent(hit.kind, redactor),
+            "score": hit.score, "snippet": agent_text.for_agent(hit.snippet, redactor)[:_SNIPPET_MAX_CHARS]}
 
 
 def _hit_lines(number: int, hit: Mapping[str, Any]) -> str:
@@ -919,7 +907,7 @@ def _run_recent(config: Config, parsed: argparse.Namespace) -> int:
     if not listed:
         sys.stdout.write("no pages\n")
         return 0
-    _print_untrusted("\n".join(f"{_single_line(_printable(page.path))}\t{_single_line(_printable(page.title()))}"
+    _print_untrusted("\n".join(f"{_single_line(agent_text.printable(page.path))}\t{_single_line(agent_text.printable(page.title()))}"
                                for page in listed))
     return 0
 
@@ -965,15 +953,10 @@ def _worklog_date(value: str) -> date:
         raise _UserError(f"invalid --date {value!r}, expected YYYY-MM-DD") from error
 
 
-def _without_heredoc_delimiter(text: str) -> str:
-    return "\n".join(_DELIMITER_REPLACEMENT if line.strip() == _HEREDOC_DELIMITER else line
-                     for line in text.split("\n"))
-
-
 def _clean_context_value(value: Any, redactor: Redactor) -> Any:
     if not isinstance(value, str):
         return value
-    return _without_heredoc_delimiter(_agent_text(value, redactor))
+    return agent_text.without_delimiters(agent_text.for_agent(value, redactor), (_HEREDOC_DELIMITER,))
 
 
 def _worklog_context(args: argparse.Namespace, config: Config) -> int:

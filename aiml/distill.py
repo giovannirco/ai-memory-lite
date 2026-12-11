@@ -6,14 +6,13 @@ import os
 import re
 import stat
 import time
-import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Type
 
-from aiml import capture, health, pages, worklog
-from aiml.brief import IGNORABLE_CODE_POINTS, UNTRUSTED_CLOSE, UNTRUSTED_OPEN, escape_untrusted
+from aiml import agent_text, capture, health, pages, worklog
+from aiml.brief import UNTRUSTED_CLOSE, UNTRUSTED_OPEN
 from aiml.config import Config
 from aiml.event import SESSION_ID_PATTERN, Event, event_to_json, parse_ts, utc_now
 from aiml.frontmatter import FrontmatterError
@@ -45,8 +44,6 @@ _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _SCAN_CHECK_EVERY = 256
 _COUNT_CHUNK_BYTES = 1024 * 1024
 _HEREDOC_DELIMITERS = ("AIML_PAGE", "AIML_TASK")
-_CUT_MARK = "…"
-_HIDDEN_OR_SURROGATE = pages.HIDDEN_CATEGORIES + ("Cs",)
 _PENDING_PREFIX = "_pending/"
 _EVENT_DROPPED_KEYS = ("agent", "cwd", "session_id")
 
@@ -431,23 +428,9 @@ def brief_instruction(queue_len: int) -> Optional[str]:
     return BRIEF_INSTRUCTION.format(n=queue_len)
 
 
-def _printable(text: str) -> str:
-    return "".join(character for character in text if character in pages.ALLOWED_CONTROLS or (
-        ord(character) not in IGNORABLE_CODE_POINTS and unicodedata.category(character) not in _HIDDEN_OR_SURROGATE))
-
-
-def _without_heredoc_delimiters(text: str) -> str:
-    return "\n".join("[" + line.strip() + "]" if line.strip() in _HEREDOC_DELIMITERS else line
-                     for line in text.split("\n"))
-
-
-def _cut(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[:limit] + _CUT_MARK
-
-
 def _clean(redactor: Redactor, text: str, limit: Optional[int] = None) -> str:
-    cleaned = _without_heredoc_delimiters(redactor.scrub(escape_untrusted(_printable(text))))
-    return cleaned if limit is None else _cut(cleaned, limit)
+    cleaned = agent_text.without_delimiters(agent_text.for_agent(text, redactor), _HEREDOC_DELIMITERS)
+    return cleaned if limit is None else agent_text.cut(cleaned, limit)
 
 
 def _event_limits(kind: Any) -> Dict[str, Optional[int]]:
@@ -553,7 +536,7 @@ def _fit_one(event: Dict[str, Any], room: int) -> Optional[Dict[str, Any]]:
     low, high = 0, len(text)
     while low <= high:
         middle = (low + high) // 2
-        candidate = dict(event, text=text[:middle] + _CUT_MARK)
+        candidate = dict(event, text=text[:middle] + agent_text.CUT_MARK)
         if _event_size(candidate) <= room:
             best = candidate
             low = middle + 1

@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import stat
-import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from aiml import pages, worklog
-from aiml.brief import IGNORABLE_CODE_POINTS, escape_untrusted
+from aiml import agent_text, worklog
 from aiml.capture import list_session_ids, read_events
 from aiml.config import Config
 from aiml.event import Event
@@ -25,7 +23,6 @@ RRF_K = 60
 SNIPPET_TOKENS = 24
 SEARCH_RAW_MAX_BYTES = 16 * 1024 * 1024
 
-_DROPPED_CATEGORIES = pages.HIDDEN_CATEGORIES + ("Cs",)
 
 
 @dataclass(frozen=True)
@@ -70,12 +67,6 @@ def fuse(rankings: Sequence[Sequence[str]], k: int = RRF_K) -> Dict[str, float]:
         for position, item in enumerate(ranking, start=1):
             scores[item] = scores.get(item, 0.0) + 1.0 / (k + position)
     return scores
-
-
-def _agent_text(text: str, redactor: Redactor) -> str:
-    printable = "".join(character for character in text if character in pages.ALLOWED_CONTROLS or (
-        ord(character) not in IGNORABLE_CODE_POINTS and unicodedata.category(character) not in _DROPPED_CATEGORIES))
-    return redactor.scrub(escape_untrusted(printable))
 
 
 def make_snippet(text: str, terms: Sequence[str], tokens: int = SNIPPET_TOKENS) -> str:
@@ -222,7 +213,7 @@ def _raw_hits(paths: MemoryPaths, project_key: str, matches: Sequence[_SessionMa
         raw_path = paths.raw_file(project_key, match.session_id).relative_to(root).as_posix()
         text = match.event.text or ""
         hits.append(SearchHit("raw", raw_path, "Session " + match.session_id[:8], match.event.kind.value,
-                              match.value, make_snippet(_agent_text(text, redactor), terms)))
+                              match.value, make_snippet(agent_text.for_agent(text, redactor), terms)))
     return hits
 
 
@@ -264,6 +255,6 @@ def search(paths: MemoryPaths, config: Config, project_key: str, query: str, lim
         chosen = [record for record in chosen if record.kind.casefold() in wanted]
     return [
         SearchHit(record.source, record.path, record.title, record.kind, fused[record.id()],
-                  make_snippet(_agent_text(texts[record.id()], redactor), terms))
+                  make_snippet(agent_text.for_agent(texts[record.id()], redactor), terms))
         for record in chosen[:limit]
     ]
