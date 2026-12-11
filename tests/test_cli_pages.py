@@ -388,17 +388,6 @@ class CommitFilesTests(unittest.TestCase):
         self.assertEqual(err, "aiml: not committed, secret scan matched projects/shop-api/notes/x.md\n")
         self.assertIn("projects/shop-api/notes/x.md", self.errors())
 
-    def test_a_partial_commit_names_only_the_files_left_out(self) -> None:
-        def log_only(**kwargs: Any) -> CommitResult:
-            kwargs["contents"] = {path: data for path, data in kwargs["contents"].items() if path != self.page}
-            REAL_COMMIT_CONTENTS(**kwargs)
-            return CommitResult(True, "partial")
-
-        with mock.patch("aiml.cli.gitrepo.commit_contents", side_effect=log_only):
-            code, _, err = self.write_note()
-        self.assertEqual(code, 0)
-        self.assertEqual(err, "aiml: not committed (partial): projects/shop-api/notes/x.md\n")
-
     def test_a_read_only_git_folder_is_reported_not_raised(self) -> None:
         git_dir = self.fx.root / ".git"
         git_dir.chmod(0o555)

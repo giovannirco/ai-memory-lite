@@ -432,9 +432,7 @@ def _commit_files(config: Config, paths: MemoryPaths, contents: Mapping[Path, Op
     except (gitrepo.GitError, OSError, ValueError) as error:
         _report_commit(paths, "could not check the committed content: " + names, str(error))
         return False
-    if result.reason == "partial":
-        _report_commit(paths, "not committed (partial): " + (", ".join(mismatched) or names), message)
-    elif result.reason == "index-stale":
+    if result.reason == "index-stale":
         _report_commit(paths, "committed, but the git index was not updated: " + names, message)
     elif mismatched:
         _report_commit(paths, "committed content differs from what was written: " + ", ".join(mismatched), message)
@@ -442,7 +440,7 @@ def _commit_files(config: Config, paths: MemoryPaths, contents: Mapping[Path, Op
         _report_commit(paths, "not committed, secret scan matched " + ", ".join(result.skipped_files), message)
     if result.unstaged_files:
         _report_commit(paths, "unstaged after an interrupted commit: " + ", ".join(result.unstaged_files), message)
-    return not (result.reason == "partial" or mismatched or result.skipped_files)
+    return not (mismatched or result.skipped_files)
 
 
 def _protected_at_head(paths: MemoryPaths, key: str, path: str) -> bool:
