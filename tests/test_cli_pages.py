@@ -1094,6 +1094,13 @@ class RecentRepositoryTests(unittest.TestCase):
         self.assertEqual(run_main("recent", "--project", "shop-api")[:2],
                          (0, wrap_untrusted("notes/tab.md\ta b") + "\n"))
 
+    def test_recent_redacts_secrets_joined_by_cleaning(self) -> None:
+        fx = MemoryFixture(self, with_git=True)
+        fx.put("notes/key.md", "---\ntitle: key ghp_A1b2C3\u3164d4E5f6G7h8I9j0K1l2M3n4\n---\n\nx\n")
+        fx.commit("notes/key.md")
+        self.assertEqual(run_main("recent", "--project", "shop-api")[:2],
+                         (0, wrap_untrusted("notes/key.md\tkey [REDACTED:github_token]") + "\n"))
+
     def test_recent_without_a_repository_lists_nothing(self) -> None:
         fx = MemoryFixture(self)
         fx.put("notes/b.md", NOTE_TEXT)

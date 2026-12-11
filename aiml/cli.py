@@ -341,17 +341,18 @@ def _run_handoff(config: Config, parsed: argparse.Namespace) -> int:
         sys.stderr.write("aiml: " + _HANDOFF_NEEDS_TERMINAL + "\n")
         return 2
     paths = MemoryPaths(config.memory_root)
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
     if parsed.action == "list":
         lines = []
         for handoff in list_open(paths, key):
-            first = handoff.summary.splitlines()[0] if handoff.summary else ""
+            summary = agent_text.for_agent(handoff.summary, redactor)
+            first = summary.splitlines()[0] if summary else ""
             lines.append(f"{handoff.id}\t{handoff.kind}\t{handoff.updated}\t{first}")
         if lines:
-            _print_untrusted("\n".join(lines))
+            _print_for_agent("\n".join(lines), redactor)
         return 0
     if parsed.action == "create":
         session_id = _session_id(parsed.session)
-        redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
         text = _read_text(parsed.file, "handoff text")
         handoff = build_manual_handoff(text, key, session_id, _AGENT, utc_now(), redactor)
         _refuse_existing(paths, key, handoff.id)
@@ -364,7 +365,7 @@ def _run_handoff(config: Config, parsed: argparse.Namespace) -> int:
         found = [handoff for handoff in list_open(paths, key) if handoff.id == parsed.id]
         if not found or not claim(paths, found[0]):
             raise _UserError(f"no open handoff {parsed.id!r} in project {key}")
-        _print_untrusted(render_handoff(found[0]))
+        _print_for_agent(render_handoff(found[0]), redactor)
         sys.stdout.flush()
         _commit_handoffs(config, paths, key, "claim", found[0].id)
         return 0
@@ -585,6 +586,10 @@ def _page_propose(config: Config, paths: MemoryPaths, key: str, parsed: argparse
 
 def _is_interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _print_for_agent(text: str, redactor: Redactor) -> None:
+    sys.stdout.write(wrap_untrusted(agent_text.for_agent(text, redactor)) + "\n")
 
 
 def _print_untrusted(text: str) -> None:
@@ -907,8 +912,10 @@ def _run_recent(config: Config, parsed: argparse.Namespace) -> int:
     if not listed:
         sys.stdout.write("no pages\n")
         return 0
-    _print_untrusted("\n".join(f"{_single_line(agent_text.printable(page.path))}\t{_single_line(agent_text.printable(page.title()))}"
-                               for page in listed))
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    _print_for_agent("\n".join(f"{_single_line(agent_text.for_agent(page.path, redactor))}\t"
+                                f"{_single_line(agent_text.for_agent(page.title(), redactor))}" for page in listed),
+                     redactor)
     return 0
 
 
