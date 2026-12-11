@@ -135,6 +135,17 @@ class LoadConfigTests(unittest.TestCase):
                     with self.assertRaisesRegex(ConfigError, r"models\.%s" % key):
                         load_config(self.write(self.base(models={key: name})))
 
+    def test_statusline_command_is_an_absolute_or_home_path(self) -> None:
+        self.assertIsNone(load_config(self.write(self.base())).statusline_command)
+        config = load_config(self.write(self.base(statusline_command="~/bin/extra-status")))
+        self.assertEqual(config.statusline_command, self.tmp / "bin" / "extra-status")
+        self.assertEqual(load_config(self.write(self.base(statusline_command="/opt/s"))).statusline_command,
+                         Path("/opt/s"))
+        for value in ("bin/extra", "", 3, ["/opt/s"]):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ConfigError, "statusline_command"):
+                    load_config(self.write(self.base(statusline_command=value)))
+
     def test_path_argument_defaults_to_config_path(self) -> None:
         os.environ[CONFIG_ENV_VAR] = str(self.write(self.base()))
         self.assertEqual(load_config().memory_root, Path("/srv/memory"))

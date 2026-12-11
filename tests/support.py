@@ -15,7 +15,7 @@ from aiml.config import Config, Models, ProjectSettings
 from aiml.storage import MemoryPaths, ensure_memory_root
 
 _ENTRY_POINT = Path(__file__).resolve().parent.parent / "aiml.py"
-_PATH_FIELDS = ("memory_root", "worklog_root", "native_memory_dir")
+_PATH_FIELDS = ("memory_root", "worklog_root", "native_memory_dir", "statusline_command")
 
 
 def isolate_environment(test: unittest.TestCase) -> Path:

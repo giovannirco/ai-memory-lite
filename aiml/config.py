@@ -52,6 +52,7 @@ class Config:
     native_memory_dir: Optional[Path]
     git_sign_commits: bool
     projects: Dict[Path, ProjectSettings] = field(default_factory=dict)
+    statusline_command: Optional[Path] = None
 
 
 DEFAULT_CONFIG_PATH = Path("~/.config/ai-memory-lite/config.json")
@@ -85,6 +86,7 @@ _KNOWN_KEYS = frozenset(
         "native_memory_dir",
         "git_sign_commits",
         "projects",
+        "statusline_command",
         *_INT_RANGES,
     )
 )
@@ -120,6 +122,7 @@ def load_config(path: Optional[Path] = None) -> Config:
         native_memory_dir=_optional_path(data, "native_memory_dir"),
         git_sign_commits=_bool_value(data, "git_sign_commits"),
         projects=_projects(data.get("projects", {})),
+        statusline_command=_optional_path(data, "statusline_command"),
         **ints,
     )
 
