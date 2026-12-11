@@ -27,14 +27,14 @@ search). A later plan (distillation) will add rows to each section below.
 
 | Source | When | Why |
 |---|---|---|
-| Hook JSON on standard input | Every hook call | The event to record. The whole payload is read; the fields used are `session_id`, `cwd`, `prompt`, `last_assistant_message`, `stop_hook_active`, `tool_name`, `tool_input.file_path`, `tool_input.message`, `tool_response`, `error`, `source`, `trigger`, `reason`, `agent_id` and `agent_type`. `transcript_path` is never opened. A `UserPromptSubmit` whose prompt starts with an `<agent-message>` tag is a background subagent's hand-back (model output, not the user) and is dropped; the same report is recorded as the text of the `SubagentHandback` tool event, taken from its `tool_input.message` (its `tool_response` is only a delivery receipt). |
+| Hook JSON on standard input | Every hook call | The event to record. The whole payload is read; the fields used are `session_id`, `cwd`, `prompt`, `last_assistant_message`, `stop_hook_active`, `tool_name`, `tool_input.file_path`, `tool_input.message`, `tool_response`, `error`, `source`, `trigger`, `reason`, `agent_id` and `agent_type`. `transcript_path` is never opened. A `UserPromptSubmit` whose prompt, after leading white space, starts with `<agent-message ` or `<agent-message>` is a background subagent's hand-back (model output, not the user) and is dropped; the same report is recorded as the text of the `SubagentHandback` tool event, taken from its `tool_input.message` (its `tool_response` is only a delivery receipt). |
 | `~/.config/ai-memory-lite/config.json`, or the file named by the `AIML_CONFIG` environment variable | Every hook call and every command | Configuration. Unknown keys and invalid values are refused. |
 | `<repo>/.ai-memory-lite.json` (the marker) and the `.git` entry of the working repository: the `.git` folder or file, the `gitdir:` line of a `.git` file, the `commondir` file of a linked worktree, and the repository's `config` file | First event of a session, and on later events to honour a marker that turns capture off | To find the repository root and the project name (from the marker or the `upstream` or `origin` remote URL, with any credentials in the URL dropped). These are read as files; no git command is run for this. |
 | The marker and `.git` entry of the repository that holds a tool result's `file_path` | Every tool-result event that names a file | A marker with `"capture": false` in that repository makes the event be dropped. The file itself is not opened. |
 | The `.git` entry and `config` file of the repository holding `worklog_root`, if set | Session start, `aiml status`, and before each work log commit | To say in a health line and in the status whether the work log repository has a remote, to find the repository to commit into, and to tell whether it is also the memory root's repository (section 3). Read as files; no git command is run for this. |
 | Raw event files `local/raw/<key>/*.jsonl` of every project, for one local day | With `worklog_root` set: the finish step of a reply that ends a turn, session end, and `aiml worklog day` | To rebuild that day's `_day.md`. A raw file last modified before the start of the day is skipped without being read. The first such step of a session on a new local day also reads the session's own raw file whole, and when it holds events of the day before, rebuilds that day's `_day.md` first, so a session that crosses midnight appears on both days. |
 | The session's raw event file and state file | `aiml worklog context` and `aiml worklog write` | The events since the task file was last written, and which task file belongs to the session. |
-| Task files `YYYY/MM/DD/*.md` under `worklog_root` | `aiml worklog context` (the file the session state links to), `aiml worklog write` (that file, and the day folder's files to find one that lists the session) `aiml search` (every task file whose frontmatter `project` is the searched project), and the hooks' work log commit (every `.md` file in the day folders of today and yesterday, the owner's included, to pick out the task files the tool wrote) | The current text to update, search, and which files a hook commits. Every read walks down from `worklog_root` with `lstat`: a year, month or day folder that is a symbolic link is skipped, and only regular files are read, opened with `O_NOFOLLOW`. Folders above `worklog_root` are followed. Each file is read whole, with no size limit. `_day.md` is never searched. |
+| Task files `YYYY/MM/DD/*.md` under `worklog_root` | `aiml worklog context` (the file the session state links to), `aiml worklog write` (that file, and the day folder's files to find one that lists the session) `aiml search` (every task file under `worklog_root`, of every project and every day, read whole; only those whose frontmatter `project` is the searched project are kept), and the hooks' work log commit (every `.md` file in the day folders of today and yesterday, the owner's included, to pick out the task files the tool wrote) | The current text to update, search, and which files a hook commits. Every read walks down from `worklog_root` with `lstat`: a year, month or day folder that is a symbolic link is skipped, and only regular files are read, opened with `O_NOFOLLOW`. Folders above `worklog_root` are followed. Each file is read whole, with no size limit. `_day.md` is never searched. |
 | The task text of `aiml worklog write`, from standard input, or from a file named with `--file` (only at a terminal) | `aiml worklog write` only | The new task file, at most 65,536 bytes of UTF-8; at most one byte more is read. |
 | Its own files under the memory root | Every hook call and every command | Raw events, session state, handoffs, health state, the error log. |
 | Pages and proposals under `projects/<key>/` (`_rules/`, `_slots/`, `decisions/`, `gotchas/`, `procedures/`, `concepts/`, `notes/`, `sessions/`, `_pending/`) | Session start and after a compaction (the brief), and the `page`, `pending`, `search` and `recent` commands | Pages to inject, show, search or change. A page folder, `_pending/` folder, project folder or page file that is a symbolic link is skipped by readers and refused by writers; a file that cannot be read or parsed is skipped by the brief, search and the lists. |
@@ -120,8 +120,8 @@ a year, month or day folder that links out of `worklog_root` is refused. Writing
 file also refuses a year, month or day folder that is a symbolic link at all, also one that points
 inside `worklog_root`, and so does the hooks' work log commit: it checks the year, month and day folder
 with `lstat` before it commits from a day folder, and skips that day folder and logs the error when one
-of them is a symbolic link. The day file is not passed through a second redaction when it is written; like every
-file the tool commits, it is scanned again before the commit (section 4).
+of them is a symbolic link. The day file is not passed through a second redaction when it is written;
+like every file the tool commits, it is scanned again before the commit (section 4).
 
 On `install` and `uninstall` only, after the changes are printed and confirmed: `~/.claude/settings.json`,
 `~/.claude/ai-memory-lite/install.json`, `~/.claude/ai-memory-lite/settings.backup.json`, and
@@ -193,8 +193,9 @@ which receives the bytes to store through a pipe), and:
   resets. When the alarm cuts the finish step after the output was printed, the error log gets one line
   `finish:<event>` with `hook deadline reached in the finish step`. `worklog write` and `worklog day`
   give each commit attempt 10 seconds and, while the commit lock is held, try again every 0.1 seconds
-  for up to 5 seconds; a commit that does not land is logged and reported on one line of standard
-  error, and the file stays written.
+  for up to 5 seconds; a commit that does not land, a file the secret scan held back and a file
+  unstaged after an interrupted commit are each logged and reported on one line of standard error,
+  and the file stays written.
   After a commit times out, `commit-batch.json` next to the lock limits the next commit to half the files
   that commit tried (at least one). Each later commit that lands without a timeout doubles the limit
   while the doubled limit is still below the number of files waiting; otherwise it removes the record.
@@ -281,8 +282,9 @@ there (regular files whose frontmatter holds the tool's `project`, `sessions`, `
 keys), one commit per day with the subject `worklog: YYYY-MM-DD`, into the repository that holds
 `worklog_root`: on session start, on session end and after a reply at most once every
 `commit_interval_minutes`. `worklog write` commits exactly the task file it wrote (`worklog: <name>`)
-and `worklog day` exactly the `_day.md` it wrote. When `worklog_root` is in no git repository, nothing is
-committed and nothing is reported. These commits take the work log's own lock under
+and `worklog day` exactly the `_day.md` it wrote. The repository is found by walking up from
+`worklog_root`, so a repository in a parent folder counts. When `worklog_root` is not inside any git
+repository, nothing is committed and nothing is reported. These commits take the work log's own lock under
 `local/state/worklog/`, unless `worklog_root` and the memory root are in the same repository; then both
 use `local/state/commit.lock`, so the two never commit into one repository at the same time.
 
@@ -533,9 +535,9 @@ Templates. Each `SKILL.md.tmpl` and `.md.tmpl` in the checkout is filled in by p
 `{{AIML}}` becomes the command prefix `<python> <tool_dir>/aiml.py`, and `{{MODEL_WORKLOG}}` and
 `{{MODEL_DISTILL}}` become `models.worklog` and `models.distill` from the config. The model name lands in
 the `model:` line of the agent's frontmatter, so the config accepts only 1 to 100 characters from
-`[A-Za-z0-9._:\[\]-]`, the first a letter or digit: no newline, space or brace can add a frontmatter line such as `tools:` or another
-placeholder. The `memory-worklog` skill runs with `context: fork` and `agent: memory-worklog`; the agent
-lists `tools: Bash` and the model `models.worklog` (default `haiku`).
+`[A-Za-z0-9._:\[\]-]`, the first a letter or digit: no newline, space or brace can add a frontmatter
+line such as `tools:` or another placeholder. The `memory-worklog` skill runs with `context: fork` and
+`agent: memory-worklog`; the agent lists `tools: Bash` and the model `models.worklog` (default `haiku`).
 
 The installer stops, changing nothing, when:
 
@@ -645,7 +647,11 @@ Claude Code's built-in memory is limited to the project of the current folder. `
 `worklog write` from standard input also accept any `--project` and `--session` without a terminal, so
 the agent can read any captured session's recent events and task file, and write or replace that
 session's task file (redacted, through the tool, committed at once). `worklog context` also updates
-that session's work log state.
+that session's work log state. `worklog write --date` takes any valid date, so it can place a task file
+in any day folder of `worklog_root`, also outside the today and yesterday that hooks commit; the file is
+still committed by its exact path. Running `worklog context` and then `worklog write` for a session
+marks its events as seen, so whoever can run them (the agent, or anything else with a shell) can keep
+the Stop reminder from firing for that session.
 
 **The owner's work log repository is written by hooks.** `worklog_root` can sit in a repository the
 owner uses for other work. The tool commits there as `ai-memory-lite` without asking: hooks name the
@@ -655,7 +661,11 @@ frontmatter alone, so a file the owner gives the same four keys (`project`, `ses
 `updated`) is committed as well, and the owner's edits to a task file the tool wrote are committed with
 it. Every other file, in those folders or elsewhere, and what the owner has staged, is left alone. The git
 configuration of that repository applies as for the memory repository (below). When `worklog_root` is
-in no git repository, the files are written and nothing is committed, and nothing reports it.
+not inside any git repository (parent folders count), the files are written and nothing is committed,
+and nothing reports it. After a git write the tool left running (section 4), the next commit takes a
+`HEAD` that moved as the sign that the interrupted commit landed; in the owner's repository `HEAD`
+also moves when the owner commits, so the tool's day and task files may then stay staged until the
+tool next commits that day, and an owner's `git commit` in that window includes them.
 
 **A typed prompt that starts with `<agent-message` is not captured.** Claude Code delivers a background
 subagent's report as a prompt that starts with an `<agent-message>` tag, so the adapter drops any prompt
@@ -708,7 +718,8 @@ markers and never feeds the brief, so it reads pages as they are on disk, commit
 find text it wrote but did not commit. Raw sessions are read newest first until 16 MiB have been read,
 but the file that crosses that budget is read whole, so one very large session file is read on every
 query; older raw text is then found only through its session page. Work log task files have no budget:
-every task file of the project, of every day, is read whole on every query; `worklog context` reads the
+every task file under `worklog_root`, of every project and every day, is read whole on every query, and
+only then are those of other projects dropped; `worklog context` reads the
 session's task file whole, `worklog write` also each task file of the day folder, and a hook's work log
 commit each `.md` file in the day folders of today and yesterday, the owner's files included.
 

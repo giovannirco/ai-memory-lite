@@ -57,8 +57,9 @@ A later plan adds distillation of finished sessions into proposed pages that you
    Only repositories under a folder listed in `capture_roots` are captured. With no capture roots,
    nothing is captured. Without `worklog_root` there is no work log. `models.worklog` is the model of the
    `memory-worklog` subagent (1 to 100 letters, digits or `._:[]-`, starting with a letter or digit).
-   Other keys, all optional: `brief_max_chars` (1500 to 9500, default 4000), `commit_interval_minutes` (default 10),
-   `worklog_min_new_events` (default 8) and `worklog_interval_minutes` (default 20) for the Stop reminder,
+   Other keys, all optional: `brief_max_chars` (1500 to 9500, default 4000),
+   `commit_interval_minutes` (default 10), `worklog_min_new_events` (default 8) and
+   `worklog_interval_minutes` (default 20) for the Stop reminder,
    `raw_retention_days` (default 0, keep forever), `redact_extra_patterns` (a list of
    `{"name": ..., "regex": ...}`), `redact_allowlist` (strings of 8 characters or more that are never
    redacted), `git_sign_commits` (default `false`) and `native_memory_dir` (where search finds Claude
@@ -90,9 +91,11 @@ A later plan adds distillation of finished sessions into proposed pages that you
    commands name the one file they wrote. Your own files in a day folder, and what you have staged, are
    never committed; commit them yourself. A task file is recognised by its frontmatter (`project`,
    `sessions`, `created`, `updated`), so do not give your own files those four keys. If `worklog_root`
-   has no git repository, the files are written and nothing is committed. `worklog_root` may also lie inside the memory root's repository: the two
-   then share one commit lock, so their commits wait for each other, and nothing else is needed. Do
-   not put it under the memory root's `local/` folder, which is gitignored.
+   is not inside any git repository (parent folders count), the files are written and nothing is
+   committed; if a parent folder is a repository, for example a dotfiles repository in your home
+   folder, the tool commits into that one. `worklog_root` may also lie inside the memory root's
+   repository: the two then share one commit lock, so their commits wait for each other, and nothing
+   else is needed. Do not put it under the memory root's `local/` folder, which is gitignored.
 
 5. Install the hooks, from a terminal:
 
@@ -180,7 +183,8 @@ All commands run as `python3 aiml.py <command>` from the checkout.
   session's task file from standard input, or from `--file PATH` at a terminal, and commit it. Used by
   the `memory-worklog` subagent.
 - `worklog day [--date YYYY-MM-DD]`: rewrite and commit the day file of that day (default today).
-  The three `worklog` commands exit 1 when `worklog_root` is not set.
+  The three `worklog` commands exit 1 when `worklog_root` is not set; `worklog write --file` without a
+  terminal exits 2 before that check.
 - `install --agent claude-code [--yes]` and `uninstall --agent claude-code [--yes]`: both need a
   terminal; `--yes` only skips the question. `uninstall` restores `~/.claude/settings.json` to its bytes
   before the install when you have not changed it since, and otherwise removes only the tool's entries.
@@ -196,8 +200,9 @@ All commands run as `python3 aiml.py <command>` from the checkout.
 - **Work log commits.** When the hooks' work log commit times out or is skipped for lack of time three
   times in a row, `local/state/errors.log` gets the line
   `the work log commit has not run 3 times in a row`, and the next brief counts it as an error. A
-  commit by `worklog write` or `worklog day` that does not land is reported on one line of standard
-  error and logged; the file stays written.
+  commit by `worklog write` or `worklog day` that does not land, a file the secret scan held back, and
+  a file unstaged after an interrupted commit are each reported on one line of standard error and
+  logged; the file stays written.
 - **Too many work log reminders.** There is no separate switch. Raise `worklog_interval_minutes` (the
   least time between two reminders) or `worklog_min_new_events` in the config, or remove `worklog_root`
   to turn the whole work log off.
