@@ -189,3 +189,41 @@ class DistillStatusTest(CliCase):
         code, out, _ = self.run_cli("status", "--json")
         self.assertEqual(json.loads(out)["pending_by_project"], {"acme-api": 2, "web": 1})
         self.assertEqual(json.loads(out)["distill_queue"], 2)
+
+    def test_project_keys_with_controls_cannot_forge_status_lines(self) -> None:
+        self.propose("acme-api", "decisions/use-utc.md")
+        self.propose("web", "decisions/use-utc.md")
+        projects = self.paths.projects_dir()
+        (projects / "acme-api").rename(projects / "x\npending_proposals: 0")
+        (projects / "web").rename(projects / "y\x1b[2J\rdistill_queue: 9")
+        code, out, _ = self.run_cli("status")
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\r", out)
+        self.assertNotIn("\npending_proposals: 0\n", out)
+        self.assertNotIn("distill_queue: 9", out.replace("\\rdistill_queue: 9", ""))
+        self.assertIn("pending_by_project.x\\npending_proposals: 0: 1\n", out)
+        self.assertIn("pending_by_project.y\\x1b[2J\\rdistill_queue: 9: 1\n", out)
+        self.assertIn("pending_proposals: 2\n", out)
+        code, out, _ = self.run_cli("status", "--json")
+        self.assertEqual(json.loads(out)["pending_by_project"],
+                         {"x\npending_proposals: 0": 1, "y\x1b[2J\rdistill_queue: 9": 1})
+
+    def test_a_failing_project_is_skipped_and_the_others_counted(self) -> None:
+        self.propose("acme-api", "decisions/use-utc.md")
+        (self.paths.projects_dir() / pages.PENDING_FOLDER).mkdir()
+        with self.assertRaises(pages.PageError):
+            pages.list_pending(self.paths, pages.PENDING_FOLDER)
+        report = health.status_report(self.paths, self.config)
+        self.assertEqual(report["pending_by_project"], {"acme-api": 1})
+        self.assertEqual(report["pending_proposals"], 1)
+
+    def test_an_unreadable_queue_prints_none(self) -> None:
+        distill.enqueue(self.paths, "acme-api", "s1", "2026-12-10T14:00:00Z")
+        queue = self.paths.state_dir() / "distill-queue.jsonl"
+        queue.unlink()
+        queue.mkdir()
+        self.assertIsNone(health.status_report(self.paths, self.config)["distill_queue"])
+        code, out, _ = self.run_cli("status")
+        self.assertEqual(code, 0)
+        self.assertIn("distill_queue: none\n", out)
