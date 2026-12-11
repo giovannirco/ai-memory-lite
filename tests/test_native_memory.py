@@ -52,6 +52,12 @@ class NativeMemoryTests(unittest.TestCase):
             ],
         )
 
+    def test_a_byte_order_mark_does_not_hide_the_heading(self) -> None:
+        self.memory.mkdir(parents=True)
+        (self.memory / "MEMORY.md").write_text("﻿# Project memory\n\n- uses pnpm\n", encoding="utf-8")
+        entries = native_memory.read_native_entries(self.memory)
+        self.assertEqual([title for _path, title, _text in entries], ["Project memory"])
+
     def test_module_source_has_no_way_to_write(self) -> None:
         tree = ast.parse(Path(native_memory.__file__).read_text(encoding="utf-8"))
         used = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}

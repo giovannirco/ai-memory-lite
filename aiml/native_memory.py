@@ -75,7 +75,7 @@ def _passes_through_link(memory_dir: Path, candidate: Path) -> bool:
 
 
 def _title(text: str, candidate: Path) -> str:
-    for line in text.splitlines():
+    for line in text.lstrip("\ufeff").splitlines():
         if line.startswith("# "):
             return line[2:].strip() or candidate.stem
     return candidate.stem
