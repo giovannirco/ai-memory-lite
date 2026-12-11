@@ -12,11 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence
 
-from aiml import gitrepo
+from aiml import gitrepo, statusline_command
+from aiml.config import Config, load_config
 
 STDIN_MAX_BYTES = 1048576
 TRANSCRIPT_TAIL_BYTES = 262144
 GIT_TIMEOUT_SECONDS = 0.5
+EXTRA_TIMEOUT_SECONDS = 1.0
 LABEL_MAX_CHARS = 200
 DEFAULT_CONTEXT_SIZE = 200000
 BAR_CELLS = 10
@@ -391,17 +393,47 @@ def parse_payload(data: bytes) -> Any:
         return {}
 
 
-def _memory_segment(payload: Any, now: float) -> str:
-    from aiml import statusline_memory
-    from aiml.config import load_config
+def _load_config() -> Optional[Config]:
     try:
-        config = load_config()
+        return load_config()
+    except Exception:
+        return None
+
+
+def _memory_segment(config: Optional[Config], payload: Any, now: float) -> str:
+    if config is None:
+        return ""
+    from aiml import statusline_memory
+    try:
         inputs = read_inputs(payload)
         return statusline_memory.segment(config, inputs.cwd, inputs.session_id, now, TOOL_DIR)
     except Exception:
         return ""
 
 
+def _start_extra(config: Optional[Config]) -> Optional[statusline_command.Process]:
+    if config is None or config.statusline_command is None:
+        return None
+    try:
+        return statusline_command.start(config.statusline_command)
+    except Exception:
+        return None
+
+
+def _finish_extra(process: Optional[statusline_command.Process], data: bytes, deadline: float) -> List[str]:
+    if process is None:
+        return []
+    try:
+        return statusline_command.finish(process, data[:STDIN_MAX_BYTES], deadline)
+    except Exception:
+        return []
+
+
 def command_output(data: bytes, now: float) -> str:
+    """Render the status line for the raw stdin bytes, with the memory segment and the configured extra lines."""
+    deadline = time.monotonic() + EXTRA_TIMEOUT_SECONDS
     payload = parse_payload(data)
-    return render(payload, now, segment=_memory_segment(payload, now))
+    config = _load_config()
+    process = _start_extra(config)
+    segment = _memory_segment(config, payload, now)
+    return render(payload, now, segment=segment, extra=_finish_extra(process, data, deadline))

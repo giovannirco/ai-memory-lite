@@ -28,6 +28,8 @@ FORBIDDEN_CALLS = frozenset({"eval", "exec", "compile", "__import__"})
 FORBIDDEN_OS_NAMES = frozenset({"system", "popen", "fork", "forkpty", "startfile"})
 FORBIDDEN_OS_PREFIXES = ("exec", "spawn", "posix_spawn")
 SUBPROCESS_MODULE = "aiml/gitrepo.py"
+STATUSLINE_COMMAND_MODULE = "aiml/statusline_command.py"
+SUBPROCESS_MODULES = frozenset({SUBPROCESS_MODULE, STATUSLINE_COMMAND_MODULE})
 
 
 def is_forbidden_os_name(name: str) -> bool:
@@ -40,8 +42,8 @@ def import_violation(module: str, names: List[str], relative_path: str, is_from:
         return "forbidden import " + module
     if root not in ALLOWED_IMPORT_ROOTS:
         return "import outside the standard library allowlist " + module
-    if root == "subprocess" and relative_path != SUBPROCESS_MODULE:
-        return "subprocess imported outside " + SUBPROCESS_MODULE
+    if root == "subprocess" and relative_path not in SUBPROCESS_MODULES:
+        return "subprocess imported outside " + " and ".join(sorted(SUBPROCESS_MODULES))
     if root == "subprocess" and is_from:
         return "names imported from subprocess hide the call site"
     if root == "urllib" and module != "urllib.parse" and not (module == "urllib" and names == ["parse"]):
@@ -207,6 +209,7 @@ class CheckerTests(unittest.TestCase):
 
     def test_subprocess_is_allowed_only_in_gitrepo(self) -> None:
         self.assertEqual(find_violations("import subprocess", SUBPROCESS_MODULE), [])
+        self.assertEqual(find_violations("import subprocess", STATUSLINE_COMMAND_MODULE), [])
         self.assertEqual(len(find_violations("import subprocess", "aiml/hooks.py")), 1)
         self.assertEqual(len(find_violations("import subprocess", "aiml.py")), 1)
 
@@ -237,7 +240,7 @@ class PackageSafetyTests(unittest.TestCase):
             names += [node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
             if any(name.split(".")[0] == "subprocess" for name in names):
                 importers.append(path.relative_to(REPO_ROOT).as_posix())
-        self.assertLessEqual(set(importers), {SUBPROCESS_MODULE})
+        self.assertLessEqual(set(importers), SUBPROCESS_MODULES)
 
     def test_tests_import_only_the_standard_library_and_the_project(self) -> None:
         outside: List[str] = []
@@ -276,6 +279,17 @@ class GitrepoCallSiteTests(unittest.TestCase):
     def test_calls_through_a_subprocess_alias_are_counted(self) -> None:
         tree = ast.parse("import subprocess as sp\nsp.run(['git'])\nsp.Popen(['git'])\n")
         self.assertEqual([call.func.attr for call in subprocess_calls(tree)], ["run", "Popen"])
+
+    def test_the_status_line_command_has_one_call_site_without_a_shell(self) -> None:
+        tree = ast.parse((REPO_ROOT / STATUSLINE_COMMAND_MODULE).read_text(encoding="utf-8"))
+        calls = subprocess_calls(tree)
+        self.assertEqual([call.func.attr for call in calls], ["Popen"])
+        command = calls[0].args[0]
+        self.assertIsInstance(command, ast.List)
+        self.assertEqual(len(command.elts), 1)
+        keywords = {keyword.arg: ast.literal_eval(keyword.value) for keyword in calls[0].keywords
+                    if keyword.arg in ("shell", "start_new_session")}
+        self.assertEqual(keywords, {"shell": False, "start_new_session": True})
 
     def test_gitrepo_has_one_call_site_counting_aliases(self) -> None:
         tree = ast.parse((PACKAGE_DIR / "gitrepo.py").read_text(encoding="utf-8"))
