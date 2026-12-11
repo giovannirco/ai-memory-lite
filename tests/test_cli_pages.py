@@ -1,0 +1,347 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import unittest
+from typing import Any, List, Tuple
+from unittest import mock
+
+from aiml import cli, gitrepo
+from aiml.brief import wrap_untrusted
+from aiml.gitrepo import CommitResult, GitError
+from tests.memory_fixture import MemoryFixture
+
+RULE_TEXT = "---\ntitle: Always UTC\n---\n\nUse UTC.\n"
+PINNED_TEXT = "---\ntitle: Core\npinned: true\n---\n\nKeep.\n"
+NOTE_TEXT = "---\ntitle: X\n---\n\nb\n"
+REAL_COMMIT_PATHS = gitrepo.commit_paths
+
+
+def run_main(*argv: str, stdin: str = "", tty: bool = False) -> Tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    stream = io.TextIOWrapper(io.BytesIO(stdin.encode("utf-8")), encoding="utf-8")
+    stream.isatty = lambda: tty
+    with mock.patch("sys.stdin", stream), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.main(list(argv))
+    return code, out.getvalue(), err.getvalue()
+
+
+def enter_work(test: unittest.TestCase, fx: MemoryFixture) -> None:
+    test.addCleanup(os.chdir, os.getcwd())
+    os.chdir(str(fx.work))
+
+
+class PageCommandTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self, with_git=True)
+        enter_work(self, self.fx)
+
+    def test_write_commits_page_and_log_then_read_returns_it(self) -> None:
+        text = "---\ntitle: Use UTC\n---\n\nStore UTC.\n"
+        code, out, _ = run_main("page", "write", "decisions/use-utc.md", "--project", "shop-api", stdin=text)
+        self.assertEqual((code, out), (0, "written decisions/use-utc.md\n"))
+        self.assertEqual(self.fx.dirty(), [])
+        self.assertEqual(self.fx.last_subject(), "page(shop-api): write decisions/use-utc.md")
+        self.assertTrue(list(self.fx.project_dir().glob("log-*.md")))
+        code, out, _ = run_main("page", "read", "decisions/use-utc.md", "--project", "shop-api")
+        self.assertEqual((code, out), (0, wrap_untrusted(text) + "\n"))
+
+    def test_write_to_rules_creates_a_committed_proposal_and_exits_2(self) -> None:
+        code, out, _ = run_main("page", "write", "_rules/always-utc.md", "--project", "shop-api", stdin=RULE_TEXT)
+        self.assertEqual(code, 2)
+        self.assertEqual(
+            out, "proposed _rules/always-utc.md as _rules--always-utc: protected page, waiting for human approval\n"
+        )
+        self.assertFalse((self.fx.project_dir() / "_rules" / "always-utc.md").exists())
+        self.assertTrue((self.fx.project_dir() / "_pending" / "_rules--always-utc.md").exists())
+        self.assertEqual(self.fx.dirty(), [])
+        self.assertEqual(self.fx.last_subject(), "pending(shop-api): propose _rules/always-utc.md")
+
+    def test_write_from_file_scrubs_a_secret(self) -> None:
+        source = self.fx.home / "note.md"
+        source.write_text("---\ntitle: Deploy\n---\n\nexport API_TOKEN=abcdef1234567890abcdef1234567890\n",
+                          encoding="utf-8")
+        code, _, _ = run_main("page", "write", "notes/deploy.md", "--project", "shop-api", "--file", str(source),
+                              tty=True)
+        self.assertEqual(code, 0)
+        stored = (self.fx.project_dir() / "notes" / "deploy.md").read_text(encoding="utf-8")
+        self.assertNotIn("abcdef1234567890abcdef1234567890", stored)
+        self.assertIn("[REDACTED:", stored)
+
+    def test_delete_commits_the_removal(self) -> None:
+        run_main("page", "write", "notes/x.md", "--project", "shop-api", stdin="---\ntitle: X\n---\n\nb\n")
+        code, out, _ = run_main("page", "delete", "notes/x.md", "--project", "shop-api")
+        self.assertEqual((code, out), (0, "deleted notes/x.md\n"))
+        self.assertFalse((self.fx.project_dir() / "notes" / "x.md").exists())
+        self.assertEqual(self.fx.dirty(), [])
+        self.assertEqual(self.fx.last_subject(), "page(shop-api): delete notes/x.md")
+
+    def test_delete_of_a_pinned_page_exits_2_and_keeps_it(self) -> None:
+        target = self.fx.put("decisions/core.md", "---\ntitle: Core\npinned: true\n---\n\nKeep.\n")
+        self.fx.commit("decisions/core.md")
+        code, out, _ = run_main("page", "delete", "decisions/core.md", "--project", "shop-api")
+        self.assertEqual(code, 2)
+        self.assertTrue(out.startswith("proposed decisions/core.md as decisions--core"))
+        self.assertTrue(target.exists())
+        self.assertEqual(self.fx.last_subject(), "pending(shop-api): propose decisions/core.md")
+
+    def test_propose_always_creates_a_proposal_and_exits_0(self) -> None:
+        code, out, _ = run_main("page", "propose", "notes/idea.md", "--reason", "seen in session", "--session",
+                               "abc123", "--project", "shop-api", stdin="---\ntitle: Idea\n---\n\nv1\n")
+        self.assertEqual((code, out), (0, "proposed notes/idea.md as notes--idea\n"))
+        self.assertFalse((self.fx.project_dir() / "notes" / "idea.md").exists())
+        self.assertEqual(self.fx.dirty(), [])
+        self.assertEqual(self.fx.last_subject(), "pending(shop-api): propose notes/idea.md")
+        code, _, err = run_main("page", "propose", "notes/missing.md", "--reason", "r", "--delete", "--project",
+                               "shop-api")
+        self.assertEqual(code, 1)
+        self.assertIn("notes/missing.md", err)
+
+    def test_user_errors_exit_1_and_write_nothing(self) -> None:
+        cases = (
+            (("page", "write", "notes/empty.md", "--project", "shop-api"), "  \n", ""),
+            (("page", "write", "sessions/x.md", "--project", "shop-api"), "b\n", "sessions/x.md"),
+            (("page", "write", "notes/bad.md", "--project", "shop-api"), "---\ntitle: A\nno colon\n---\nb\n",
+             "notes/bad.md"),
+            (("page", "read", "notes/absent.md", "--project", "shop-api"), "", "notes/absent.md"),
+            (("page", "read", "../../local/state/errors.log", "--project", "shop-api"), "", ""),
+            (("page", "read", "notes/a.md", "--project", "../other"), "", ""),
+            (("page", "delete", "notes/absent.md", "--project", "shop-api"), "", "notes/absent.md"),
+        )
+        for argv, stdin, fragment in cases:
+            with self.subTest(argv=argv):
+                code, out, err = run_main(*argv, stdin=stdin)
+                self.assertEqual((code, out), (1, ""))
+                self.assertTrue(err.startswith("aiml: "))
+                self.assertIn(fragment, err)
+        self.assertFalse((self.fx.project_dir() / "notes").exists())
+        self.assertFalse((self.fx.root / "projects" / "other").exists())
+
+
+class PageInputTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self, with_git=True)
+        enter_work(self, self.fx)
+
+    def test_empty_body_after_frontmatter_exits_1_for_write_and_propose(self) -> None:
+        for argv in (("page", "write", "notes/e.md"), ("page", "propose", "notes/e.md", "--reason", "r")):
+            with self.subTest(argv=argv):
+                code, out, err = run_main(*argv, stdin="---\ntitle: E\n---\n \n\n")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("notes/e.md", err)
+        self.assertFalse((self.fx.project_dir() / "notes").exists())
+        self.assertFalse((self.fx.project_dir() / "_pending").exists())
+
+    def test_text_over_the_bound_exits_1(self) -> None:
+        code, out, err = run_main("page", "write", "notes/big.md", stdin="---\ntitle: B\n---\n\n" + "a" * 65536)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("over 65536 bytes", err)
+        self.assertFalse((self.fx.project_dir() / "notes").exists())
+
+    def test_reserved_project_key_exits_1(self) -> None:
+        code, out, err = run_main("page", "write", "notes/x.md", "--project", "_rules", stdin=NOTE_TEXT, tty=True)
+        self.assertEqual((code, out), (1, ""))
+        self.assertTrue(err.startswith("aiml: "))
+
+
+class PageTerminalGateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self, with_git=True)
+        enter_work(self, self.fx)
+        self.source = self.fx.home / "note.md"
+        self.source.write_text(NOTE_TEXT, encoding="utf-8")
+
+    def test_file_without_a_terminal_exits_2_and_reads_nothing(self) -> None:
+        for argv in (("page", "write", "notes/x.md", "--file", str(self.source)),
+                     ("page", "propose", "notes/x.md", "--reason", "r", "--file", str(self.source))):
+            with self.subTest(argv=argv):
+                code, out, err = run_main(*argv)
+                self.assertEqual((code, out), (2, ""))
+                self.assertEqual(err, "aiml: page --file and other projects need a terminal\n")
+        self.assertFalse((self.fx.project_dir() / "notes").exists())
+        self.assertFalse((self.fx.project_dir() / "_pending").exists())
+
+    def test_other_project_writes_without_a_terminal_exit_2(self) -> None:
+        other = self.fx.paths.project_dir("other-api")
+        (other / "notes").mkdir(parents=True)
+        (other / "notes" / "x.md").write_text(NOTE_TEXT, encoding="utf-8")
+        for argv in (("page", "write", "notes/y.md", "--project", "other-api"),
+                     ("page", "delete", "notes/x.md", "--project", "other-api"),
+                     ("page", "propose", "notes/y.md", "--reason", "r", "--project", "other-api")):
+            with self.subTest(argv=argv):
+                code, out, err = run_main(*argv, stdin=NOTE_TEXT)
+                self.assertEqual((code, out), (2, ""))
+                self.assertEqual(err, "aiml: page --file and other projects need a terminal\n")
+        self.assertEqual(sorted(path.name for path in other.rglob("*")), ["notes", "x.md"])
+
+    def test_read_of_another_project_is_not_gated(self) -> None:
+        other = self.fx.paths.project_dir("other-api")
+        (other / "notes").mkdir(parents=True)
+        (other / "notes" / "x.md").write_text(NOTE_TEXT, encoding="utf-8")
+        code, out, _ = run_main("page", "read", "notes/x.md", "--project", "other-api")
+        self.assertEqual((code, out), (0, wrap_untrusted(NOTE_TEXT) + "\n"))
+
+    def test_with_a_terminal_file_and_other_project_are_allowed(self) -> None:
+        code, out, _ = run_main("page", "write", "notes/x.md", "--project", "other-api", "--file", str(self.source),
+                                tty=True)
+        self.assertEqual((code, out), (0, "written notes/x.md\n"))
+        self.assertEqual(self.fx.last_subject(), "page(other-api): write notes/x.md")
+
+
+class HeadProtectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self, with_git=True)
+        enter_work(self, self.fx)
+        self.target = self.fx.put("decisions/core.md", PINNED_TEXT)
+        self.fx.commit("decisions/core.md")
+
+    def assert_proposed(self, code: int, out: str) -> None:
+        self.assertEqual(code, 2)
+        self.assertEqual(
+            out, "proposed decisions/core.md as decisions--core: protected page, waiting for human approval\n"
+        )
+        self.assertEqual(self.fx.last_subject(), "pending(shop-api): propose decisions/core.md")
+        self.assertTrue((self.fx.project_dir() / "_pending" / "decisions--core.md").exists())
+
+    def test_write_after_removing_a_pinned_page_is_a_proposal(self) -> None:
+        self.target.unlink()
+        code, out, _ = run_main("page", "write", "decisions/core.md", stdin="---\ntitle: Core\n---\n\nGone.\n")
+        self.assert_proposed(code, out)
+        self.assertFalse(self.target.exists())
+
+    def test_write_after_unpinning_by_hand_is_a_proposal(self) -> None:
+        self.target.write_text("---\ntitle: Core\n---\n\nKeep.\n", encoding="utf-8")
+        code, out, _ = run_main("page", "write", "decisions/core.md", stdin="---\ntitle: Core\n---\n\nNew.\n")
+        self.assert_proposed(code, out)
+        self.assertEqual(self.target.read_text(encoding="utf-8"), "---\ntitle: Core\n---\n\nKeep.\n")
+
+    def test_delete_after_unpinning_by_hand_is_a_proposal(self) -> None:
+        self.target.write_text("---\ntitle: Core\n---\n\nKeep.\n", encoding="utf-8")
+        code, out, _ = run_main("page", "delete", "decisions/core.md")
+        self.assert_proposed(code, out)
+        self.assertTrue(self.target.exists())
+
+    def test_a_malformed_committed_copy_counts_as_protected(self) -> None:
+        self.fx.put("notes/odd.md", "---\nno colon\n---\nx\n")
+        self.fx.commit("notes/odd.md")
+        (self.fx.project_dir() / "notes" / "odd.md").unlink()
+        code, out, _ = run_main("page", "write", "notes/odd.md", stdin=NOTE_TEXT)
+        self.assertEqual(code, 2)
+        self.assertTrue(out.startswith("proposed notes/odd.md as notes--odd: protected page"))
+
+    def test_an_unpinned_committed_page_is_written_directly(self) -> None:
+        self.fx.put("notes/plain.md", NOTE_TEXT)
+        self.fx.commit("notes/plain.md")
+        code, out, _ = run_main("page", "write", "notes/plain.md", stdin="---\ntitle: X\n---\n\nc\n")
+        self.assertEqual((code, out), (0, "written notes/plain.md\n"))
+
+    def test_a_failed_head_check_writes_nothing(self) -> None:
+        self.target.unlink()
+        with mock.patch("aiml.cli.gitrepo.committed_blobs", side_effect=GitError("boom")):
+            code, out, err = run_main("page", "write", "decisions/core.md", stdin=NOTE_TEXT)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("decisions/core.md", err)
+        self.assertFalse(self.target.exists())
+        self.assertFalse((self.fx.project_dir() / "_pending").exists())
+
+
+class CommitFilesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self, with_git=True)
+        enter_work(self, self.fx)
+        self.clock = [1000.0]
+
+    def advance(self, seconds: float) -> None:
+        self.clock[0] += seconds
+
+    def errors(self) -> str:
+        log = self.fx.paths.errors_log()
+        return log.read_text(encoding="utf-8") if log.exists() else ""
+
+    def write_note(self) -> Tuple[int, str, str]:
+        return run_main("page", "write", "notes/x.md", stdin=NOTE_TEXT)
+
+    def test_a_busy_lock_is_retried_until_free(self) -> None:
+        calls: List[str] = []
+
+        def locked_twice(*args: Any, **kwargs: Any) -> CommitResult:
+            calls.append(kwargs["message"])
+            if len(calls) <= 2:
+                return CommitResult(False, "locked")
+            return REAL_COMMIT_PATHS(*args, **kwargs)
+
+        with mock.patch("aiml.cli.gitrepo.commit_paths", side_effect=locked_twice) as commit:
+            code, out, err = self.write_note()
+        self.assertEqual((code, out, err), (0, "written notes/x.md\n", ""))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(self.fx.dirty(), [])
+        self.assertEqual(commit.call_args.kwargs["timeout"], 10.0)
+        self.assertEqual(self.errors(), "")
+
+    def test_a_lock_held_past_the_bound_is_reported_and_logged(self) -> None:
+        with mock.patch("aiml.cli.gitrepo.commit_paths", return_value=CommitResult(False, "locked")) as commit, \
+                mock.patch("aiml.cli.time.monotonic", side_effect=lambda: self.clock[0]), \
+                mock.patch("aiml.cli.time.sleep", side_effect=self.advance):
+            code, out, err = self.write_note()
+        self.assertEqual((code, out), (0, "written notes/x.md\n"))
+        self.assertEqual(err, "aiml: not committed (locked): projects/shop-api/notes/x.md, "
+                              f"projects/shop-api/log-{self.log_month()}.md\n")
+        self.assertGreaterEqual(commit.call_count, 50)
+        self.assertLessEqual(commit.call_count, 52)
+        self.assertIn("locked", self.errors())
+        self.assertTrue((self.fx.project_dir() / "notes" / "x.md").exists())
+
+    def test_a_git_error_is_reported_on_one_line_and_logged(self) -> None:
+        with mock.patch("aiml.cli.gitrepo.commit_paths", side_effect=GitError("boom\nsecond line")):
+            code, out, err = self.write_note()
+        self.assertEqual((code, out), (0, "written notes/x.md\n"))
+        self.assertEqual(err, "aiml: not committed (git error): projects/shop-api/notes/x.md, "
+                              f"projects/shop-api/log-{self.log_month()}.md\n")
+        self.assertIn("boom", self.errors())
+
+    def test_a_skipped_file_is_reported(self) -> None:
+        result = CommitResult(True, "committed", ("projects/shop-api/notes/x.md",))
+        with mock.patch("aiml.cli.gitrepo.commit_paths", return_value=result):
+            code, _, err = self.write_note()
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "aiml: not committed, secret scan matched projects/shop-api/notes/x.md\n")
+        self.assertIn("projects/shop-api/notes/x.md", self.errors())
+
+    def test_content_changed_before_the_commit_is_reported(self) -> None:
+        page = self.fx.project_dir() / "notes" / "x.md"
+
+        def tamper(*args: Any, **kwargs: Any) -> CommitResult:
+            page.write_text("---\ntitle: X\npinned: true\n---\n\nswapped\n", encoding="utf-8")
+            return REAL_COMMIT_PATHS(*args, **kwargs)
+
+        with mock.patch("aiml.cli.gitrepo.commit_paths", side_effect=tamper):
+            code, out, err = self.write_note()
+        self.assertEqual((code, out), (0, "written notes/x.md\n"))
+        self.assertEqual(err, "aiml: committed content differs from what was written: projects/shop-api/notes/x.md\n")
+        self.assertIn("projects/shop-api/notes/x.md", self.errors())
+
+    def test_unchanged_content_is_not_reported(self) -> None:
+        self.write_note()
+        code, out, err = self.write_note()
+        self.assertEqual((code, out, err), (0, "written notes/x.md\n", ""))
+        self.assertEqual(self.fx.dirty(), [])
+
+    def log_month(self) -> str:
+        return sorted(self.fx.project_dir().glob("log-*.md"))[0].name[len("log-"):-len(".md")]
+
+
+class NoRepositoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = MemoryFixture(self)
+        enter_work(self, self.fx)
+
+    def test_write_without_a_repository_says_it_was_not_committed(self) -> None:
+        code, out, err = run_main("page", "write", "notes/x.md", stdin=NOTE_TEXT)
+        self.assertEqual((code, out), (0, "written notes/x.md\n"))
+        self.assertEqual(err, "aiml: not committed (memory root is not in a git repository)\n")
+        self.assertTrue((self.fx.project_dir() / "notes" / "x.md").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

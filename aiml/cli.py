@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -9,17 +10,19 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from aiml import gitrepo, health
+from aiml import gitrepo, health, pages
 from aiml.adapters.base import ForeignHooksError, InstallChange, InstallError, apply_changes, get_adapter
 from aiml.adapters.claude_code import is_memory_hook_command
 from aiml.brief import wrap_untrusted
 from aiml.config import Config, ConfigError, load_config
 from aiml.event import SESSION_ID_PATTERN, Event, utc_now
+from aiml.frontmatter import FrontmatterError, parse_frontmatter
 from aiml.handoff import HandoffError, build_manual_handoff, cancel, claim, list_open, render_handoff, write_open
 from aiml.hooks import HookResult, finish_event, handle_event
 from aiml.identity import MarkerError, resolve_project, slugify_key
+from aiml.pages import Page, PageError
 from aiml.redact import Redactor
 from aiml.storage import ConfinementError, MemoryPaths, ensure_memory_root
 
@@ -31,8 +34,18 @@ _NEEDS_TERMINAL = "install and uninstall need a terminal"
 _HANDOFF_NEEDS_TERMINAL = "handoff --file and other projects need a terminal"
 _CONFIRM_PROMPT = "Apply these changes? [y/N] "
 _LOCAL_SETTINGS_NAME = "settings.local.json"
-_HANDOFF_MAX_BYTES = 65536
+_TEXT_MAX_BYTES = 65536
 _HANDOFF_SUFFIX = ".md"
+_PAGE_NEEDS_TERMINAL = "page --file and other projects need a terminal"
+_PENDING_FOLDER = "_pending"
+_PROTECTED_WRITE_REASON = "direct write to a protected page"
+_PROTECTED_DELETE_REASON = "direct delete of a protected page"
+_REGULAR_FILE_MODES = ("100644", "100755")
+_SHA1_HEX_LENGTH = 40
+COMMIT_TIMEOUT_SECONDS = 10.0
+LOCK_RETRY_SECONDS = 5.0
+LOCK_RETRY_INTERVAL_SECONDS = 0.1
+HEAD_CHECK_TIMEOUT_SECONDS = 10.0
 
 
 class _Deadline(BaseException):
@@ -257,22 +270,22 @@ def _commit_handoffs(config: Config, paths: MemoryPaths, key: str, action: str, 
         sys.stderr.write("aiml: the handoff change was not fully committed; see aiml status\n")
 
 
-def _handoff_text(file: Optional[str]) -> str:
+def _read_text(file: Optional[str], what: str) -> str:
     source = "standard input" if file is None else file
     try:
         if file is None:
-            data = sys.stdin.buffer.read(_HANDOFF_MAX_BYTES + 1)
+            data = sys.stdin.buffer.read(_TEXT_MAX_BYTES + 1)
         else:
             with open(file, "rb") as handle:
-                data = handle.read(_HANDOFF_MAX_BYTES + 1)
+                data = handle.read(_TEXT_MAX_BYTES + 1)
     except OSError as error:
         raise _UserError(f"cannot read {source}: {error}") from error
-    if len(data) > _HANDOFF_MAX_BYTES:
-        raise _UserError(f"handoff text from {source} is over {_HANDOFF_MAX_BYTES} bytes")
+    if len(data) > _TEXT_MAX_BYTES:
+        raise _UserError(f"{what} from {source} is over {_TEXT_MAX_BYTES} bytes")
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as error:
-        raise _UserError(f"handoff text from {source} is not UTF-8") from error
+        raise _UserError(f"{what} from {source} is not UTF-8") from error
 
 
 def _refuse_existing(paths: MemoryPaths, key: str, handoff_id: str) -> None:
@@ -308,7 +321,8 @@ def _run_handoff(config: Config, parsed: argparse.Namespace) -> int:
     if parsed.action == "create":
         session_id = _session_id(parsed.session)
         redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
-        handoff = build_manual_handoff(_handoff_text(parsed.file), key, session_id, _AGENT, utc_now(), redactor)
+        text = _read_text(parsed.file, "handoff text")
+        handoff = build_manual_handoff(text, key, session_id, _AGENT, utc_now(), redactor)
         _refuse_existing(paths, key, handoff.id)
         ensure_memory_root(paths)
         write_open(paths, handoff)
@@ -327,6 +341,209 @@ def _run_handoff(config: Config, parsed: argparse.Namespace) -> int:
         raise _UserError(f"no open handoff {parsed.id!r} in project {key}")
     _commit_handoffs(config, paths, key, "cancel", parsed.id)
     return 0
+
+
+def _repo_name(repo_root: Path, file: Path) -> str:
+    try:
+        return file.relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        return str(file)
+
+
+def _blob_id(data: bytes, id_length: int) -> str:
+    content = b"blob %d\0" % len(data) + data
+    if id_length == _SHA1_HEX_LENGTH:
+        return hashlib.sha1(content).hexdigest()
+    return hashlib.sha256(content).hexdigest()
+
+
+def _commit_with_retries(config: Config, paths: MemoryPaths, repo_root: Path, files: Sequence[Path],
+                         message: str) -> gitrepo.CommitResult:
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    deadline = time.monotonic() + LOCK_RETRY_SECONDS
+    while True:
+        result = gitrepo.commit_paths(repo_root=repo_root, pathspecs=list(files), message=message,
+                                      lock_file=paths.commit_lock(), redactor=redactor,
+                                      sign=config.git_sign_commits, timeout=COMMIT_TIMEOUT_SECONDS)
+        if result.reason != "locked" or time.monotonic() >= deadline:
+            return result
+        time.sleep(LOCK_RETRY_INTERVAL_SECONDS)
+
+
+def _commit_problem(result: gitrepo.CommitResult, names: str) -> Optional[str]:
+    if result.reason not in ("committed", "nothing"):
+        return f"not committed ({result.reason}): {names}"
+    if result.skipped_files:
+        return "not committed, secret scan matched " + ", ".join(result.skipped_files)
+    if result.unstaged_files:
+        return "not committed (unstaged after an interrupted commit): " + ", ".join(result.unstaged_files)
+    return None
+
+
+def _mismatched(repo_root: Path, written: Mapping[Path, str]) -> List[str]:
+    found: List[str] = []
+    for file, text in written.items():
+        name = _repo_name(repo_root, file)
+        entry = gitrepo.committed_blobs(repo_root, name, COMMIT_TIMEOUT_SECONDS).get(name)
+        if entry is None or entry[0] not in _REGULAR_FILE_MODES:
+            found.append(name)
+        elif _blob_id(text.encode("utf-8"), len(entry[1])) != entry[1]:
+            found.append(name)
+    return found
+
+
+def _report_commit(paths: MemoryPaths, line: str, detail: str) -> None:
+    health.log_error(paths, "cli:commit", RuntimeError(line + ": " + detail))
+    sys.stderr.write("aiml: " + line + "\n")
+
+
+def _commit_files(config: Config, paths: MemoryPaths, files: Sequence[Path], message: str,
+                  written: Optional[Mapping[Path, str]] = None) -> None:
+    repo_root = gitrepo.find_git_root(paths.root)
+    if repo_root is None:
+        sys.stderr.write("aiml: not committed (memory root is not in a git repository)\n")
+        return
+    names = ", ".join(_repo_name(repo_root, file) for file in files)
+    try:
+        result = _commit_with_retries(config, paths, repo_root, files, message)
+    except gitrepo.GitError as error:
+        _report_commit(paths, f"not committed (git error): {names}", str(error))
+        return
+    problem = _commit_problem(result, names)
+    if problem is not None:
+        _report_commit(paths, problem, message)
+        return
+    if not written:
+        return
+    try:
+        mismatched = _mismatched(repo_root, written)
+    except gitrepo.GitError as error:
+        _report_commit(paths, "could not check the committed content: " + names, str(error))
+        return
+    if mismatched:
+        _report_commit(paths, "committed content differs from what was written: " + ", ".join(mismatched), message)
+
+
+def _protected_at_head(paths: MemoryPaths, key: str, path: str) -> bool:
+    repo_root = gitrepo.find_git_root(paths.root)
+    if repo_root is None:
+        return False
+    name = _repo_name(repo_root, paths.project_dir(key) / path)
+    try:
+        entry = gitrepo.committed_blobs(repo_root, name, HEAD_CHECK_TIMEOUT_SECONDS).get(name)
+        if entry is None:
+            return False
+        if entry[0] not in _REGULAR_FILE_MODES:
+            return True
+        data = gitrepo.read_blob(repo_root, entry[1], HEAD_CHECK_TIMEOUT_SECONDS)
+    except gitrepo.GitError as error:
+        raise _UserError(f"{path}: cannot check the committed copy: {error}") from error
+    try:
+        meta, _body = parse_frontmatter(data.decode("utf-8"))
+    except (UnicodeDecodeError, FrontmatterError):
+        return True
+    return pages.is_protected(path, meta)
+
+
+def _submitted_page(path: str, file: Optional[str]) -> Page:
+    text = _read_text(file, "page text")
+    if not text.strip():
+        raise _UserError(f"{path}: the page text is empty")
+    try:
+        meta, body = parse_frontmatter(text)
+    except FrontmatterError as error:
+        message = str(error)
+        raise _UserError(message if path in message else f"{path}: {message}") from error
+    if not body.strip():
+        raise _UserError(f"{path}: the page body is empty")
+    return Page(path, meta, body)
+
+
+def _page_text(paths: MemoryPaths, key: str, path: str) -> str:
+    pages.read_page(paths, key, path)
+    target = paths.project_dir(key) / path
+    descriptor = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with open(descriptor, "rb") as handle:
+        data = handle.read()
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise _UserError(f"{path}: not UTF-8") from error
+
+
+def _proposed(config: Config, paths: MemoryPaths, key: str, path: str, proposal_id: str) -> int:
+    _commit_files(config, paths, [paths.project_dir(key) / _PENDING_FOLDER / f"{proposal_id}.md"],
+                  f"pending({key}): propose {path}")
+    sys.stdout.write(f"proposed {path} as {proposal_id}: protected page, waiting for human approval\n")
+    return 2
+
+
+def _page_write(config: Config, paths: MemoryPaths, key: str, parsed: argparse.Namespace) -> int:
+    path = pages.validate_page_path(parsed.path)
+    page = _submitted_page(path, parsed.file)
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    now = utc_now()
+    protected = _protected_at_head(paths, key, path)
+    ensure_memory_root(paths)
+    if protected:
+        proposal = pages.propose(paths, key, path, "write", page, _PROTECTED_WRITE_REASON, None, redactor, now)
+        return _proposed(config, paths, key, path, proposal.id)
+    outcome = pages.write_page(paths, key, page, redactor, now)
+    if outcome.status == "proposed":
+        return _proposed(config, paths, key, path, Path(outcome.path).stem)
+    project = paths.project_dir(key)
+    _commit_files(config, paths, [project / path, project / f"log-{now[:7]}.md"], f"page({key}): write {path}",
+                  {project / path: outcome.text})
+    sys.stdout.write(f"written {path}\n")
+    return 0
+
+
+def _page_delete(config: Config, paths: MemoryPaths, key: str, parsed: argparse.Namespace) -> int:
+    path = pages.validate_page_path(parsed.path)
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    now = utc_now()
+    if _protected_at_head(paths, key, path):
+        proposal = pages.propose(paths, key, path, "delete", None, _PROTECTED_DELETE_REASON, None, redactor, now)
+        return _proposed(config, paths, key, path, proposal.id)
+    outcome = pages.delete_page(paths, key, path, redactor, now)
+    if outcome.status == "proposed":
+        return _proposed(config, paths, key, path, Path(outcome.path).stem)
+    project = paths.project_dir(key)
+    _commit_files(config, paths, [project / path, project / f"log-{now[:7]}.md"], f"page({key}): delete {path}")
+    sys.stdout.write(f"deleted {path}\n")
+    return 0
+
+
+def _page_propose(config: Config, paths: MemoryPaths, key: str, parsed: argparse.Namespace) -> int:
+    path = pages.validate_page_path(parsed.path)
+    page = None if parsed.delete else _submitted_page(path, parsed.file)
+    redactor = Redactor(config.redact_extra_patterns, config.redact_allowlist)
+    ensure_memory_root(paths)
+    proposal = pages.propose(paths, key, path, "delete" if parsed.delete else "write", page, parsed.reason,
+                             parsed.session, redactor, utc_now())
+    _commit_files(config, paths, [paths.project_dir(key) / _PENDING_FOLDER / f"{proposal.id}.md"],
+                  f"pending({key}): propose {path}")
+    sys.stdout.write(f"proposed {path} as {proposal.id}\n")
+    return 0
+
+
+def _run_page(config: Config, parsed: argparse.Namespace) -> int:
+    key = _project_key(parsed.project)
+    if parsed.action != "read":
+        from_file = getattr(parsed, "file", None) is not None
+        other_project = parsed.project is not None and not _is_current_project(key)
+        if (from_file or other_project) and not sys.stdin.isatty():
+            sys.stderr.write("aiml: " + _PAGE_NEEDS_TERMINAL + "\n")
+            return 2
+    paths = MemoryPaths(config.memory_root)
+    if parsed.action == "read":
+        sys.stdout.write(wrap_untrusted(_page_text(paths, key, parsed.path)) + "\n")
+        return 0
+    if parsed.action == "write":
+        return _page_write(config, paths, key, parsed)
+    if parsed.action == "delete":
+        return _page_delete(config, paths, key, parsed)
+    return _page_propose(config, paths, key, parsed)
 
 
 def _print_changes(changes: Sequence[InstallChange]) -> None:
@@ -389,6 +606,18 @@ def _build_parser() -> argparse.ArgumentParser:
         action = actions.add_parser(name)
         action.add_argument("id")
         action.add_argument("--project")
+    page = commands.add_parser("page")
+    page_actions = page.add_subparsers(dest="action", required=True)
+    for name in ("read", "write", "delete", "propose"):
+        page_action = page_actions.add_parser(name)
+        page_action.add_argument("path")
+        page_action.add_argument("--project")
+        if name in ("write", "propose"):
+            page_action.add_argument("--file")
+        if name == "propose":
+            page_action.add_argument("--reason", required=True)
+            page_action.add_argument("--session")
+            page_action.add_argument("--delete", action="store_true")
     for name in ("install", "uninstall"):
         command = commands.add_parser(name)
         command.add_argument("--agent", required=True, choices=[_AGENT])
@@ -409,8 +638,10 @@ def _run_command(parsed: argparse.Namespace) -> int:
             return _run_status(config, parsed.json)
         if parsed.command == "handoff":
             return _run_handoff(config, parsed)
+        if parsed.command == "page":
+            return _run_page(config, parsed)
         return _run_install(config, parsed.command == "uninstall", parsed.yes)
-    except (_UserError, HandoffError, InstallError, ConfinementError, OSError) as error:
+    except (_UserError, HandoffError, InstallError, ConfinementError, PageError, FrontmatterError, OSError) as error:
         return _fail(str(error))
 
 
