@@ -617,6 +617,21 @@ class PendingCommandTests(unittest.TestCase):
         self.assertEqual(self.fx.dirty(), [])
         self.assertEqual(self.fx.last_subject(), "pending(shop-api): approve 1")
 
+    def test_an_approve_whose_commit_does_not_land_says_what_to_do(self) -> None:
+        with mock.patch("aiml.cli.gitrepo.commit_contents", return_value=CommitResult(False, "timeout")):
+            code, out, err = self._as_terminal("pending", "approve", "_rules--always-utc", "--project", "shop-api",
+                                               answer="y\n")
+        self.assertEqual(code, 0)
+        self.assertTrue(out.endswith("approved 1\n"))
+        self.assertIn("aiml: approved files are written but not committed; propose and approve the same text again, "
+                      "or commit them yourself\n", err)
+        self.assertEqual(self.target.read_text(encoding="utf-8"), RULE_TEXT)
+
+    def test_a_landed_approve_prints_no_commit_guidance(self) -> None:
+        _, _, err = self._as_terminal("pending", "approve", "_rules--always-utc", "--project", "shop-api",
+                                      answer="y\n")
+        self.assertNotIn("not committed", err)
+
     def test_any_other_answer_exits_2_and_changes_nothing(self) -> None:
         for answer in ("n\n", "\n", "", "maybe\n"):
             with self.subTest(answer=answer):

@@ -57,6 +57,8 @@ _STRIPPED_CATEGORIES = ("Cc", "Cf", "Co", "Cn", "Zl", "Zp")
 _KEPT_CONTROLS = ("\t", "\n")
 _DIFF_UNAVAILABLE = "diff: not available (the proposal or its target cannot be shown)"
 _APPROVE_STOPPED = "pending approve stopped partway"
+_APPROVE_NOT_COMMITTED = ("approved files are written but not committed; propose and approve the same text "
+                          "again, or commit them yourself")
 _HIDDEN_NOTE = "note: the current text is shown with <U+XXXX> escapes for hidden characters"
 _NOT_COMMITTED_NOTE = "note: the current file is not the committed copy"
 _RECENT_GIT_FAILED ="cannot read the committed pages; see aiml status"
@@ -408,28 +410,28 @@ def _report_commit(paths: MemoryPaths, line: str, detail: str) -> None:
 
 
 def _commit_files(config: Config, paths: MemoryPaths, contents: Mapping[Path, Optional[bytes]],
-                  message: str) -> None:
+                  message: str) -> bool:
     repo_root = gitrepo.find_git_root(paths.root)
     if repo_root is None:
         sys.stderr.write("aiml: not committed (memory root is not in a git repository)\n")
-        return
+        return True
     names = ", ".join(_repo_name(repo_root, file) for file in contents)
     try:
         result = _commit_with_retries(config, paths, repo_root, contents, message)
     except (gitrepo.GitError, OSError, ValueError) as error:
         _report_commit(paths, f"not committed (git error): {names}", str(error))
-        return
+        return False
     if result.reason == "index-stale" and not result.committed:
         _report_commit(paths, "the git index was not updated: " + names, message)
-        return
+        return True
     if not (result.committed or result.reason == "nothing"):
         _report_commit(paths, f"not committed ({result.reason}): {names}", message)
-        return
+        return False
     try:
         mismatched = _mismatched(repo_root, contents, result.skipped_files)
     except (gitrepo.GitError, OSError, ValueError) as error:
         _report_commit(paths, "could not check the committed content: " + names, str(error))
-        return
+        return False
     if result.reason == "partial":
         _report_commit(paths, "not committed (partial): " + (", ".join(mismatched) or names), message)
     elif result.reason == "index-stale":
@@ -440,6 +442,7 @@ def _commit_files(config: Config, paths: MemoryPaths, contents: Mapping[Path, Op
         _report_commit(paths, "not committed, secret scan matched " + ", ".join(result.skipped_files), message)
     if result.unstaged_files:
         _report_commit(paths, "unstaged after an interrupted commit: " + ", ".join(result.unstaged_files), message)
+    return not (result.reason == "partial" or mismatched or result.skipped_files)
 
 
 def _protected_at_head(paths: MemoryPaths, key: str, path: str) -> bool:
@@ -751,8 +754,9 @@ def _pending_approve(config: Config, paths: MemoryPaths, key: str, parsed: argpa
         health.log_error(paths, "cli:pending", RuntimeError(_APPROVE_STOPPED))
         raise _UserError(_APPROVE_STOPPED + "; some files may have changed and nothing was committed; "
                          "see aiml status") from error
-    _commit_files(config, paths, _approved_contents(paths, key, changed, written, now),
-                  f"pending({key}): approve {len(chosen)}")
+    if not _commit_files(config, paths, _approved_contents(paths, key, changed, written, now),
+                         f"pending({key}): approve {len(chosen)}"):
+        sys.stderr.write("aiml: " + _APPROVE_NOT_COMMITTED + "\n")
     sys.stdout.write(f"approved {len(chosen)}\n")
     return 0
 

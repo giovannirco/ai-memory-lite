@@ -463,7 +463,10 @@ sessions. The tool cannot prevent this. The permission deny rules are a second l
 boundary. Mitigation: commits made by the tool carry the author `ai-memory-lite` and the subjects
 `pending(<project>): approve <n>` or `page(<project>): …`; review
 `git log -- 'projects/*/_rules' 'projects/*/_slots'` in the memory folder and treat any other commit there
-as unapproved.
+as unapproved. When the commit after `pending approve` does not land (the lock is held, git times out,
+or the secret scan skips a file), the approved files stay written but uncommitted, so they are not
+injected; approve prints `approved files are written but not committed; propose and approve the same
+text again, or commit them yourself`.
 
 **Redaction is best effort.** It matches known secret shapes (cloud and service tokens, private key
 blocks, keyed assignments such as `token=`, URLs with credentials, and the patterns you add in the
