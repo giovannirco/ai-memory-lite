@@ -27,6 +27,7 @@ will add rows to each section below.
 | `~/.config/ai-memory-lite/config.json`, or the file named by the `AIML_CONFIG` environment variable | Every hook call and every command | Configuration. Unknown keys and invalid values are refused. |
 | `<repo>/.ai-memory-lite.json` (the marker) and the `.git` entry of the working repository: the `.git` folder or file, the `gitdir:` line of a `.git` file, the `commondir` file of a linked worktree, and the repository's `config` file | First event of a session, and on later events to honour a marker that turns capture off | To find the repository root and the project name (from the marker or the `upstream` or `origin` remote URL, with any credentials in the URL dropped). These are read as files; no git command is run for this. |
 | The marker and `.git` entry of the repository that holds a tool result's `file_path` | Every tool-result event that names a file | A marker with `"capture": false` in that repository makes the event be dropped. The file itself is not opened. |
+| The `.git` entry and `config` file of the repository holding `worklog_root`, if set | Session start and `aiml status` | To say in a health line and in the status whether the work log repository has a remote. Read as files; no git command is run. |
 | Its own files under the memory root | Every hook call and every command | Raw events, session state, handoffs, health state, the error log. |
 | `~/.claude/settings.json`, `~/.claude/ai-memory-lite/install.json` (manifest), `~/.claude/ai-memory-lite/settings.backup.json` and any file the installer would overwrite or delete | `install` and `uninstall` only | To plan the change and to check that nothing changed between planning and applying. |
 | The names and modification times of `~/.claude/projects/<folder>/*.jsonl`, only for folders whose name matches a capture root | Session start (for the coverage health line) and `aiml status` | To count recent Claude Code sessions in captured folders that left no captured events. The contents of these transcript files are never opened. |
@@ -50,7 +51,7 @@ The memory root (`memory_root` in the config) has this layout:
 | `projects/<key>/handoffs/open/*.md`, `projects/<key>/handoffs/claimed/*.md` | Handoff notes, open and already delivered | Committed |
 | `local/raw/<key>/<session-id>.jsonl` | One redacted JSON line per event | Ignored (`local/`), never committed |
 | `local/state/sessions/<session-id>.json` and `.json.lock` | Per-session state: project key, repository root, commit times | Ignored |
-| `local/state/errors.log` | One line per error: UTC time, where, error type, redacted message capped at 300 characters | Ignored |
+| `local/state/errors.log` | One line per error: UTC time, where, error type, message capped at 300 characters and redacted with the built-in patterns only (the config's `redact_extra_patterns` and `redact_allowlist` are not applied here) | Ignored |
 | `local/state/health.json` and `.json.lock`, `skipped-sessions.txt` | Errors already shown, coverage baseline, sessions excluded by a marker | Ignored |
 | `local/state/commit.lock`, `commit-pending.json` | Commit lock; record of a git write left running after a timeout | Ignored |
 
@@ -63,6 +64,9 @@ keys and ids must be single path components. The fixed files `.gitignore`, `loca
 directly, without that check (see section 9).
 
 Git itself writes inside the repository's `.git` folder (objects, index, refs) when the tool commits.
+Those files are created by git, not by the tool, so their modes follow the user's umask (typically 0644
+for the index and 0444 for objects) and `git init`'s defaults (0755 folders). What keeps other local
+users out of them is the mode of the memory root itself: create it with mode 0700 (the README does).
 For each git write command the tool also opens an anonymous temporary file in the system temporary
 directory to collect git's error output; it is closed and removed when the command ends.
 
@@ -72,11 +76,19 @@ On `install` and `uninstall` only, after the changes are printed and confirmed: 
 (none in plans 01 and 02). A file is deleted only on `uninstall` or when a newer install no longer ships
 it; an empty parent folder left by a deletion is removed.
 
+Deletes and renames under the memory root: when `raw_retention_days` is above 0, a session start
+deletes raw event files in `local/raw/` older than that many days; `handoff cancel` deletes an open
+handoff; delivering a handoff (in the brief or with `handoff claim`) renames it from `handoffs/open/` to
+`handoffs/claimed/`. `aiml status` also writes `local/state/health.json` on its first run, to set the
+coverage baseline.
+
 On standard output: one line of JSON per hook call (`{}` when there is nothing to inject), and the
 output of the commands. On standard error: command errors, and hook errors when there is no valid
 config to tell the tool where its error log is.
 
-Nothing else is written.
+Nothing else is written by the tool. Git can write elsewhere when the environment tells it to: the tool
+does not remove inherited `GIT_TRACE*` variables, which make git write trace output to the file they
+name (see section 9).
 
 ## 4. What it runs
 
@@ -109,7 +121,9 @@ The git subcommands it runs are:
 
 `aiml/gitrepo.py` also contains `init -q` (in `init_repo`), but no command or hook calls it in plans 01
 and 02; you run `git init` yourself. The tool never runs `fetch`, `push`, `pull`, `clone` or
-`remote add`. It detects a remote by reading the repository's `config` file as text, not by running git.
+`remote add`. It detects a remote by reading the repository's `config` file as text, not by running git:
+it looks for a `[remote "` section there. A remote defined in a file pulled in through `include.path` or
+`includeIf` is not seen, and an unreadable config file counts as no remote.
 
 Read-only git calls that overrun the budget are stopped with SIGTERM and, after 0.5 seconds, SIGKILL.
 Git write commands (`add`, `commit`, `reset`, `rm`) are never signalled, because a killed git can leave
@@ -162,7 +176,8 @@ starts with `reload context`. Nothing is injected on any other event.
   stored text cannot close the block.
 - The injected text is capped at 9,500 characters (the brief at `brief_max_chars`, default 4,000, at most
   9,500). The adapter refuses to emit anything longer and the hook then prints `{}`.
-- Only the current project's handoffs are considered. A handoff is never delivered to the session that
+- The brief considers only the current project's handoffs. (The `handoff` commands take any project
+  through `--project`; see section 9.) A handoff is never delivered to the session that
   wrote it, and it is marked delivered only if it actually appeared in the brief.
 - The `handoff list` and `handoff claim` commands print stored text inside the same markers.
 
@@ -271,7 +286,9 @@ confirmation in `install` and `uninstall` and, from plan 03, the terminal check 
 
 **An agent with shell access can run `git` itself.** Inside the memory repository it can add a remote,
 push, or rewrite history, and it can edit files under the memory root directly. The tool cannot prevent
-this. It never configures a remote, and when the memory repository or the work log repository has one it
+this. It never configures a remote, and when the memory repository or the work log repository has one
+(as seen in its `config` file; a remote added through `include.path` or `includeIf`, or a config file
+that cannot be read, is not detected) it
 says so in a health line of the brief and as `memory_has_remote: yes` in `aiml status`.
 
 **Redaction is best effort.** It matches known secret shapes (cloud and service tokens, private key
@@ -293,6 +310,15 @@ as not being a security boundary, so the deny rules are a second layer and not t
 deny rules also match variant spellings (extra spaces, quotes) has not been verified; the terminal check
 is the gate.
 
+**The `handoff` commands run without a prompt and cross projects.** The allow rule covers
+`aiml handoff create --file PATH --project KEY`. With it the agent can, without a prompt, read any file
+the user can read (up to 64 KiB of UTF-8; there is no capture-root check on `--file`), and write its
+content as an open handoff into any project, which the tool then commits. The text is redacted, but
+nothing else is filtered. The next session start in that project injects it inside the untrusted-history
+markers; a file containing an instruction to run a network command was shown to reach another project's
+brief this way. Likewise `handoff list --project X` prints, and `handoff claim ID --project X` prints and
+consumes, another project's handoffs. Fencing (below) is the only mitigation today.
+
 **A pseudo-terminal defeats the terminal check.** An agent can run `install --yes` or `uninstall --yes`
 inside a wrapper that provides a terminal, such as `script`. That command line is not covered by the
 allow rule, so Claude Code asks for permission before it runs.
@@ -304,7 +330,10 @@ remove it.
 **Git configuration can make `git` run programs.** Settings in the memory repository's `.git/config`, or
 in the user's global and system git configuration, such as a filter driver, can make `git` start a
 program. The tool switches off hooks and `core.fsmonitor` only. Only someone who can already write those
-files can set them. When `git_sign_commits` is `true`, a signing program that hangs holds the memory
+files can set them. The tool also does not remove the inherited environment variables
+`GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` (which point git at other config files), `GIT_TRACE*` (which
+make git write trace output, including to a file they name) or `GIT_ALTERNATE_OBJECT_DIRECTORIES`; whoever
+sets the environment the agent runs in can use them. When `git_sign_commits` is `true`, a signing program that hangs holds the memory
 repository's index lock while it runs, because git writes are never killed.
 
 **A secret longer than 8,192 characters can leave a fragment.** `redact_and_cap` scrubs a bounded window
@@ -331,6 +360,9 @@ own files.
 their name, and the root `.gitignore`, are written without the `storage.confine` check. If `local` or
 `local/state` in the memory root is a symbolic link, these files are written where it points. Only
 someone who can already write the memory root can place such a link.
+
+**Some failures are not reported.** A handoff file in `handoffs/open/` that cannot be read or parsed,
+or whose id does not match its file name, is skipped silently: it is never shown, and no error is logged.
 
 **Config errors are quiet in hooks.** If the config file is missing or invalid, hooks do nothing, print
 `{}`, and say so only on standard error, because there is no memory root to log to. `aiml status` then
@@ -366,13 +398,17 @@ Run the whole test suite with the system Python 3.9 from the repository root:
 /usr/bin/python3 -m unittest discover -s tests -t . -v
 ```
 
-Check that no forbidden module is imported; this prints nothing:
+A quick check that no forbidden module is imported; this prints nothing. It does not see every import
+form (for example `import os, socket` on one line); the authoritative check is the AST-based
+`tests/test_safety.py::PackageSafetyTests::test_no_module_has_a_forbidden_import_or_call`, run by the suite
+above:
 
 ```sh
 grep -rnE --include='*.py' "^\s*(import|from)\s+(socket|ssl|http|urllib\.request|ftplib|smtplib|asyncio|pickle|marshal|shelve|ctypes)\b" aiml.py aiml
 ```
 
-Check that `subprocess` appears in one file; this prints only `aiml/gitrepo.py`:
+A quick check that `subprocess` appears in one file; this prints only `aiml/gitrepo.py`. The
+authoritative check is `tests/test_safety.py::PackageSafetyTests::test_only_gitrepo_imports_subprocess`:
 
 ```sh
 grep -rlw --include='*.py' subprocess aiml.py aiml

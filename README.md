@@ -1,10 +1,10 @@
 # ai-memory-lite
 
 A Python tool, `aiml`, run as short-lived processes from AI coding agent hooks. It captures each
-session's events into redacted local files, writes a session page and a handoff after every turn,
-injects a brief at session start, searches memory from the command line, keeps a daily work log, and
-queues finished sessions for an agent to distill into proposed pages that a human approves. All state is
-plain files in two local git folders. There is no server, no database, no network code and no
+session's events into redacted local files, writes a session page and a handoff after every turn, and
+injects a brief at session start. Later plans add search from the command line, a daily work log, and a
+queue of finished sessions for an agent to distill into proposed pages that a human approves. All state is
+plain files in local git folders. There is no server, no database, no network code and no
 third-party runtime dependency.
 
 ## What works now and what comes later
@@ -54,9 +54,12 @@ finished sessions into proposed pages that you approve (plan 05).
 3. Create the memory folder and make it a git repository:
 
    ```sh
-   mkdir -p ~/work-memory
+   mkdir -m 700 ~/work-memory
    git -C ~/work-memory init
    ```
+
+   If the folder already exists, run `chmod 700 ~/work-memory`. The mode of this folder is what keeps
+   other local users out: git creates its own files with your umask (readable by others by default).
 
    You should never add a remote to it: the session pages and handoffs hold redacted prompt text, and the tool warns
    in the brief and in `aiml status` when a remote exists. No git identity is needed: the tool commits as
