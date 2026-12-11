@@ -43,6 +43,8 @@ _HANDOFF_SUFFIX = ".md"
 _PAGE_NEEDS_TERMINAL = "page --file and other projects need a terminal"
 _WORKLOG_NEEDS_TERMINAL = "worklog --file needs a terminal"
 _WORKLOG_NOT_CONFIGURED = "work log is not configured (set worklog_root)"
+_HEREDOC_DELIMITER = "AIML_TASK"
+_DELIMITER_REPLACEMENT = "[AIML_TASK]"
 _FRONTMATTER_LINE = re.compile(r"^line (\d+):")
 COMMIT_TIMEOUT_SECONDS = 10.0
 LOCK_RETRY_SECONDS = 5.0
@@ -941,8 +943,15 @@ def _worklog_date(value: str) -> date:
         raise _UserError(f"invalid --date {value!r}, expected YYYY-MM-DD") from error
 
 
+def _without_heredoc_delimiter(text: str) -> str:
+    return "\n".join(_DELIMITER_REPLACEMENT if line.strip() == _HEREDOC_DELIMITER else line
+                     for line in text.split("\n"))
+
+
 def _clean_context_value(value: Any) -> Any:
-    return escape_untrusted(_printable(value)) if isinstance(value, str) else value
+    if not isinstance(value, str):
+        return value
+    return _without_heredoc_delimiter(escape_untrusted(_printable(value)))
 
 
 def _worklog_context(args: argparse.Namespace, config: Config) -> int:
