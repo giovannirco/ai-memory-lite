@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 from pathlib import Path
 from typing import Any, Dict, List
@@ -415,3 +416,14 @@ class ManagedPolicyTests(MemoryCase):
         self.assertEqual(report["files"], [str(base)])
         self.assertEqual(report["unreadable"], [str(folder / "00.json"), str(folder / "01.json")])
         self.assertTrue(report["hooks_blocked"])
+
+    def test_folder_that_cannot_be_entered_is_unreadable(self) -> None:
+        locked = self.tmp / "locked"
+        (locked / "managed-settings.d").mkdir(parents=True)
+        (locked / "managed-settings.json").write_text('{"disableAllHooks": true}', encoding="utf-8")
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o700)
+        report = read_managed_policy([locked / "managed-settings.json"])
+        self.assertEqual(report["files"], [])
+        self.assertIn(str(locked / "managed-settings.d"), report["unreadable"])
+        self.assertTrue(report["present"])

@@ -267,10 +267,12 @@ def _policy_candidates(bases: Sequence[Path]) -> Tuple[List[Path], List[str]]:
         if base not in candidates:
             candidates.append(base)
         folder = base.parent / "managed-settings.d"
-        if folder in folders or not folder.is_dir():
+        if folder in folders:
             continue
         folders.append(folder)
         try:
+            if not folder.is_dir():
+                continue
             candidates.extend(sorted(path for path in folder.iterdir() if path.name.endswith(".json")))
         except OSError:
             unreadable.append(str(folder))
