@@ -246,7 +246,10 @@ def _projects(value: Any) -> Dict[Path, ProjectSettings]:
     projects: Dict[Path, ProjectSettings] = {}
     for raw_root, entry in value.items():
         key = f"projects.{raw_root}"
-        root = _absolute_path(key, raw_root).resolve()
+        try:
+            root = _absolute_path(key, raw_root).resolve()
+        except (OSError, RuntimeError, ValueError) as err:
+            raise ConfigError(f"{key}: cannot resolve the path: {err}") from err
         if root in projects:
             raise ConfigError(f"{key}: names the same repository as another entry")
         projects[root] = _project_settings(key, entry)

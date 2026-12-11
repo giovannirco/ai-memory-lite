@@ -203,6 +203,7 @@ class LoadConfigTests(unittest.TestCase):
 
     def test_invalid_projects_raise_naming_the_key(self) -> None:
         root = "/srv/repos/api"
+        (self.tmp / "loop").symlink_to(self.tmp / "loop")
         cases = (
             (self.base(projects=["/srv/repos/api"]), "^projects: "),
             (self.base(projects={"repos/api": {}}), r"^projects\.repos/api: "),
@@ -217,6 +218,8 @@ class LoadConfigTests(unittest.TestCase):
             (self.base(projects={root: {"ignore_paths": [""]}}), r"^projects\./srv/repos/api\.ignore_paths: "),
             (self.base(projects={root: {"ignore_paths": [3]}}), r"^projects\./srv/repos/api\.ignore_paths: "),
             (self.base(projects={root: {}, root + "/": {}}), r"^projects\./srv/repos/api/: "),
+            (self.base(projects={str(self.tmp / "loop"): {}}), r"^projects\..*/loop: "),
+            (self.base(projects={"/srv/a\u0000b": {}}), r"^projects\./srv/a"),
         )
         for data, pattern in cases:
             with self.subTest(pattern=pattern):
