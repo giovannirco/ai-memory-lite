@@ -416,6 +416,33 @@ class CommitHealthHookTests(WorklogHookCase):
         self.send(EventKind.ASSISTANT_TEXT, "2026-03-10T14:05:00Z", finish=True, text="Second.")
         self.assertEqual(support.git_log(self.repo), ["worklog: 2026-03-10", "init"])
 
+    def finish_after_midnight(self, target: str, side_effect: Any) -> None:
+        self.send(EventKind.USER_PROMPT, "2026-03-09T23:50:00Z", text="Late fix")
+        self.send(EventKind.ASSISTANT_TEXT, "2026-03-09T23:55:00Z", finish=True, text="Done.")
+        self.send(EventKind.USER_PROMPT, "2026-03-10T00:10:00Z", text="And one more thing")
+        event = self.event(EventKind.ASSISTANT_TEXT, "2026-03-10T00:15:00Z", text="Done again.")
+        hooks.handle_event(event, self.config)
+        with mock.patch(target, side_effect=side_effect):
+            hooks.finish_event(event, self.config, 2.0)
+
+    def test_unreadable_raw_file_after_midnight_counts_a_miss(self) -> None:
+        self.finish_after_midnight("aiml.hooks.capture.read_events", PermissionError("raw file denied"))
+        self.assertEqual(self.worklog_misses(), 1)
+        self.assertTrue(any(" worklog PermissionError: raw file denied" in line for line in self.error_lines()))
+        self.assertEqual(self.state()["worklog_day"], "2026-03-09")
+
+    def test_read_only_state_after_midnight_counts_a_miss(self) -> None:
+        real_update = update_json
+
+        def refuse_worklog_day(path: Path, changes: Any) -> Any:
+            if "worklog_day" in changes:
+                raise PermissionError("state is read-only")
+            return real_update(path, changes)
+
+        self.finish_after_midnight("aiml.hooks.update_json", refuse_worklog_day)
+        self.assertEqual(self.worklog_misses(), 1)
+        self.assertTrue(any(" worklog PermissionError: state is read-only" in line for line in self.error_lines()))
+
     def test_refresh_skipped_for_budget_counts_a_miss(self) -> None:
         self.send(EventKind.USER_PROMPT, "2026-03-10T14:00:00Z", text="Fix the login timeout")
         for minute in range(3):

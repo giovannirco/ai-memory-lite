@@ -439,13 +439,18 @@ def _refresh_worklog_days(event: Event, state: Dict[str, Any], config: Config, p
     today = worklog.local_day(event.ts, config.timezone)
     yesterday = today - timedelta(days=1)
     state_file = paths.session_state_file(event.session_id)
-    if read_json(state_file, {}).get("worklog_day") != today.isoformat():
-        rebuilt = _session_has_day(event, state, config, paths, yesterday)
+    try:
+        stale = read_json(state_file, {}).get("worklog_day") != today.isoformat()
+        rebuilt = stale and _session_has_day(event, state, config, paths, yesterday)
         if rebuilt:
             _refresh_worklog_day(yesterday, config, paths)
-        update_json(state_file, {"worklog_day": today.isoformat()})
-        if rebuilt and deadline - time.monotonic() < COMMIT_MIN_SECONDS:
-            return False
+        if stale:
+            update_json(state_file, {"worklog_day": today.isoformat()})
+    except (OSError, ValueError) as error:
+        health.log_error(paths, "worklog", error)
+        return False
+    if rebuilt and deadline - time.monotonic() < COMMIT_MIN_SECONDS:
+        return False
     _refresh_worklog_day(today, config, paths)
     return True
 
