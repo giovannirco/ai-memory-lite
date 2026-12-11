@@ -81,7 +81,7 @@ class InstallerTests(MemoryCase):
         self.write_settings(ORIGINAL)
         self.install()
         data = self.data()
-        self.assertEqual((data["theme"], data["statusLine"]["command"]), ("dark", "/opt/tools/status-line"))
+        self.assertEqual((data["theme"], data["statusLine"]["command"]), ("dark", self.prefix + " statusline"))
         self.assertEqual(data["hooks"]["PreToolUse"], json.loads(ORIGINAL)["hooks"]["PreToolUse"])
         self.assertEqual(self.commands("Stop"),
                          ["/opt/tools/notify done", self.prefix + " hook --agent claude-code --event stop"])
@@ -402,6 +402,96 @@ class InstallerTests(MemoryCase):
         self.uninstall()
         self.assertEqual(self.settings.read_bytes(), ORIGINAL.encode("utf-8"))
 
+    def manifest(self) -> Dict[str, Any]:
+        return json.loads(self.adapter.manifest_path.read_text(encoding="utf-8"))
+
+    def own_status_line(self, prefix: str = "") -> Dict[str, Any]:
+        return {"type": "command", "command": (prefix or self.prefix) + " statusline", "padding": 0,
+                "refreshInterval": 3}
+
+    def test_fresh_install_adds_the_status_line(self) -> None:
+        self.install()
+        self.assertEqual(self.data()["statusLine"], self.own_status_line())
+        self.assertEqual(self.manifest()["statusline"], {})
+        self.uninstall()
+        self.assertFalse(self.settings.exists())
+
+    def test_a_replaced_status_line_is_kept_and_restored(self) -> None:
+        self.write_settings(ORIGINAL)
+        plan = self.adapter.plan_install(self.tool, PYTHON, self.config)
+        settings_change = [change for change in plan if change.path == self.settings][0]
+        self.assertIn(self.prefix + " statusline", settings_change.new_text)
+        apply_changes(plan)
+        self.install()
+        previous = json.loads(ORIGINAL)["statusLine"]
+        self.assertEqual(self.manifest()["statusline"], {"previous": previous})
+        self.assertEqual(self.data()["statusLine"], self.own_status_line())
+        self.uninstall()
+        self.assertEqual(self.settings.read_bytes(), ORIGINAL.encode("utf-8"))
+
+    def test_a_status_line_set_after_install_is_left_alone(self) -> None:
+        self.write_settings(ORIGINAL)
+        self.install()
+        edited = self.data()
+        edited["statusLine"] = {"type": "command", "command": "/opt/tools/newer"}
+        self.settings.write_text(json.dumps(edited), encoding="utf-8")
+        self.uninstall()
+        self.assertEqual(self.data()["statusLine"], {"type": "command", "command": "/opt/tools/newer"})
+        self.write_settings(json.dumps(edited))
+        self.install()
+        self.assertEqual(self.manifest()["statusline"], {"previous": {"type": "command", "command": "/opt/tools/newer"}})
+
+    def test_without_the_status_line_nothing_of_it_is_installed(self) -> None:
+        self.write_settings(ORIGINAL)
+        apply_changes(self.adapter.plan_install(self.tool, PYTHON, self.config, statusline=False))
+        self.assertEqual(self.data()["statusLine"], json.loads(ORIGINAL)["statusLine"])
+        self.assertNotIn("statusline", self.manifest())
+        self.uninstall()
+        self.assertEqual(self.settings.read_bytes(), ORIGINAL.encode("utf-8"))
+
+    def test_reinstall_without_the_status_line_puts_the_previous_back(self) -> None:
+        self.write_settings(ORIGINAL)
+        self.install()
+        apply_changes(self.adapter.plan_install(self.tool, PYTHON, self.config, statusline=False))
+        self.assertEqual(self.data()["statusLine"], json.loads(ORIGINAL)["statusLine"])
+        self.assertNotIn("statusline", self.manifest())
+        self.install()
+        apply_changes(self.adapter.plan_install(self.tool, PYTHON, self.config, statusline=False))
+        self.uninstall()
+        self.assertEqual(self.settings.read_bytes(), ORIGINAL.encode("utf-8"))
+
+    def test_reinstall_from_another_path_moves_the_status_line(self) -> None:
+        self.write_settings(ORIGINAL)
+        self.install()
+        other = self.tmp / "other-tool"
+        other.mkdir()
+        apply_changes(self.adapter.plan_install(other, PYTHON, self.config))
+        other_prefix = "/usr/bin/python3 %s/aiml.py" % other
+        self.assertEqual(self.data()["statusLine"], self.own_status_line(other_prefix))
+        self.assertEqual(self.manifest()["statusline"], {"previous": json.loads(ORIGINAL)["statusLine"]})
+        self.uninstall()
+        self.assertEqual(self.settings.read_bytes(), ORIGINAL.encode("utf-8"))
+
+    def test_a_manifest_from_before_the_status_line_is_read(self) -> None:
+        self.write_settings(ORIGINAL)
+        apply_changes(self.adapter.plan_install(self.tool, PYTHON, self.config, statusline=False))
+        manifest = self.manifest()
+        self.assertNotIn("statusline", manifest)
+        self.install()
+        self.assertEqual(self.manifest()["statusline"], {"previous": json.loads(ORIGINAL)["statusLine"]})
+
+    def test_a_damaged_status_line_record_stops_install_and_uninstall(self) -> None:
+        self.install()
+        good = self.manifest()
+        for value in ("x", None, [], {"previous": 1, "extra": 2}, {"other": 1}):
+            with self.subTest(value=value):
+                self.write_manifest(dict(good, statusline=value))
+                for plan in (self.adapter.plan_uninstall,
+                             lambda: self.adapter.plan_install(self.tool, PYTHON, self.config)):
+                    with self.assertRaises(InstallError) as caught:
+                        plan()
+                    self.assertIn("is damaged; nothing was changed", str(caught.exception))
+
     def test_changes_made_after_planning_stop_the_apply(self) -> None:
         self.write_settings('{"theme": "x"}')
         plan = self.adapter.plan_install(self.tool, PYTHON, self.config)
@@ -646,6 +736,19 @@ class InstallOutdatedTests(MemoryCase):
                 remove(data)
                 self.settings().write_text(json.dumps(data), encoding="utf-8")
                 self.assertTrue(self.adapter.install_outdated(self.tool, self.config))
+
+    def test_a_missing_status_line_is_outdated_only_when_the_install_added_one(self) -> None:
+        self.install()
+        data = json.loads(self.settings().read_text(encoding="utf-8"))
+        del data["statusLine"]
+        self.settings().write_text(json.dumps(data), encoding="utf-8")
+        self.assertTrue(self.adapter.install_outdated(self.tool, self.config))
+        apply_changes(self.adapter.plan_install(self.tool, PYTHON, self.config, statusline=False))
+        self.assertFalse(self.adapter.install_outdated(self.tool, self.config))
+        data = json.loads(self.settings().read_text(encoding="utf-8"))
+        data["statusLine"] = {"type": "command", "command": "/opt/tools/mine"}
+        self.settings().write_text(json.dumps(data), encoding="utf-8")
+        self.assertFalse(self.adapter.install_outdated(self.tool, self.config))
 
     def test_unreadable_settings_are_not_reported_as_outdated(self) -> None:
         self.install()

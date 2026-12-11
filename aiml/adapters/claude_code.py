@@ -40,6 +40,9 @@ _SAFE_ABSOLUTE_PATTERN = r"/[A-Za-z0-9_./+@-]*"
 COMMAND_PREFIX_PATTERN = rf"{_SAFE_ABSOLUTE_PATTERN} {_SAFE_ABSOLUTE_PATTERN}/aiml\.py"
 INSTALLED_NAME_PATTERN = r"[A-Za-z0-9_.-]+"
 MANIFEST_KEYS = frozenset({"command_prefix", "previous_prefixes", "settings_existed", "files"})
+MANIFEST_STATUSLINE_KEY = "statusline"
+STATUSLINE_PREVIOUS_KEY = "previous"
+STATUSLINE_REFRESH_SECONDS = 3
 MANIFEST_FILE_KEYS = frozenset({"path", "sha256"})
 SHA256_PATTERN = r"[0-9a-f]{64}"
 DEFAULT_POLICY_FILES = (
@@ -294,6 +297,45 @@ def _prefix_in_settings(data: Dict[str, Any], prefix: str) -> bool:
         if isinstance(current, list) and any(rule in current for rule in rules):
             return True
     return False
+
+
+def own_status_line(prefix: str) -> Dict[str, Any]:
+    return {"type": "command", "command": f"{prefix} statusline", "padding": 0,
+            "refreshInterval": STATUSLINE_REFRESH_SECONDS}
+
+
+def _is_own_status_line(value: Any, prefixes: Sequence[str]) -> bool:
+    command = value.get("command") if isinstance(value, dict) else None
+    return isinstance(command, str) and command in {f"{prefix} statusline" for prefix in prefixes}
+
+
+def _is_status_line_record(value: Any) -> bool:
+    return isinstance(value, dict) and set(value) <= {STATUSLINE_PREVIOUS_KEY}
+
+
+def _restore_status_line(data: Dict[str, Any], record: Dict[str, Any]) -> None:
+    if STATUSLINE_PREVIOUS_KEY in record:
+        data["statusLine"] = record[STATUSLINE_PREVIOUS_KEY]
+    else:
+        data.pop("statusLine", None)
+
+
+def _plan_status_line(data: Dict[str, Any], record: Optional[Dict[str, Any]], prefix: str,
+                      prefixes: Sequence[str], wanted: bool) -> Optional[Dict[str, Any]]:
+    present = "statusLine" in data
+    ours = _is_own_status_line(data.get("statusLine"), prefixes)
+    if not wanted:
+        if record is not None and ours:
+            _restore_status_line(data, record)
+        return None
+    if record is not None and (ours or not present):
+        kept = record
+    elif ours or not present:
+        kept = {}
+    else:
+        kept = {STATUSLINE_PREVIOUS_KEY: data["statusLine"]}
+    data["statusLine"] = own_status_line(prefix)
+    return kept
 
 
 def _without_empty_containers(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -558,7 +600,9 @@ class ClaudeCodeAdapter:
             manifest = json.loads(text)
         except ValueError as error:
             raise InstallError(damaged) from error
-        if not isinstance(manifest, dict) or set(manifest) != MANIFEST_KEYS:
+        if not isinstance(manifest, dict) or set(manifest) - {MANIFEST_STATUSLINE_KEY} != MANIFEST_KEYS:
+            raise InstallError(damaged)
+        if MANIFEST_STATUSLINE_KEY in manifest and not _is_status_line_record(manifest[MANIFEST_STATUSLINE_KEY]):
             raise InstallError(damaged)
         previous = manifest["previous_prefixes"]
         files = manifest["files"]
@@ -610,7 +654,8 @@ class ClaudeCodeAdapter:
             changes.append(InstallChange(destination, f"write {kind} {destination}", text, old_text))
         return changes
 
-    def plan_install(self, tool_dir: Path, python: Path, config: Config) -> List[InstallChange]:
+    def plan_install(self, tool_dir: Path, python: Path, config: Config,
+                     statusline: bool = True) -> List[InstallChange]:
         _check_install_path(python)
         _check_install_path(tool_dir)
         prefix = f"{python} {tool_dir}/aiml.py"
@@ -642,6 +687,8 @@ class ClaudeCodeAdapter:
             current = _list_member(permissions, key, self.settings_path)
             current.extend(rule for rule in rules if rule not in current)
         _add_auto_mode_entry(data, self.settings_path)
+        status_line = _plan_status_line(data, None if manifest is None else manifest.get(MANIFEST_STATUSLINE_KEY),
+                                        prefix, [prefix, *stale_prefixes], statusline)
         installed: Dict[str, List[str]] = {} if manifest is None else {
             entry["path"]: entry["sha256"] for entry in manifest["files"]}
         templates = self._template_changes(tool_dir, prefix, config, installed)
@@ -657,6 +704,8 @@ class ClaudeCodeAdapter:
                         "settings_existed": settings_existed,
                         "files": [{"path": str(change.path), "sha256": _accepted_hashes(change)}
                                   for change in templates]}
+        if status_line is not None:
+            new_manifest[MANIFEST_STATUSLINE_KEY] = status_line
         changes.append(InstallChange(self.manifest_path, f"write install manifest {self.manifest_path}",
                                      _json_text(new_manifest), read_current_text(self.manifest_path)))
         changes.extend(templates)
@@ -693,6 +742,9 @@ class ClaudeCodeAdapter:
         _remove_own_hooks(data, prefixes, self.settings_path)
         for prefix in prefixes:
             _remove_own_permissions(data, prefix)
+        record = manifest.get(MANIFEST_STATUSLINE_KEY)
+        if record is not None and _is_own_status_line(data.get("statusLine"), prefixes):
+            _restore_status_line(data, record)
         backup_text = _read_json_text(self.backup_path)
         backup = {} if backup_text is None else _parse_object(self.backup_path, backup_text)
         _remove_auto_mode_entry(data, backup)
@@ -720,11 +772,12 @@ class ClaudeCodeAdapter:
             installed = {entry["path"]: entry["sha256"][0] for entry in manifest["files"]}
             current = {str(destination): _sha256(_render_template(template, manifest["command_prefix"], config))
                        for template, destination, _ in self._templates(tool_dir)}
-            return installed != current or self._settings_lack_rules(manifest["command_prefix"])
+            return installed != current or self._settings_lack_rules(
+                manifest["command_prefix"], MANIFEST_STATUSLINE_KEY in manifest)
         except Exception:
             return False
 
-    def _settings_lack_rules(self, prefix: str) -> bool:
+    def _settings_lack_rules(self, prefix: str, wants_status_line: bool) -> bool:
         text = read_current_text(self.settings_path)
         data = {} if text is None else json.loads(text)
         if not isinstance(data, dict):
@@ -742,6 +795,8 @@ class ClaudeCodeAdapter:
             current = permissions.get(key)
             if not isinstance(current, list) or any(rule not in current for rule in rules):
                 return True
+        if wants_status_line and data.get("statusLine") != own_status_line(prefix):
+            return True
         auto_mode = data.get("autoMode")
         auto_allow = auto_mode.get("allow") if isinstance(auto_mode, dict) else None
         return not isinstance(auto_allow, list) or AUTO_MODE_ALLOW_ENTRY not in auto_allow

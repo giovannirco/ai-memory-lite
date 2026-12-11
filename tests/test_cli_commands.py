@@ -465,6 +465,18 @@ class InstallCommandTests(CommandCase):
         self.assertNotIn("(%s)" % self.settings(), out)
         self.assertTrue(self.settings().is_file())
 
+    def test_install_shows_and_adds_the_status_line_unless_told_not_to(self) -> None:
+        code, out, _ = self.run_cli(["install", "--agent", "claude-code", "--yes"], tty=True)
+        self.assertEqual(code, 0)
+        command = "/usr/bin/python3 %s/aiml.py statusline" % self.tool
+        self.assertTrue(any(line.startswith("+") and command in line for line in out.splitlines()))
+        self.assertEqual(json.loads(self.settings().read_text(encoding="utf-8"))["statusLine"]["command"], command)
+        self.run_cli(["uninstall", "--agent", "claude-code", "--yes"], tty=True)
+        code, out, _ = self.run_cli(["install", "--agent", "claude-code", "--yes", "--no-statusline"], tty=True)
+        self.assertEqual(code, 0)
+        self.assertNotIn("statusline", out)
+        self.assertNotIn("statusLine", json.loads(self.settings().read_text(encoding="utf-8")))
+
     def test_without_terminal_and_without_yes_nothing_is_applied(self) -> None:
         code, _, err = self.run_cli(["install", "--agent", "claude-code"], tty=False)
         self.assertEqual(code, 2)

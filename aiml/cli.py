@@ -1086,10 +1086,11 @@ def _confirmed(skip_question: bool) -> bool:
     return _answered_yes(_CONFIRM_PROMPT)
 
 
-def _run_install(config: Config, uninstall: bool, skip_question: bool) -> int:
+def _run_install(config: Config, uninstall: bool, skip_question: bool, statusline: bool) -> int:
     adapter = get_adapter(_AGENT)
     try:
-        changes = adapter.plan_uninstall() if uninstall else adapter.plan_install(_tool_dir(), _python_path(), config)
+        changes = adapter.plan_uninstall() if uninstall else adapter.plan_install(_tool_dir(), _python_path(), config,
+                                                                                  statusline=statusline)
     except ForeignHooksError as error:
         sys.stderr.write("aiml: hooks of another memory system are installed; remove them first:\n")
         sys.stderr.write("".join(command + "\n" for command in error.commands))
@@ -1184,6 +1185,8 @@ def _build_parser() -> argparse.ArgumentParser:
         command = commands.add_parser(name)
         command.add_argument("--agent", required=True, choices=[_AGENT])
         command.add_argument("--yes", action="store_true")
+        if name == "install":
+            command.add_argument("--no-statusline", action="store_true")
     return parser
 
 
@@ -1215,7 +1218,8 @@ def _run_command(parsed: argparse.Namespace) -> int:
             return _run_worklog(config, parsed)
         if parsed.command == "distill":
             return _run_distill(config, parsed)
-        return _run_install(config, parsed.command == "uninstall", parsed.yes)
+        return _run_install(config, parsed.command == "uninstall", parsed.yes,
+                            not getattr(parsed, "no_statusline", False))
     except (_UserError, HandoffError, InstallError, ConfinementError, PageError, FrontmatterError, WorklogError,
             distill.DistillError, OSError) as error:
         return _fail(str(error))
