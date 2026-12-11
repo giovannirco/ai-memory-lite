@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from aiml import worklog
 from aiml.capture import list_session_ids, read_events
 from aiml.config import Config
 from aiml.event import Event
@@ -91,7 +92,7 @@ def make_snippet(text: str, terms: Sequence[str], tokens: int = SNIPPET_TOKENS) 
 
 
 def _worklog_documents(config: Config, project_key: str) -> List[Tuple[str, str, str]]:
-    return []
+    return worklog.read_task_entries(config, project_key)
 
 
 def _page_records(paths: MemoryPaths, project_key: str, now: datetime) -> List[_Record]:

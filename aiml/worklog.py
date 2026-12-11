@@ -180,6 +180,25 @@ def write_task(paths: MemoryPaths, config: Config, project_key: str, session_id:
     return day_dir(config.worklog_root, target_day) / name
 
 
+def read_task_entries(config: Config, project_key: str) -> List[Tuple[str, str, str]]:
+    root = config.worklog_root
+    if root is None:
+        return []
+    entries: List[Tuple[str, str, str]] = []
+    for year in _digit_folders(root):
+        for month in _digit_folders(root / year):
+            for day in _digit_folders(root / year / month):
+                try:
+                    names = _markdown_names(root / year / month / day)
+                except OSError:
+                    continue
+                for name in names:
+                    entry = _task_entry(root, f"{year}/{month}/{day}/{name}", project_key)
+                    if entry is not None:
+                        entries.append(entry)
+    return sorted(entries, key=lambda entry: entry[0])
+
+
 def stop_check(state: Dict[str, Any], events: Sequence[Event], config: Config, now: datetime, project_key: str,
                session_id: str) -> Optional[str]:
     if config.worklog_root is None or not events or events[-1].stop_hook_active:
@@ -310,6 +329,45 @@ def _read_task_file(worklog_root: Path, link: str) -> Optional[str]:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             return None
         return handle.read().decode("utf-8", errors="replace")
+
+
+def _digit_folders(folder: Path) -> List[str]:
+    try:
+        names = os.listdir(str(folder))
+    except OSError:
+        return []
+    found: List[str] = []
+    for name in names:
+        if not (name.isascii() and name.isdigit()):
+            continue
+        try:
+            mode = os.lstat(str(folder / name)).st_mode
+        except OSError:
+            continue
+        if stat.S_ISDIR(mode):
+            found.append(name)
+    return sorted(found)
+
+
+def _task_entry(worklog_root: Path, link: str, project_key: str) -> Optional[Tuple[str, str, str]]:
+    try:
+        text = _read_task_file(worklog_root, link)
+    except OSError:
+        return None
+    if text is None:
+        return None
+    try:
+        meta, body = parse_frontmatter(text)
+    except FrontmatterError:
+        return None
+    if meta.get("project") != project_key:
+        return None
+    title = PurePath(link).stem
+    for line in body.splitlines():
+        if line.startswith("# "):
+            title = line[2:].strip()
+            break
+    return link, title, body
 
 
 def _meta_or_none(text: str) -> Optional[Dict[str, Any]]:
