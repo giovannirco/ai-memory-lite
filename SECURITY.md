@@ -1093,7 +1093,10 @@ to list one of your own skills together with the correct hash of its current con
 read without locks, so one refresh can show a count in the middle of a change; the next refresh corrects
 it. The memory-read count `⌕` counts tool results in the session's raw file that hold the
 untrusted-history opening marker, which `aiml` prints around what it reads from memory; a tool result
-that quotes the marker counts too. A program set as `statusline_command` gets the whole status-line JSON
+that quotes the marker counts too. Its `git status` runs in whatever folder Claude Code reports as the
+current one and honours that repository's git config, apart from hooks and the file system monitor: a
+clean filter configured there (Git LFS, for example) can run when git rechecks a changed file. A
+program set as `statusline_command` gets the whole status-line JSON
 (the folder, the session id, the transcript path, the model and the cost) every refresh, and runs with
 your rights; set only a program you trust there.
 
